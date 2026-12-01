@@ -15,12 +15,10 @@ from core.analytics import compare_portfolio_vs_benchmark, get_portfolio_snapsho
 from core.db import (
     init_db,
     list_accounts,
-    query_mf_holdings,
     query_transactions,
     run_readonly_query,
     save_symbol_alias,
 )
-from core.market_data import fetch_mf_nav
 from core.overlap import analyze_mf_stock_overlap
 from ingestion.manual_delta import add_manual_trades
 
@@ -192,85 +190,50 @@ def get_mf_holdings_detail(owner: str | None = None) -> dict[str, Any]:
     Returns:
         Mutual fund totals and per-scheme rows with units, avg NAV, latest NAV, and P&L.
     """
-    db_path = _get_db_path()
-    mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
-    warnings: list[str] = []
-
-    nav_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
-    for row in mf_rows:
-        key = (str(row.get("amfi_code", "")).strip(), str(row.get("scheme_name", "")).strip())
-        if key not in nav_cache:
-            nav_cache[key] = fetch_mf_nav(amfi_code=key[0], scheme_name=key[1])
-
+    snapshot = get_portfolio_snapshot(
+        owner=owner,
+        include_mf=True,
+        include_equity=False,
+        db_path=_get_db_path(),
+        include_xirr=False,
+    )
     mf_holdings: list[dict[str, Any]] = []
-    mf_invested = 0.0
-    mf_current_value = 0.0
+    mf_invested = float(snapshot["totals"]["mf_invested"])
+    mf_current_value = float(snapshot["totals"]["mf_current_value"])
 
-    for row in mf_rows:
-        units = float(row.get("units", 0.0))
-        avg_nav = float(row.get("avg_nav", 0.0))
-        invested = float(row.get("invested_value") or round(units * avg_nav, 2))
-        key = (str(row.get("amfi_code", "")).strip(), str(row.get("scheme_name", "")).strip())
-        nav_info = nav_cache.get(key)
-
-        if nav_info and nav_info.get("nav") is not None:
-            curr_nav = float(nav_info["nav"])
-            curr_val = units * curr_nav
-            price_missing = False
-            resolved_code = nav_info.get("scheme_code") or key[0]
-            nav_date = nav_info.get("last_updated", "")
-        else:
-            curr_nav = None
-            curr_val = invested
-            price_missing = True
-            resolved_code = key[0]
-            nav_date = ""
-            warnings.append(f"Latest NAV unavailable for '{key[1]}'; valued at cost.")
-
-        pnl = curr_val - invested
-        pnl_pct = (pnl / invested * 100.0) if invested > 0 else 0.0
-        mf_invested += invested
-        mf_current_value += curr_val
-
+    for item in snapshot["mf_holdings"]:
+        curr_val = float(item["current_value"])
         mf_holdings.append(
             {
-                "asset_class": "MF",
-                "owner": row.get("owner", ""),
-                "account_id": row.get("account_id"),
-                "account_name": row.get("account_name", ""),
-                "scheme_name": key[1],
-                "amfi_code": resolved_code,
-                "folio_number": row.get("folio_number", ""),
-                "isin": row.get("isin", ""),
-                "units": round(units, 6),
-                "avg_nav": round(avg_nav, 4),
-                "invested_value": round(invested, 2),
-                "current_nav": round(curr_nav, 4) if curr_nav is not None else None,
-                "current_value": round(curr_val, 2),
-                "unrealized_pnl": round(pnl, 2),
-                "unrealized_pnl_pct": round(pnl_pct, 2),
-                "weight_pct": 0.0,
-                "price_missing": price_missing,
-                "nav_date": nav_date,
-                "currency": "INR",
+                "asset_class": item["asset_class"],
+                "owner": item["owner"],
+                "account_id": item["account_id"],
+                "account_name": item["account_name"],
+                "scheme_name": item["scheme_name"],
+                "amfi_code": item["amfi_code"],
+                "folio_number": item["folio_number"],
+                "isin": item["isin"],
+                "units": item["quantity"],
+                "avg_nav": item["avg_price"],
+                "invested_value": item["invested_value"],
+                "current_nav": item["current_price"],
+                "current_value": curr_val,
+                "unrealized_pnl": item["unrealized_pnl"],
+                "unrealized_pnl_pct": item["unrealized_pnl_pct"],
+                "weight_pct": round(curr_val / mf_current_value * 100.0, 2) if mf_current_value > 0 else 0.0,
+                "price_missing": item["price_missing"],
+                "nav_date": item["nav_date"],
+                "currency": item["currency"],
             }
         )
-
-    for item in mf_holdings:
-        item["weight_pct"] = (
-            round(item["current_value"] / mf_current_value * 100.0, 2)
-            if mf_current_value > 0
-            else 0.0
-        )
-    mf_holdings.sort(key=lambda x: x["current_value"], reverse=True)
 
     mf_pnl = mf_current_value - mf_invested
     mf_pnl_pct = (mf_pnl / mf_invested * 100.0) if mf_invested > 0 else 0.0
 
     return _json_safe(
         {
-            "owner": _normalize_owner_label(owner),
-            "as_of_date": date.today().isoformat(),
+            "owner": snapshot["owner"],
+            "as_of_date": snapshot["as_of_date"],
             "count": len(mf_holdings),
             "totals": {
                 "invested": round(mf_invested, 2),
@@ -279,7 +242,7 @@ def get_mf_holdings_detail(owner: str | None = None) -> dict[str, Any]:
                 "pnl_pct": round(mf_pnl_pct, 2),
             },
             "mf_holdings": mf_holdings,
-            "warnings": list(dict.fromkeys(warnings)),
+            "warnings": snapshot["warnings"],
         }
     )
 

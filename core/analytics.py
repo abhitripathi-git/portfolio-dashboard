@@ -229,13 +229,14 @@ def get_portfolio_snapshot(
     include_mf: bool = True,
     db_path: Path | str | None = None,
     include_xirr: bool = True,
+    include_equity: bool = True,
 ) -> dict[str, Any]:
     """Build a live portfolio snapshot for an owner (or combined) with on-demand pricing."""
     excluded_list = sorted({s.strip().upper() for s in (exclude_symbols or []) if s and s.strip()})
     excluded_set = set(excluded_list)
     warnings: list[str] = []
 
-    eq_rows = query_holdings(owner=owner, exclude_symbols=excluded_list, db_path=db_path)
+    eq_rows = query_holdings(owner=owner, exclude_symbols=excluded_list, db_path=db_path) if include_equity else []
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path) if include_mf else []
     if mf_rows and excluded_set:
         mf_rows = [

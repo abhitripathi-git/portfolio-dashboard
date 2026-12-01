@@ -1,11 +1,10 @@
-"""Ask Gemini tab: large composer, free browser voice-to-text mic, and streaming Cloud Q&A."""
+"""Ask Gemini tab: unified 1-click chat + voice composer and streaming Cloud Q&A."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import streamlit as st
-import streamlit.components.v1 as components
 
 from core.gemini_chat import (
     AVAILABLE_GEMINI_MODELS,
@@ -13,179 +12,88 @@ from core.gemini_chat import (
     load_env_api_key,
     save_env_api_key,
     stream_portfolio_gemini,
+    transcribe_audio_via_gemini,
 )
 from ui.sidebar import SidebarSelection
 
 
-def _render_mic_and_send_controls() -> None:
-    """Render Antigravity-style compact Mic + Arrow Send buttons with 1-click auto-stop & flush."""
-    controls_html = """
-<style>
-  html,body{margin:0;padding:0;overflow:hidden;background:transparent;}
-  .bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;height:40px;font-family:Inter,-apple-system,sans-serif;}
-  .mic-btn{
-    display:inline-flex;align-items:center;justify-content:center;gap:5px;box-sizing:border-box;
-    height:34px;padding:0 11px;border-radius:999px;cursor:pointer;
-    border:1px solid rgba(148,163,184,0.35);background:rgba(148,163,184,0.12);
-    color:#94A3B8;font-size:12.5px;font-weight:550;transition:all .15s ease;
-  }
-  .mic-btn:hover{background:rgba(148,163,184,0.20);}
-  .mic-btn.listening{
-    background:rgba(194,65,75,0.16);border-color:#C2414B;color:#FCA5A5;
-  }
-  .send-btn{
-    display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;
-    width:34px;height:34px;border-radius:999px;cursor:pointer;
-    border:none;background:#3B82F6;color:#FFFFFF;transition:all .15s ease;
-  }
-  .send-btn:hover{background:#2563EB;transform:translateY(-1px);}
-  .send-btn:active{transform:translateY(0);}
-</style>
-<div class="bar">
-  <button id="micBtn" class="mic-btn" type="button" title="Dictate (click again to stop, or just click Send)">
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-      <line x1="12" x2="12" y1="19" y2="22"/>
-    </svg>
-    <span id="micLabel">Speak</span>
-  </button>
-  <button id="sendBtn" class="send-btn" type="button" title="Ask Gemini" aria-label="Ask Gemini">
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 19V5"/>
-      <path d="m5 12 7-7 7 7"/>
-    </svg>
-  </button>
-</div>
-<script>
-(function() {
-  const micBtn = document.getElementById('micBtn');
-  const micLbl = document.getElementById('micLabel');
-  const sendBtn = document.getElementById('sendBtn');
-  try {
-    const parentColor = window.parent && window.parent.getComputedStyle(window.parent.document.body).color;
-    if (parentColor) micBtn.style.color = parentColor;
-  } catch (e) {}
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition || (window.parent && (window.parent.SpeechRecognition || window.parent.webkitSpeechRecognition));
+def _collect_vocabulary_hints(snapshot: dict[str, Any] | None) -> list[str]:
+    """Collect unique fund/stock/advisory names from the snapshot to sharpen voice spelling."""
+    if not isinstance(snapshot, dict):
+        return []
+    hints: list[str] = []
+    seen: set[str] = set()
+    for bucket in ("equity_holdings", "mf_holdings", "holdings"):
+        for item in snapshot.get(bucket) or []:
+            if not isinstance(item, dict):
+                continue
+            for raw in (item.get("advisory_source"), item.get("symbol"), item.get("scheme_name")):
+                val = str(raw or "").strip()
+                if not val or val.lower() == "self":
+                    continue
+                if len(val) > 48:
+                    val = " ".join(val.split()[:4])
+                low = val.lower()
+                if low not in seen:
+                    seen.add(low)
+                    hints.append(val)
+    return hints[:35]
 
-  let rec = null;
-  let listening = false;
-  let baseText = '';
-  let latestTranscript = '';
 
-  function findTextarea() {
-    try {
-      const doc = window.parent.document;
-      return doc.querySelector('textarea[aria-label="Ask Gemini"]') || doc.querySelector('textarea');
-    } catch (e) {
-      return null;
-    }
-  }
+def _resolve_chat_submission(
+    submission: Any,
+    api_key: str,
+    snapshot: dict[str, Any] | None,
+) -> str:
+    """Extract typed text and/or transcribe recorded voice into a single clean prompt."""
+    if submission is None:
+        return ""
+    if isinstance(submission, str):
+        return submission.strip()
 
-  function findHiddenSendButton() {
-    try {
-      const doc = window.parent.document;
-      return doc.querySelector('.st-key-gemini_send_btn button') || doc.querySelector('button[aria-label="gemini_send_trigger"]');
-    } catch (e) {
-      return null;
-    }
-  }
+    typed = str(getattr(submission, "text", None) or "").strip()
+    audio_file = getattr(submission, "audio", None)
+    if audio_file is None:
+        return typed
 
-  function syncTextarea(el, val, doBlur) {
-    if (!el) return;
-    const proto = window.parent ? window.parent.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-    setter.call(el, val);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    if (doBlur) el.blur();
-  }
+    audio_bytes = audio_file.getvalue()
+    if not audio_bytes:
+        return typed
 
-  function resetMicUI() {
-    listening = false;
-    micLbl.textContent = SR ? 'Speak' : 'Mac: Fn×2';
-    micBtn.classList.remove('listening');
-  }
-
-  if (!SR) {
-    micLbl.textContent = 'Mac: Fn×2';
-    micBtn.title = 'Browser Speech API unavailable here — press Fn twice on Mac to dictate.';
-  } else {
-    micBtn.addEventListener('click', function() {
-      if (listening && rec) {
-        rec.stop();
-        return;
-      }
-      const ta = findTextarea();
-      baseText = ta ? ta.value.trim() : '';
-      latestTranscript = '';
-      rec = new SR();
-      rec.lang = 'en-IN';
-      rec.continuous = true;
-      rec.interimResults = true;
-
-      rec.onstart = function() {
-        listening = true;
-        micLbl.textContent = 'Listening';
-        micBtn.classList.add('listening');
-      };
-
-      rec.onresult = function(ev) {
-        let transcript = '';
-        for (let i = 0; i < ev.results.length; i++) {
-          transcript += ev.results[i][0].transcript;
-        }
-        latestTranscript = transcript.trim();
-        const target = findTextarea();
-        if (target) {
-          const joined = baseText ? (baseText + ' ' + latestTranscript) : latestTranscript;
-          syncTextarea(target, joined, false);
-        }
-      };
-
-      rec.onerror = resetMicUI;
-      rec.onend = resetMicUI;
-      rec.start();
-    });
-  }
-
-  sendBtn.addEventListener('click', function() {
-    if (listening && rec) {
-      try { rec.stop(); } catch (e) {}
-      resetMicUI();
-    }
-    const ta = findTextarea();
-    if (ta) {
-      const currentVal = ta.value;
-      syncTextarea(ta, currentVal, true);
-    }
-    setTimeout(function() {
-      const realBtn = findHiddenSendButton();
-      if (realBtn) realBtn.click();
-    }, 75);
-  });
-})();
-</script>
-"""
-    components.html(controls_html, height=42)
+    with st.spinner("Transcribing voice with Gemini..."):
+        transcript = transcribe_audio_via_gemini(
+            audio_bytes=audio_bytes,
+            mime_type=getattr(audio_file, "type", None) or "audio/wav",
+            api_key=api_key,
+            vocabulary_hints=_collect_vocabulary_hints(snapshot),
+        )
+    if not transcript:
+        return typed
+    return f"{typed} {transcript}".strip() if typed else transcript
 
 
 def render_gemini_tab(
     selection: SidebarSelection,
     snapshot: dict[str, Any] | None = None,
 ) -> None:
-    """Render an interactive Gemini chat dialog wired to the active SQLite database."""
+    """Render the Gemini portfolio chat interface wired to the active SQLite database."""
     if "gemini_api_key" not in st.session_state:
         st.session_state["gemini_api_key"] = load_env_api_key()
     if "gemini_chat_history" not in st.session_state:
         st.session_state["gemini_chat_history"] = []
-    if "gemini_model_choice" not in st.session_state:
+    if "gemini_model_choice" not in st.session_state or st.session_state["gemini_model_choice"] not in AVAILABLE_GEMINI_MODELS:
         st.session_state["gemini_model_choice"] = AVAILABLE_GEMINI_MODELS[0]
 
     current_key = st.session_state["gemini_api_key"]
-    active_model = st.session_state["gemini_model_choice"]
 
-    col_hdr, col_clear = st.columns([4.2, 1.0])
+    col_hdr, col_model, col_clear = st.columns([3.0, 1.4, 0.9], vertical_alignment="center")
+    with col_model:
+        active_model = st.selectbox(
+            "Model",
+            options=AVAILABLE_GEMINI_MODELS,
+            key="gemini_model_choice",
+            label_visibility="collapsed",
+        )
     with col_hdr:
         st.subheader("Ask Gemini About Your Portfolio")
         st.caption(
@@ -193,7 +101,6 @@ def render_gemini_tab(
             "Streams raw portfolio & transaction data straight to Gemini Cloud."
         )
     with col_clear:
-        st.write("")
         if st.button("Clear Chat", icon=":material/delete_sweep:", width="stretch", key="clear_gemini_chat"):
             st.session_state["gemini_chat_history"] = []
             st.rerun()
@@ -239,10 +146,10 @@ def render_gemini_tab(
         st.info("Open **Settings & Configuration** above and enter your `GEMINI_API_KEY` to start.")
         return
 
-    # Render conversation + composer inside a fragment so Clear/Send reruns stay scoped to this tab.
     _render_gemini_chat_fragment(
         selection=selection,
         snapshot=snapshot,
+        model_choice=active_model,
         enable_live_tools=enable_live_tools,
     )
 
@@ -251,13 +158,10 @@ def render_gemini_tab(
 def _render_gemini_chat_fragment(
     selection: SidebarSelection,
     snapshot: dict[str, Any] | None,
+    model_choice: str,
     enable_live_tools: bool,
 ) -> None:
-    """Render conversation history and composer without triggering a full-app rerun on send."""
-    if st.session_state.pop("clear_gemini_draft", False):
-        st.session_state["gemini_draft_prompt"] = ""
-
-    # Render conversation history
+    """Render conversation history and unified native text+voice chat input."""
     for msg in st.session_state["gemini_chat_history"]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -267,55 +171,63 @@ def _render_gemini_chat_fragment(
                     for item in tools_used:
                         st.code(f"{item['tool']}({item['args']})", language="python")
 
-    # Large, comfortable composer box + Antigravity-style inline footer (model selector + mic + arrow send)
-    draft = st.text_area(
-        "Ask Gemini",
-        height=140,
-        key="gemini_draft_prompt",
-        label_visibility="collapsed",
-        placeholder=(
-            "Ask anything in plain English or click Speak to dictate...\n"
-            "• Compare returns by advisory source\n"
-            "• Check mutual fund overlap across our active schemes\n"
-            "• How much is our India vs Foreign allocation?"
-        ),
+    submission = st.chat_input(
+        "Ask about your portfolio, or tap the mic to speak...",
+        accept_audio=True,
+        audio_sample_rate=16000,
+        key="gemini_chat_input",
     )
-    act_model, act_spacer, act_ctrl = st.columns([1.8, 2.0, 1.4], vertical_alignment="center")
-    with act_model:
-        model_choice = st.selectbox(
-            "Model",
-            options=AVAILABLE_GEMINI_MODELS,
-            key="gemini_model_choice",
-            label_visibility="collapsed",
+    if submission is None:
+        return
+
+    try:
+        user_prompt = _resolve_chat_submission(
+            submission=submission,
+            api_key=st.session_state["gemini_api_key"],
+            snapshot=snapshot,
         )
-    with act_ctrl:
-        _render_mic_and_send_controls()
+    except Exception as exc:
+        st.error(f"Voice transcription failed: {exc}")
+        return
 
-    st.markdown(
-        "<style>.st-key-gemini_send_btn{position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;}</style>",
-        unsafe_allow_html=True,
-    )
-    send_clicked = st.button(
-        "Send",
-        key="gemini_send_btn",
-    )
+    if not user_prompt:
+        st.warning("No clear speech or text detected — please try again.")
+        return
 
-    user_prompt = draft.strip() if send_clicked and draft.strip() else ""
-    if user_prompt:
-        with st.chat_message("user"):
-            st.markdown(user_prompt)
+    with st.chat_message("user"):
+        st.markdown(user_prompt)
 
-        prior_history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in st.session_state["gemini_chat_history"]
-        ]
+    prior_history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state["gemini_chat_history"]
+    ]
 
-        with st.chat_message("assistant"):
-            try:
-                tools_used: list[dict[str, Any]] = []
-                if enable_live_tools:
-                    with st.spinner("Running benchmark/DB tools & querying Gemini..."):
-                        result = ask_portfolio_gemini(
+    with st.chat_message("assistant"):
+        try:
+            tools_used: list[dict[str, Any]] = []
+            if enable_live_tools:
+                with st.spinner("Running benchmark/DB tools & querying Gemini..."):
+                    result = ask_portfolio_gemini(
+                        prompt=user_prompt,
+                        history=prior_history,
+                        api_key=st.session_state["gemini_api_key"],
+                        model=model_choice,
+                        active_owner=selection.owner_label,
+                        db_path=selection.db_path,
+                        precomputed_snapshot=snapshot,
+                        enable_tools=True,
+                    )
+                reply = result["reply"]
+                tools_used = result["tools_used"]
+                st.markdown(reply)
+                if tools_used:
+                    with st.expander(f"Tools queried ({len(tools_used)})", expanded=False):
+                        for item in tools_used:
+                            st.code(f"{item['tool']}({item['args']})", language="python")
+            else:
+                reply = str(
+                    st.write_stream(
+                        stream_portfolio_gemini(
                             prompt=user_prompt,
                             history=prior_history,
                             api_key=st.session_state["gemini_api_key"],
@@ -323,36 +235,15 @@ def _render_gemini_chat_fragment(
                             active_owner=selection.owner_label,
                             db_path=selection.db_path,
                             precomputed_snapshot=snapshot,
-                            enable_tools=True,
-                        )
-                    reply = result["reply"]
-                    tools_used = result["tools_used"]
-                    st.markdown(reply)
-                    if tools_used:
-                        with st.expander(f"Tools queried ({len(tools_used)})", expanded=False):
-                            for item in tools_used:
-                                st.code(f"{item['tool']}({item['args']})", language="python")
-                else:
-                    reply = str(
-                        st.write_stream(
-                            stream_portfolio_gemini(
-                                prompt=user_prompt,
-                                history=prior_history,
-                                api_key=st.session_state["gemini_api_key"],
-                                model=model_choice,
-                                active_owner=selection.owner_label,
-                                db_path=selection.db_path,
-                                precomputed_snapshot=snapshot,
-                            )
                         )
                     )
-                st.session_state["gemini_chat_history"].append(
-                    {"role": "user", "content": user_prompt}
                 )
-                st.session_state["gemini_chat_history"].append(
-                    {"role": "assistant", "content": reply, "tools_used": tools_used}
-                )
-                st.session_state["clear_gemini_draft"] = True
-                st.rerun(scope="fragment")
-            except Exception as exc:
-                st.error(f"Gemini request failed: {exc}")
+            st.session_state["gemini_chat_history"].append(
+                {"role": "user", "content": user_prompt}
+            )
+            st.session_state["gemini_chat_history"].append(
+                {"role": "assistant", "content": reply, "tools_used": tools_used}
+            )
+            st.rerun(scope="fragment")
+        except Exception as exc:
+            st.error(f"Gemini request failed: {exc}")

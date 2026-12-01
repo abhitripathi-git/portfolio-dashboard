@@ -187,6 +187,22 @@ def test_fetch_mf_nav_and_stock_splits(tmp_path: Path):
     assert nav["scheme_code"] == "122639"
     assert nav["nav"] == 85.42
 
+    # Non-digit synthetic placeholders (SIF / GIFT) or unrelated boilerplate names must never fuzzy-match
+    unrelated_schemes = {
+        "138376": "PGIM India Equity Savings Fund - Direct Plan - Direct Growth",
+        "135601": "PGIM India ELSS Tax Saver Fund - Direct Plan - Direct Growth",
+    }
+    fake_mf.get_scheme_codes.return_value = unrelated_schemes
+    fake_mf.get_scheme_quote.return_value = None
+    with patch("core.market_data._get_mftool", return_value=fake_mf):
+        assert fetch_mf_nav(
+            amfi_code="ALTIVA_SIF",
+            scheme_name="Altiva Equity Ex-Top 100 Long-Short Fund - Direct Plan Growth (SIF)",
+        ) is None
+        assert fetch_mf_nav(
+            scheme_name="Altiva Equity Ex-Top 100 Long-Short Fund - Direct Plan Growth (SIF)",
+        ) is None
+
     # Stock splits with tz-aware index
     splits_series = pd.Series(
         [5.0, 2.0],
@@ -803,3 +819,135 @@ def test_per_account_baseline_replay_and_cas_tx_persistence(tmp_path: Path, monk
     assert r2["transactions_inserted"] == 0
     assert r2["transactions_skipped"] == 1
     assert len(query_transactions(owner="Abhishek", db_path=db_path)) == 1
+
+
+def test_gemini_audio_transcription_and_ui_hints(monkeypatch: pytest.MonkeyPatch):
+    """Verify transcribe_audio_via_gemini fallback (including 504), empty normalization, and UI submission helper."""
+    from types import SimpleNamespace
+    import core.gemini_chat as gc
+    import ui.tab_gemini as tg
+
+    with pytest.raises(ValueError, match="Empty audio"):
+        gc.transcribe_audio_via_gemini(b"", api_key="fake")
+    with pytest.raises(ValueError, match="Missing Gemini API key"):
+        gc.transcribe_audio_via_gemini(b"WAVDATA", api_key="")
+
+    captured: dict[str, Any] = {"calls": [], "reply": "How did FinTrekk and RC Capital perform in November?"}
+
+    class TranscribeModels:
+        def generate_content(self, model, contents, config):
+            captured["calls"].append(model)
+            captured["contents"] = contents
+            captured["config"] = config
+            if len(captured["calls"]) == 1:
+                raise RuntimeError("504 DEADLINE_EXCEEDED")
+            return SimpleNamespace(text=captured["reply"])
+
+    class FakeClient:
+        def __init__(self, api_key: str):
+            self.models = TranscribeModels()
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+
+    hints = tg._collect_vocabulary_hints(
+        {
+            "equity_holdings": [
+                {"advisory_source": "FinTrekk Capital", "symbol": "AWFIS"},
+                {"advisory_source": "Self", "symbol": "MON100"},
+            ],
+            "mf_holdings": [{"scheme_name": "TRUSTMF Small Cap Fund - Direct Plan - Growth"}],
+        }
+    )
+    assert "FinTrekk Capital" in hints
+    assert "AWFIS" in hints
+    assert "Self" not in hints
+
+    tx = gc.transcribe_audio_via_gemini(
+        b"RIFF....",
+        mime_type="audio/wav",
+        api_key="fake-key",
+        model="gemini-3.6-flash",
+        vocabulary_hints=hints,
+    )
+    assert tx == "How did FinTrekk and RC Capital perform in November?"
+    assert captured["calls"] == ["gemini-3.6-flash", "gemini-3.5-flash"]
+    assert captured["config"].http_options.timeout == 15_000
+    assert "FinTrekk Capital" in str(captured["contents"][0])
+    assert "AWFIS" in str(captured["contents"][0])
+
+    # Literal empty-quote silence response must normalize to ""
+    captured["calls"].clear()
+    captured["reply"] = '""'
+    assert gc.transcribe_audio_via_gemini(b"SILENCE", api_key="fake-key", model="gemini-3.5-flash-lite") == ""
+
+    # _resolve_chat_submission handles text, audio, and combined ChatInputValue objects
+    monkeypatch.setattr(tg, "transcribe_audio_via_gemini", lambda **_kw: "Compare FinTrekk vs RC Capital")
+    assert tg._resolve_chat_submission("  plain text  ", api_key="k", snapshot=None) == "plain text"
+    audio_obj = SimpleNamespace(getvalue=lambda: b"WAV", type="audio/wav")
+    assert tg._resolve_chat_submission(SimpleNamespace(text="", audio=audio_obj), api_key="k", snapshot=None) == "Compare FinTrekk vs RC Capital"
+    assert tg._resolve_chat_submission(SimpleNamespace(text="Please", audio=audio_obj), api_key="k", snapshot=None) == "Please Compare FinTrekk vs RC Capital"
+
+
+def test_gemini_tab_native_chat_input_and_504_stream_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify 504 DEADLINE_EXCEEDED fallback in streaming and 1-click chat_input submission in tab_gemini."""
+    from types import SimpleNamespace
+    from streamlit.testing.v1 import AppTest
+    import core.gemini_chat as gc
+
+    monkeypatch.setattr(gc, "build_local_portfolio_context", lambda **_kw: '{"holdings":[]}')
+
+    class TimeoutThenOkModels:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content_stream(self, model, contents, config):
+            self.calls.append(model)
+            if len(self.calls) == 1:
+                raise RuntimeError("504 DEADLINE_EXCEEDED")
+            yield SimpleNamespace(text="recovered-after-504")
+
+    class TimeoutClient:
+        def __init__(self, api_key: str):
+            self.models = TimeoutThenOkModels()
+
+    monkeypatch.setattr("google.genai.Client", TimeoutClient)
+    out = list(gc.stream_portfolio_gemini(prompt="hi", api_key="fake-key", model="gemini-3.6-flash", db_path=tmp_path / "x.db"))
+    assert out == ["recovered-after-504"]
+
+    # End-to-end headless Streamlit AppTest on the Ask Gemini tab (isolated from live DB/network)
+    app_file = Path(__file__).resolve().parent.parent / "app.py"
+    db_path = tmp_path / "app_test.db"
+    init_db(db_path, seed_default_owners=True)
+    monkeypatch.setattr("app.DB_PATH", db_path, raising=False)
+    monkeypatch.setattr(
+        "app.get_enriched_snapshot",
+        lambda **_kw: {
+            "owner": "Combined",
+            "fetched_at": "18:00",
+            "totals": {"holdings_count": 0, "mf_count": 0, "invested": 0.0, "current_value": 0.0, "pnl": 0.0, "pnl_pct": 0.0},
+            "holdings": [],
+            "equity_holdings": [],
+            "mf_holdings": [],
+            "warnings": [],
+        },
+    )
+    monkeypatch.setattr("app.trigger_background_warmup", lambda *_a, **_kw: None)
+
+    at = AppTest.from_file(app_file, default_timeout=20).run()
+    at.segmented_control[0].set_value("gemini").run()
+    assert not at.exception
+    assert len(at.chat_input) == 1
+    assert len(at.get("form")) == 0  # old multi-step form removed
+    assert len(at.expander) == 1
+
+    # Inject session API key & mock stream to verify 1-click chat_input submission
+    at.session_state["gemini_api_key"] = "fake-key"
+    at.run()
+    with monkeypatch.context() as m:
+        m.setattr("ui.tab_gemini.stream_portfolio_gemini", lambda **_kw: iter(["Portfolio answer ok"]))
+        at.chat_input[0].set_value("How is FinTrekk doing?").run()
+    assert not at.exception
+    assert [m["content"] for m in at.session_state["gemini_chat_history"]] == [
+        "How is FinTrekk doing?",
+        "Portfolio answer ok",
+    ]

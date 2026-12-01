@@ -627,6 +627,11 @@ def _normalize_scheme_text(text: str) -> str:
     return cleaned
 
 
+_SCHEME_STOPWORDS = frozenset(
+    {"fund", "direct", "regular", "plan", "growth", "option", "idcw", "dividend", "div", "scheme", "fof"}
+)
+
+
 def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | None:
     """Find best matching AMFI scheme code for a scheme name."""
     target_norm = _normalize_scheme_text(scheme_name)
@@ -634,6 +639,7 @@ def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | N
         return None
 
     target_tokens = set(target_norm.split())
+    core_target = target_tokens - _SCHEME_STOPWORDS
     wants_direct = "direct" in target_tokens
     wants_regular = "regular" in target_tokens
     wants_idcw = bool(target_tokens & {"idcw", "dividend", "div"})
@@ -649,6 +655,12 @@ def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | N
             return str(code)
 
         cand_tokens = set(cand_norm.split())
+        if core_target:
+            core_overlap = len(core_target & cand_tokens) / len(core_target)
+            # Require meaningful overlap on distinctive fund words, not just "direct plan growth".
+            if core_overlap < 0.40:
+                continue
+
         overlap = len(target_tokens & cand_tokens) / max(len(target_tokens), 1)
         seq_ratio = SequenceMatcher(None, target_norm, cand_norm).ratio()
         score = 0.6 * overlap + 0.4 * seq_ratio
@@ -677,6 +689,9 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
     code = str(amfi_code or "").strip()
     name = str(scheme_name or "").strip()
     if not code and not name:
+        return None
+    # Non-digit placeholders (e.g. ALTIVA_SIF, PPFAS_GIFT) represent non-AMFI funds; never fuzzy-match.
+    if code and not code.isdigit():
         return None
 
     cache_key = ("mf_nav", code, name.lower())
@@ -733,6 +748,8 @@ def fetch_mf_historical_nav(
     """Fetch historical daily NAV series for an Indian mutual fund via mfapi.in (with mftool fallback)."""
     code = str(amfi_code or "").strip()
     name = str(scheme_name or "").strip()
+    if code and not code.isdigit():
+        return pd.Series(dtype=float, name=name or code)
     if not code and name:
         mf = _get_mftool()
         if mf is not None:

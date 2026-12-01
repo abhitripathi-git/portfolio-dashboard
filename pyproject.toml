@@ -27,6 +27,9 @@ dev = [
     "pytest>=8.3.0",
 ]
 
+[tool.setuptools.packages.find]
+include = ["core*", "ingestion*", "ui*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

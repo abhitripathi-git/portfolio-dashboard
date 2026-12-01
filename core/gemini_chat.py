@@ -27,11 +27,21 @@ from core.market_data import fetch_mf_nav
 ENV_FILE_PATH = BASE_DIR / ".env"
 
 AVAILABLE_GEMINI_MODELS = [
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
 ]
+
+_TRANSIENT_ERROR_MARKERS = (
+    "503",
+    "504",
+    "429",
+    "UNAVAILABLE",
+    "RESOURCE_EXHAUSTED",
+    "DEADLINE_EXCEEDED",
+    "TIMEOUT",
+)
 
 
 def load_env_api_key() -> str:
@@ -93,8 +103,36 @@ def _normalize_benchmark_key(benchmark: str | None) -> str:
 
 def _model_order(model: str) -> list[str]:
     return [model] + [
-        m for m in ("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash") if m != model
+        m for m in ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash") if m != model
     ]
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Return True when Gemini error is transient (rate-limit, overload, or timeout)."""
+    msg = str(exc).upper()
+    return any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def _generate_content_with_fallback(
+    client: Any,
+    model: str,
+    contents: Any,
+    config: Any,
+    candidate_models: list[str] | None = None,
+) -> tuple[Any, str]:
+    """Call generate_content with transient 429/503/504/timeout model fallback."""
+    base_order = candidate_models if candidate_models is not None else _model_order(model)
+    order = [model] + [m for m in base_order if m != model]
+    last_exc: Exception | None = None
+    for idx, cand in enumerate(order):
+        try:
+            return client.models.generate_content(model=cand, contents=contents, config=config), cand
+        except Exception as exc:
+            if _is_transient_error(exc) and idx < len(order) - 1:
+                last_exc = exc
+                continue
+            raise
+    raise last_exc or RuntimeError("Gemini failed to generate content.")
 
 
 def _aggregate_locally(holdings: list[dict[str, Any]], field: str, default_val: str) -> list[dict[str, Any]]:
@@ -460,7 +498,7 @@ def ask_portfolio_gemini(
     prompt: str,
     history: list[dict[str, str]] | None = None,
     api_key: str = "",
-    model: str = "gemini-3.6-flash",
+    model: str = "gemini-3.5-flash",
     active_owner: str | None = None,
     db_path: Path | str = DB_PATH,
     max_tool_rounds: int = 8,
@@ -484,28 +522,17 @@ def ask_portfolio_gemini(
     )
 
     client = genai.Client(api_key=api_key.strip())
-    config_kwargs: dict[str, Any] = {"system_instruction": system_instruction, "temperature": 0.2}
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "temperature": 0.2,
+        "http_options": types.HttpOptions(timeout=25_000),
+    }
     if enable_tools and tools:
         config_kwargs["tools"] = tools
         config_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
     config = types.GenerateContentConfig(**config_kwargs)
 
     candidate_models = _model_order(model)
-
-    def _call_with_fallback(active_model: str, req_contents: list[types.Content]) -> tuple[Any, str]:
-        last_exc: Exception | None = None
-        order = [active_model] + [m for m in candidate_models if m != active_model]
-        for idx, cand in enumerate(order):
-            try:
-                return client.models.generate_content(model=cand, contents=req_contents, config=config), cand
-            except Exception as exc:
-                msg = str(exc)
-                is_transient = ("503" in msg or "429" in msg or "UNAVAILABLE" in msg or "RESOURCE_EXHAUSTED" in msg)
-                if is_transient and idx < len(order) - 1:
-                    last_exc = exc
-                    continue
-                raise
-        raise last_exc  # type: ignore[misc]
 
     def _exec_tool(fn_name: str, fn_args: dict[str, Any]) -> dict[str, Any]:
         fn = tool_map.get(fn_name)
@@ -517,7 +544,13 @@ def ask_portfolio_gemini(
             return {"error": str(exc)}
 
     tool_trace: list[dict[str, Any]] = []
-    response, used_model = _call_with_fallback(model, contents)
+    response, used_model = _generate_content_with_fallback(
+        client=client,
+        model=model,
+        contents=contents,
+        config=config,
+        candidate_models=candidate_models,
+    )
 
     for _ in range(max_tool_rounds):
         fcalls = getattr(response, "function_calls", None) or []
@@ -543,7 +576,13 @@ def ask_portfolio_gemini(
         ]
 
         contents.append(types.Content(role="user", parts=response_parts))
-        response, used_model = _call_with_fallback(used_model, contents)
+        response, used_model = _generate_content_with_fallback(
+            client=client,
+            model=used_model,
+            contents=contents,
+            config=config,
+            candidate_models=candidate_models,
+        )
 
     reply_text = (getattr(response, "text", None) or "").strip()
     if not reply_text:
@@ -560,7 +599,7 @@ def stream_portfolio_gemini(
     prompt: str,
     history: list[dict[str, str]] | None = None,
     api_key: str = "",
-    model: str = "gemini-3.6-flash",
+    model: str = "gemini-3.5-flash",
     active_owner: str | None = None,
     db_path: Path | str = DB_PATH,
     precomputed_snapshot: dict[str, Any] | None = None,
@@ -581,7 +620,11 @@ def stream_portfolio_gemini(
     )
 
     client = genai.Client(api_key=api_key.strip())
-    config = types.GenerateContentConfig(system_instruction=system_instruction, temperature=0.2)
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        temperature=0.2,
+        http_options=types.HttpOptions(timeout=25_000),
+    )
     order = _model_order(model)
 
     last_exc: Exception | None = None
@@ -595,9 +638,7 @@ def stream_portfolio_gemini(
                     yield txt
             return
         except Exception as exc:
-            msg = str(exc)
-            is_transient = ("503" in msg or "429" in msg or "UNAVAILABLE" in msg or "RESOURCE_EXHAUSTED" in msg)
-            if not yielded_any and is_transient and idx < len(order) - 1:
+            if not yielded_any and _is_transient_error(exc) and idx < len(order) - 1:
                 last_exc = exc
                 continue
             raise
@@ -608,7 +649,7 @@ def stream_portfolio_gemini(
 def fetch_cap_allocations_via_gemini(
     holdings: list[dict[str, Any]],
     api_key: str,
-    model: str = "gemini-3.6-flash",
+    model: str = "gemini-3.5-flash",
     db_path: Path | str = DB_PATH,
 ) -> dict[str, Any]:
     """Fetch approximate Large/Mid/Small/Other % split for unique holdings in one Gemini JSON call."""
@@ -651,24 +692,14 @@ def fetch_cap_allocations_via_gemini(
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         temperature=0.1,
+        http_options=types.HttpOptions(timeout=25_000),
     )
-    order = _model_order(model)
-    resp = None
-    used_model = model
-    last_exc: Exception | None = None
-    for idx, cand in enumerate(order):
-        try:
-            resp = client.models.generate_content(model=cand, contents=prompt, config=config)
-            used_model = cand
-            break
-        except Exception as exc:
-            msg = str(exc)
-            if ("503" in msg or "429" in msg or "UNAVAILABLE" in msg or "RESOURCE_EXHAUSTED" in msg) and idx < len(order) - 1:
-                last_exc = exc
-                continue
-            raise
-    if resp is None:
-        raise last_exc or RuntimeError("Gemini failed to return cap allocations.")
+    resp, used_model = _generate_content_with_fallback(
+        client=client,
+        model=model,
+        contents=prompt,
+        config=config,
+    )
 
     raw_text = (getattr(resp, "text", None) or "").strip()
     if raw_text.startswith("```"):
@@ -701,3 +732,72 @@ def fetch_cap_allocations_via_gemini(
 
     saved = upsert_cap_allocations(rows_to_save, db_path=db_path)
     return {"saved": saved, "requested": len(seen), "model": used_model}
+
+
+_CORE_TRANSCRIPTION_HINTS = (
+    "FinTrekk Capital",
+    "RC Capital",
+    "TRUSTMF",
+    "Abakkus",
+    "WhiteOak",
+    "Helios",
+    "Capitalmind",
+    "Old Bridge",
+    "Unifi",
+    "Carnelian",
+    "Samco",
+    "Altiva SIF",
+    "PPFAS GIFT",
+    "MON100",
+    "XIRR",
+    "CAGR",
+    "TER",
+    "BER",
+    "lakhs",
+    "crores",
+)
+
+
+def transcribe_audio_via_gemini(
+    audio_bytes: bytes,
+    mime_type: str = "audio/wav",
+    api_key: str = "",
+    model: str = "gemini-3.5-flash-lite",
+    vocabulary_hints: list[str] | None = None,
+) -> str:
+    """Transcribe a recorded voice prompt into clean Indian-finance-aware English text."""
+    if not audio_bytes:
+        raise ValueError("Empty audio recording.")
+    if not api_key or not api_key.strip():
+        raise ValueError("Missing Gemini API key.")
+
+    from google import genai
+    from google.genai import types
+
+    merged_hints: list[str] = list(_CORE_TRANSCRIPTION_HINTS)
+    for hint in vocabulary_hints or []:
+        cleaned = str(hint or "").strip()
+        if cleaned and cleaned not in merged_hints:
+            merged_hints.append(cleaned)
+        if len(merged_hints) >= 60:
+            break
+
+    instruction = (
+        "Transcribe the spoken audio verbatim into clean English text for an Indian stock & mutual fund "
+        "portfolio question. If the audio contains only silence, background noise, or no intelligible speech, "
+        "return an empty string. Never invent words that were not spoken. Use these domain names ONLY as "
+        f"spelling hints when phonetically matched: {', '.join(merged_hints)}. "
+        "Return ONLY the verbatim transcript text with no quotes or commentary."
+    )
+
+    client = genai.Client(api_key=api_key.strip())
+    config = types.GenerateContentConfig(temperature=0.0, http_options=types.HttpOptions(timeout=15_000))
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/wav")
+    resp, _ = _generate_content_with_fallback(
+        client=client,
+        model=model,
+        contents=[instruction, audio_part],
+        config=config,
+    )
+    text = (getattr(resp, "text", None) or "").strip()
+    return "" if text in ('""', "''") else text

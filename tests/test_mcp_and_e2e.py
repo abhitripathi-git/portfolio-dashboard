@@ -251,6 +251,62 @@ def test_mcp_holdings_detail_and_mf_holdings_detail(seeded_mcp_db: Path, mock_ma
     assert fallback_mf["totals"]["current_value"] == fallback_mf["totals"]["invested"]
 
 
+def test_mcp_mf_holdings_detail_manual_ltp_and_usd_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from core.db import get_or_create_account, init_db, upsert_mf_holdings
+
+    db_path = tmp_path / "mcp_manual_mf.db"
+    init_db(db_path, seed_default_owners=False)
+    sif_acc = get_or_create_account("Abhishek", broker="Edelweiss", account_name="Abhishek - Altiva SIF", db_path=db_path)
+    gift_acc = get_or_create_account("Abhishek", broker="PPFAS IFSC", account_name="Abhishek - PPFAS GIFT City", db_path=db_path)
+
+    upsert_mf_holdings(
+        sif_acc["id"],
+        [
+            {
+                "folio_number": "8101114443",
+                "scheme_name": "Altiva Equity Ex-Top 100 Long-Short Fund - Direct Plan Growth (SIF)",
+                "amfi_code": "ALTIVA_SIF",
+                "isin": "INF754K30094",
+                "units": 466954.362,
+                "avg_nav": 10.2794,
+                "invested_value": 4800000.0,
+                "as_of_date": "2026-11-26",
+                "extra_data": {"manual_ltp": 10.7206, "nav_date": "2026-11-25", "fund_type": "SIF"},
+            }
+        ],
+        db_path=db_path,
+    )
+    upsert_mf_holdings(
+        gift_acc["id"],
+        [
+            {
+                "folio_number": "10004193",
+                "scheme_name": "Parag Parikh IFSC NASDAQ 100 FoF - Direct Growth (GIFT City USD)",
+                "amfi_code": "PPFAS_GIFT",
+                "units": 170.364,
+                "avg_nav": 120.4269,
+                "invested_value": 20516.4,
+                "as_of_date": "2026-11-26",
+                "region": "Foreign",
+                "extra_data": {"cost_currency": "USD", "live_currency": "USD", "manual_ltp": 109.3615},
+            }
+        ],
+        db_path=db_path,
+    )
+
+    monkeypatch.setattr(mcp_server, "DB_PATH", db_path)
+    monkeypatch.setattr("core.analytics.fetch_usdinr_rate", lambda: 90.0)
+    clear_market_cache()
+
+    res = mcp_server.get_mf_holdings_detail(owner="Abhishek")
+    _assert_json_serializable(res)
+    by_code = {m["amfi_code"]: m for m in res["mf_holdings"]}
+    assert by_code["ALTIVA_SIF"]["current_nav"] == pytest.approx(10.7206)
+    assert by_code["ALTIVA_SIF"]["current_value"] == pytest.approx(466954.362 * 10.7206, rel=1e-4)
+    assert by_code["PPFAS_GIFT"]["invested_value"] == pytest.approx(20516.4 * 90.0, rel=1e-4)
+    assert by_code["PPFAS_GIFT"]["current_value"] == pytest.approx(170.364 * 109.3615 * 90.0, rel=1e-4)
+
+
 def test_mcp_transactions_history_filters(seeded_mcp_db: Path):
     rel_txs = mcp_server.get_transactions_history(
         owner="Abhishek",
