@@ -15,6 +15,7 @@ from ui import (
     render_holdings_tab,
     render_overview_tab,
     render_sidebar,
+    render_tax_tab,
     render_upload_tab,
 )
 from ui.data_service import get_data_version, get_enriched_snapshot, trigger_background_warmup
@@ -124,6 +125,7 @@ def main() -> None:
         ("benchmarks", ":material/monitoring: Benchmarks"),
         ("holdings", ":material/account_balance_wallet: Holdings"),
         ("alt_assets", ":material/account_balance: Alt Assets"),
+        ("tax", ":material/receipt_long: Tax & Advance Tax"),
         ("upload", ":material/upload_file: Upload & Data"),
         ("gemini", ":material/auto_awesome: Ask Gemini"),
     ]
@@ -152,6 +154,8 @@ def main() -> None:
         render_holdings_tab(snapshot, selection)
     elif active_tab == "alt_assets":
         render_alt_assets_tab(snapshot, selection)
+    elif active_tab == "tax":
+        render_tax_tab(selection)
     elif active_tab == "upload":
         render_upload_tab(selection)
     elif active_tab == "gemini":

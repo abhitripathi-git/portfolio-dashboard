@@ -42,6 +42,51 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
         conn.close()
 
 
+def get_tax_profile(
+    owner: str,
+    fy: str = "2026-27",
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch stored tax profile JSON dict for an owner and financial year."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT data_json, updated_at FROM tax_profiles WHERE owner = ? AND fy = ?",
+            (owner.strip().title(), fy.strip()),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row["data_json"] or "{}")
+    except Exception:
+        data = {}
+    data["_updated_at"] = row["updated_at"]
+    return data
+
+
+def upsert_tax_profile(
+    owner: str,
+    fy: str,
+    data: dict[str, Any],
+    db_path: Path | str | None = None,
+) -> str:
+    """Persist tax profile JSON for an owner and financial year."""
+    now = _utc_now()
+    clean = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    payload = json.dumps(clean)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO tax_profiles (owner, fy, data_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(owner, fy) DO UPDATE SET
+                data_json = excluded.data_json,
+                updated_at = excluded.updated_at
+            """,
+            (owner.strip().title(), fy.strip(), payload, now),
+        )
+    return now
+
+
 def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True) -> Path:
     """Initialize SQLite tables and indexes if they do not exist."""
     path = Path(db_path) if db_path else DB_PATH
@@ -193,6 +238,15 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 small_pct REAL NOT NULL DEFAULT 0.0,
                 other_pct REAL NOT NULL DEFAULT 0.0,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tax_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner TEXT NOT NULL DEFAULT 'Abhishek',
+                fy TEXT NOT NULL DEFAULT '2026-27',
+                data_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                UNIQUE(owner, fy)
             );
             """
         )
@@ -1176,3 +1230,48 @@ def run_readonly_query(
         return [_row_to_dict(r) for r in rows]
     finally:
         conn.close()
+
+
+def get_tax_profile(
+    owner: str,
+    fy: str = "2026-27",
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch stored tax profile JSON dict for an owner and financial year."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT data_json, updated_at FROM tax_profiles WHERE owner = ? AND fy = ?",
+            (owner.strip().title(), fy.strip()),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row["data_json"] or "{}")
+    except Exception:
+        data = {}
+    data["_updated_at"] = row["updated_at"]
+    return data
+
+
+def upsert_tax_profile(
+    owner: str,
+    fy: str,
+    data: dict[str, Any],
+    db_path: Path | str | None = None,
+) -> str:
+    """Persist tax profile JSON for an owner and financial year."""
+    now = _utc_now()
+    clean = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    payload = json.dumps(clean)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO tax_profiles (owner, fy, data_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(owner, fy) DO UPDATE SET
+                data_json = excluded.data_json,
+                updated_at = excluded.updated_at
+            """,
+            (owner.strip().title(), fy.strip(), payload, now),
+        )
+    return now
