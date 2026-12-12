@@ -191,7 +191,7 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
         return {"ok": False, "message": f"git add failed: {add_res.stderr.strip()}"}
 
     status_res = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=str(root), env=env, capture_output=True, text=True
+        ["git", "status", "--porcelain", "-uno"], cwd=str(root), env=env, capture_output=True, text=True
     )
     committed = False
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
