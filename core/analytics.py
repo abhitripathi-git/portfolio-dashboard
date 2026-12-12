@@ -1506,6 +1506,11 @@ def compute_cap_distribution(
         filtered = [h for h in holdings if h.get("asset_class") == "EQUITY"]
     elif seg == "Mutual Funds Only":
         filtered = [h for h in holdings if h.get("asset_class") == "MF"]
+    elif seg == "India Equities":
+        filtered = [
+            h for h in holdings
+            if str(h.get("region") or "India").strip().lower() != "foreign"
+        ]
     elif seg in ("All Combined", "All", ""):
         filtered = list(holdings)
     else:

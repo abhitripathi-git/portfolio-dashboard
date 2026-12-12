@@ -416,7 +416,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             st.subheader("Market-Cap Distribution")
         with c_cap_seg:
             adv_choices = sorted({str(h.get("advisory_source") or "Self").strip() for h in holdings})
-            seg_options = ["All Combined", "Equities Only", "Mutual Funds Only"] + adv_choices
+            seg_options = ["All Combined", "India Equities", "Equities Only", "Mutual Funds Only"] + adv_choices
             cap_segment = st.selectbox(
                 "Segment",
                 options=seg_options,
