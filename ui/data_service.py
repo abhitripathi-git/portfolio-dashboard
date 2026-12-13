@@ -613,8 +613,9 @@ def start_cap_split_refresh(
     model: str,
     db_path: Path,
 ) -> None:
-    """Launch Gemini market-cap split fetch in background so Overview never blocks."""
+    """Launch live AMC disclosure + SEBI market-cap split fetch in background (Gemini fallback for unresolved items)."""
     from core.gemini_chat import fetch_cap_allocations_via_gemini
+    from core.market_data import fetch_real_cap_allocations
 
     job_key = (owner, str(db_path))
     with _BG_LOCK:
@@ -627,14 +628,31 @@ def start_cap_split_refresh(
 
     def _run() -> None:
         try:
-            res = fetch_cap_allocations_via_gemini(
-                holdings=holdings_copy,
-                api_key=api_key,
-                model=model,
-                db_path=db_path,
-            )
+            real_res = fetch_real_cap_allocations(holdings=holdings_copy, db_path=db_path)
+            saved_total = int(real_res.get("saved") or 0)
+            model_note = str(real_res.get("model") or "AMFI/Groww+Yahoo")
+            unresolved = list(real_res.get("unresolved") or [])
+            if unresolved and api_key and api_key.strip():
+                try:
+                    gem_res = fetch_cap_allocations_via_gemini(
+                        holdings=unresolved,
+                        api_key=api_key,
+                        model=model,
+                        db_path=db_path,
+                    )
+                    saved_total += int(gem_res.get("saved") or 0)
+                    model_note = f"{model_note} + {gem_res.get('model', model)}"
+                except Exception as gem_exc:
+                    if saved_total == 0:
+                        raise gem_exc
+            elif saved_total == 0 and unresolved and not (api_key and api_key.strip()):
+                raise ValueError("Could not resolve public disclosures and GEMINI_API_KEY is missing for fallback.")
             with _BG_LOCK:
-                _CAP_JOBS[job_key] = {"state": "done", "res": res, "error": None}
+                _CAP_JOBS[job_key] = {
+                    "state": "done",
+                    "res": {"saved": saved_total, "model": model_note},
+                    "error": None,
+                }
         except Exception as exc:
             with _BG_LOCK:
                 _CAP_JOBS[job_key] = {"state": "error", "res": None, "error": str(exc) or type(exc).__name__}

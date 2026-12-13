@@ -678,13 +678,15 @@ def fetch_cap_allocations_via_gemini(
     from google.genai import types
 
     prompt = (
-        "Estimate the current SEBI-aligned market-cap allocation percentages (large, mid, small, other) "
-        "for each Indian/foreign stock, ETF, or mutual fund below.\n"
+        "Estimate the latest actual SEBI-aligned market-cap allocation percentages (large, mid, small, other) "
+        "for each Indian/foreign stock, ETF, or mutual fund below based on its real portfolio disclosure.\n"
+        "- Do NOT guess generic Flexi-Cap category averages (~55% large): many Indian boutique Flexi Cap / Multi Cap funds "
+        "(e.g. Capitalmind Flexi Cap ~13%L/42%M/44%S, Old Bridge Flexi Cap ~34%L/21%M/42%S, Unifi Flexi Cap ~43%L/9%M/45%S) "
+        "run heavy Mid+Small tilts, whereas Helios Mid Cap is ~10-15%L/65-72%M and WhiteOak Flexi Cap is ~55%L/11%M/27%S.\n"
         "- For an individual stock or pure index ETF (e.g. Nifty 50 / NASDAQ 100), put 100 in its primary cap "
         "bucket (or 100 in 'other' for Liquid ETFs).\n"
-        "- For mutual funds / SIFs, give approximate portfolio weights summing to 100.\n"
         "- Return ONLY a JSON object mapping each exact 'key' string to {\"large\": number, \"mid\": number, "
-        "\"small\": number, \"other\": number}.\n\n"
+        "\"small\": number, \"other\": number} where values sum to 100.\n\n"
         f"ASSETS={json.dumps(list(seen.values()), ensure_ascii=False, separators=(',', ':'))}"
     )
 

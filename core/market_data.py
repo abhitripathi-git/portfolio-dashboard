@@ -1094,3 +1094,254 @@ def fetch_stock_splits(
     except Exception as exc:
         logger.debug("Failed to fetch splits for %s (%s): %s", symbol, ysym, exc)
         return pd.Series(dtype=float)
+
+
+SEBI_LARGE_CAP_CUTOFF_CR = 106_346.0  # AMFI Rank 100 cutoff (~₹1,06,346 Cr)
+SEBI_MID_CAP_CUTOFF_CR = 33_664.0     # AMFI Rank 250 cutoff (~₹33,664 Cr)
+
+
+def _classify_sebi_cap_cr(mcap_cr: float | None) -> str:
+    if mcap_cr is None or mcap_cr <= 0:
+        return "other"
+    if mcap_cr >= SEBI_LARGE_CAP_CUTOFF_CR:
+        return "large"
+    if mcap_cr >= SEBI_MID_CAP_CUTOFF_CR:
+        return "mid"
+    return "small"
+
+
+def _strip_futures_company_name(raw_name: str) -> str:
+    txt = re.sub(r"\s+(Futures?|Fut|Index|ID)\s*$", "", str(raw_name or "").strip(), flags=re.I)
+    txt = re.sub(r"\s+(Ltd\.?|Limited)\s*$", "", txt, flags=re.I).strip()
+    return txt
+
+
+def fetch_real_cap_allocations(
+    holdings: list[dict[str, Any]],
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compute real SEBI Large/Mid/Small/Cash % from live market caps and Groww AMC portfolio disclosures."""
+    from core.db import upsert_cap_allocations
+
+    sess = _get_http_session()
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    eq_items: dict[str, dict[str, str]] = {}
+    mf_items: dict[str, dict[str, str]] = {}
+    for h in holdings:
+        if str(h.get("region") or "India").strip().lower() == "foreign":
+            continue
+        is_eq = h.get("asset_class") == "EQUITY"
+        key = str(h.get("symbol") if is_eq else h.get("scheme_name") or "").strip()
+        if not key:
+            continue
+        ukey = key.upper()
+        if is_eq:
+            eq_items.setdefault(ukey, {"key": ukey, "symbol": key, "name": str(h.get("company_name") or key)})
+        else:
+            mf_items.setdefault(ukey, {"key": ukey, "scheme_name": key, "amfi_code": str(h.get("amfi_code") or "").strip()})
+
+    rows_to_save: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
+    resolved_keys: set[str] = set()
+
+    # 1. Direct Indian Equities (SEBI rank cutoffs on live NSE/BSE marketCap)
+    for ukey, meta in eq_items.items():
+        if "LIQUID" in ukey or "OVERNIGHT" in ukey:
+            rows_to_save.append(
+                {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 0.0, "mid_pct": 0.0, "small_pct": 0.0, "other_pct": 100.0}
+            )
+            resolved_keys.add(ukey)
+            continue
+        mc_cr: float | None = None
+        ysym = resolve_yahoo_symbol(meta["symbol"], db_path=db_path)
+        try:
+            with _YF_LOCK:
+                fi = yf.Ticker(ysym).fast_info
+            raw_mc = fi.get("marketCap") if hasattr(fi, "get") else getattr(fi, "market_cap", None)
+            if raw_mc and float(raw_mc) > 0:
+                mc_cr = float(raw_mc) / 1e7
+        except Exception:
+            mc_cr = None
+        if mc_cr is not None:
+            bucket = _classify_sebi_cap_cr(mc_cr)
+            rows_to_save.append(
+                {
+                    "asset_key": ukey,
+                    "asset_class": "EQUITY",
+                    "large_pct": 100.0 if bucket == "large" else 0.0,
+                    "mid_pct": 100.0 if bucket == "mid" else 0.0,
+                    "small_pct": 100.0 if bucket == "small" else 0.0,
+                    "other_pct": 100.0 if bucket == "other" else 0.0,
+                }
+            )
+            resolved_keys.add(ukey)
+
+    # 2. Mutual Funds (Latest AMC portfolio disclosure via Groww public scheme API)
+    mf_disclosures: dict[str, list[dict[str, Any]]] = {}
+
+    def _fetch_mf_disclosure(ukey: str, meta: dict[str, str]) -> tuple[str, list[dict[str, Any]]]:
+        sname = meta["scheme_name"]
+        amfi = meta["amfi_code"]
+        short_q = re.sub(r"\s*[-–]\s*(Direct|Regular|Growth|Option|Plan).*$", "", sname, flags=re.I).strip() or sname
+        for q_str in (short_q, " ".join(short_q.split()[:4])):
+            if not q_str:
+                continue
+            try:
+                res = sess.get(
+                    "https://groww.in/v1/api/search/v3/query/global/st_p_query",
+                    params={"page": 0, "query": q_str, "size": 6, "web": "true"},
+                    headers=headers,
+                    timeout=8,
+                ).json()
+                candidates = [c.get("search_id") for c in (res.get("data", {}).get("content") or []) if c.get("search_id")]
+                ordered = [c for c in candidates if "direct" in c] + [c for c in candidates if "direct" not in c]
+                fallback_holdings: list[dict[str, Any]] | None = None
+                for sid in ordered:
+                    d = sess.get(
+                        f"https://groww.in/v1/api/data/mf/web/v4/scheme/search/{sid}",
+                        headers=headers,
+                        timeout=8,
+                    ).json()
+                    h_list = d.get("holdings") or []
+                    if not h_list:
+                        continue
+                    if amfi and str(d.get("scheme_code") or "").strip() == amfi:
+                        return ukey, h_list
+                    if fallback_holdings is None:
+                        fallback_holdings = h_list
+                if fallback_holdings:
+                    return ukey, fallback_holdings
+            except Exception as exc:
+                logger.debug("Groww scheme lookup failed for %s: %s", sname, exc)
+        return ukey, []
+
+    if mf_items:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for ukey, h_list in [f.result() for f in [pool.submit(_fetch_mf_disclosure, k, m) for k, m in mf_items.items()]]:
+                if h_list:
+                    mf_disclosures[ukey] = h_list
+
+    # Resolve any Equity futures missing stock_search_id (e.g. "Maruti Suzuki India Ltd Futures")
+    deriv_sids: dict[str, str] = {}
+    missing_deriv_names = sorted(
+        {
+            str(item.get("company_name") or "").strip()
+            for h_list in mf_disclosures.values()
+            for item in h_list
+            if str(item.get("nature_name") or "").upper() == "EQUITY"
+            and not item.get("stock_search_id")
+            and item.get("company_name")
+            and not any(idx_kw in str(item.get("company_name")).upper() for idx_kw in ("NIFTY", "SENSEX", "BANKEX"))
+        }
+    )
+
+    def _resolve_stock_sid(raw_name: str) -> tuple[str, str | None]:
+        clean = _strip_futures_company_name(raw_name)
+        if not clean:
+            return raw_name, None
+        try:
+            r = sess.get(
+                "https://groww.in/v1/api/search/v3/query/global/st_p_query",
+                params={"page": 0, "query": clean, "size": 3, "web": "true"},
+                headers=headers,
+                timeout=6,
+            ).json()
+            for c in (r.get("data", {}).get("content") or []):
+                if str(c.get("entity_type") or "").lower() == "stocks" and c.get("search_id"):
+                    return raw_name, str(c["search_id"])
+            for c in (r.get("data", {}).get("content") or []):
+                if c.get("search_id"):
+                    return raw_name, str(c["search_id"])
+        except Exception:
+            pass
+        return raw_name, None
+
+    if missing_deriv_names:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for raw_n, resolved_sid in [f.result() for f in [pool.submit(_resolve_stock_sid, n) for n in missing_deriv_names]]:
+                if resolved_sid:
+                    deriv_sids[raw_n] = resolved_sid
+
+    all_stock_sids = sorted(
+        {
+            str(item["stock_search_id"])
+            for h_list in mf_disclosures.values()
+            for item in h_list
+            if str(item.get("nature_name") or "").upper() == "EQUITY" and item.get("stock_search_id")
+        }
+        | set(deriv_sids.values())
+    )
+
+    mcap_by_sid: dict[str, float] = {}
+
+    def _fetch_stock_mcap_cr(stock_sid: str) -> tuple[str, float | None]:
+        try:
+            j = sess.get(
+                f"https://groww.in/v1/api/stocks_data/v1/company/search_id/{stock_sid}",
+                params={"page": 0, "size": 10},
+                headers=headers,
+                timeout=6,
+            ).json()
+            for f in (j.get("fundamentals") or []):
+                if "market cap" in str(f.get("name") or "").lower():
+                    num_s = re.sub(r"[^0-9.]", "", str(f.get("value") or "").replace(",", ""))
+                    if num_s:
+                        return stock_sid, float(num_s)
+        except Exception:
+            pass
+        return stock_sid, None
+
+    if all_stock_sids:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for stock_sid, mc_val in [f.result() for f in [pool.submit(_fetch_stock_mcap_cr, sid) for sid in all_stock_sids]]:
+                if mc_val is not None:
+                    mcap_by_sid[stock_sid] = mc_val
+
+    for ukey, h_list in mf_disclosures.items():
+        buckets = {"large": 0.0, "mid": 0.0, "small": 0.0, "other": 0.0}
+        for item in h_list:
+            w = float(item.get("corpus_per") or 0.0)
+            if w <= 0:
+                continue
+            nat = str(item.get("nature_name") or "").upper()
+            if nat != "EQUITY":
+                buckets["other"] += w
+                continue
+            cname = str(item.get("company_name") or "").strip()
+            if not item.get("stock_search_id") and any(k in cname.upper() for k in ("NIFTY", "SENSEX", "BANKEX")):
+                buckets["large"] += w
+                continue
+            sid = str(item.get("stock_search_id") or deriv_sids.get(cname) or "")
+            buckets[_classify_sebi_cap_cr(mcap_by_sid.get(sid))] += w
+
+        tot = sum(buckets.values())
+        if tot > 0:
+            sc = 100.0 / tot
+            rows_to_save.append(
+                {
+                    "asset_key": ukey,
+                    "asset_class": "MF",
+                    "large_pct": round(buckets["large"] * sc, 2),
+                    "mid_pct": round(buckets["mid"] * sc, 2),
+                    "small_pct": round(buckets["small"] * sc, 2),
+                    "other_pct": round(buckets["other"] * sc, 2),
+                }
+            )
+            resolved_keys.add(ukey)
+
+    for h in holdings:
+        if str(h.get("region") or "India").strip().lower() == "foreign":
+            continue
+        is_eq = h.get("asset_class") == "EQUITY"
+        key = str(h.get("symbol") if is_eq else h.get("scheme_name") or "").strip().upper()
+        if key and key not in resolved_keys:
+            unresolved.append(h)
+
+    saved = upsert_cap_allocations(rows_to_save, db_path=db_path) if rows_to_save else 0
+    return {
+        "saved": saved,
+        "resolved": len(resolved_keys),
+        "unresolved": unresolved,
+        "model": "AMFI/Groww+Yahoo",
+    }

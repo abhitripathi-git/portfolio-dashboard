@@ -12,7 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core.analytics import compute_cap_distribution
-from core.db import query_transactions
+from core.db import query_transactions, upsert_cap_allocations
 from core.gemini_chat import load_env_api_key
 from ui.data_service import (
     get_cached_tab_metadata,
@@ -441,23 +441,20 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     width="stretch",
                     key="overview_refresh_cap_btn",
                     disabled=is_cap_running,
-                    help="Sends your unique stock & MF names to Gemini in the background and caches Large/Mid/Small % in SQLite.",
+                    help="Computes SEBI Large/Mid/Small/Cash % from live AMC MF disclosures & equity market caps (Gemini fallback only if missing).",
                 )
 
             if refresh_cap:
                 api_key = st.session_state.get("gemini_api_key") or load_env_api_key()
-                if not api_key:
-                    st.warning("Set your `GEMINI_API_KEY` in **Ask Gemini → Settings & Configuration** first.")
-                else:
-                    model_choice = st.session_state.get("gemini_model_choice", "gemini-3.6-flash")
-                    start_cap_split_refresh(
-                        owner=selection.owner,
-                        holdings=holdings,
-                        api_key=api_key,
-                        model=model_choice,
-                        db_path=db_path,
-                    )
-                    st.rerun(scope="app")
+                model_choice = st.session_state.get("gemini_model_choice", "gemini-3.6-flash")
+                start_cap_split_refresh(
+                    owner=selection.owner,
+                    holdings=holdings,
+                    api_key=api_key or "",
+                    model=model_choice,
+                    db_path=db_path,
+                )
+                st.rerun(scope="app")
 
             cap_status = get_cap_split_status(selection.owner, db_path)
             if cap_status.get("state") == "done":
@@ -549,6 +546,55 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     style_plotly_fig(fig_cap, title=f"Cap Split — {cap_segment}", height=260)
                     fig_cap.update_layout(showlegend=False, hovermode="closest", yaxis_title="", xaxis_title="Weight %", xaxis_range=[0, 115])
                     st.plotly_chart(fig_cap, width="stretch")
+
+                editable_rows = [r for r in cap_dist.get("breakdown", []) if not r.get("is_foreign")]
+                if editable_rows:
+                    with st.expander("Inspect & Override Asset Cap Weights", expanded=False):
+                        bd_df = pd.DataFrame(editable_rows)[
+                            ["asset_key", "asset_class", "value", "weight_pct", "large_pct", "mid_pct", "small_pct", "other_pct"]
+                        ]
+                        edited_caps = st.data_editor(
+                            bd_df,
+                            key=f"cap_breakdown_editor_{cap_segment}",
+                            width="stretch",
+                            hide_index=True,
+                            disabled=["asset_key", "asset_class", "value", "weight_pct"],
+                            column_config={
+                                "asset_key": "Asset / Fund",
+                                "asset_class": "Class",
+                                "value": st.column_config.NumberColumn("Value (₹)", format="₹%,.0f"),
+                                "weight_pct": st.column_config.NumberColumn("Share %", format="%.1f%%"),
+                                "large_pct": st.column_config.NumberColumn("Large %", min_value=0.0, max_value=100.0, format="%.1f%%"),
+                                "mid_pct": st.column_config.NumberColumn("Mid %", min_value=0.0, max_value=100.0, format="%.1f%%"),
+                                "small_pct": st.column_config.NumberColumn("Small %", min_value=0.0, max_value=100.0, format="%.1f%%"),
+                                "other_pct": st.column_config.NumberColumn("Cash/Other %", min_value=0.0, max_value=100.0, format="%.1f%%"),
+                            },
+                        )
+                        if st.button("Save Cap Weight Overrides", key=f"save_cap_override_{cap_segment}"):
+                            save_rows: list[dict[str, Any]] = []
+                            for r in edited_caps.to_dict(orient="records"):
+                                lg = max(0.0, float(r.get("large_pct") or 0.0))
+                                md = max(0.0, float(r.get("mid_pct") or 0.0))
+                                sm = max(0.0, float(r.get("small_pct") or 0.0))
+                                ot = max(0.0, float(r.get("other_pct") or 0.0))
+                                tot = lg + md + sm + ot
+                                if tot <= 0:
+                                    continue
+                                sc = 100.0 / tot
+                                save_rows.append(
+                                    {
+                                        "asset_key": str(r["asset_key"]).strip().upper(),
+                                        "asset_class": str(r["asset_class"]).strip().upper(),
+                                        "large_pct": round(lg * sc, 2),
+                                        "mid_pct": round(md * sc, 2),
+                                        "small_pct": round(sm * sc, 2),
+                                        "other_pct": round(ot * sc, 2),
+                                    }
+                                )
+                            saved = upsert_cap_allocations(save_rows, db_path=db_path)
+                            get_cached_tab_metadata.clear()
+                            st.toast(f"Saved manual cap overrides for {saved} assets.")
+                            st.rerun(scope="fragment")
 
         _render_cap_distribution_fragment()
 

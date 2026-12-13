@@ -1429,46 +1429,70 @@ def compare_mf_vs_benchmark(
             [], included_labels, warnings,
         )
 
-    aligned_navs = nav_df.reindex(calendar).ffill().bfill()
+    # Forward-fill missing holiday gaps ONLY (do NOT back-fill pre-launch dates; new launches enter via TWR chaining)
+    aligned_navs = nav_df.reindex(calendar).ffill()
     aligned_bench = (
         bench_series.reindex(calendar).ffill().bfill()
         if bench_series is not None and not bench_series.empty
         else None
     )
 
-    def val_on(ts: pd.Timestamp) -> float:
-        total = 0.0
+    def _active_values(ts: pd.Timestamp) -> dict[str, float]:
+        out: dict[str, float] = {}
         for k, s_nav in aligned_navs.items():
             px = s_nav.loc[ts]
             if pd.notna(px) and float(px) > 0:
-                total += units_map[k] * float(px)
-        return total
+                out[k] = units_map[k] * float(px)
+        return out
 
-    v0 = val_on(calendar[0])
+    prev_vals = _active_values(calendar[0])
+    v0 = sum(prev_vals.values())
+    net_inv = v0
     b0 = float(aligned_bench.iloc[0]) if (aligned_bench is not None and not aligned_bench.dropna().empty and float(aligned_bench.iloc[0]) > 0) else None
     bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
+    twr_index = 100.0
+    xirr_p_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if v0 > 0 else []
+    xirr_b_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if (v0 > 0 and b0) else []
 
     timeseries: list[dict[str, Any]] = []
-    for ts in calendar:
-        pv = val_on(ts)
-        p_idx = (pv / v0 * 100.0) if v0 > 0 else 100.0
+    for idx_i, ts in enumerate(calendar):
+        curr_vals = prev_vals if idx_i == 0 else _active_values(ts)
+        pv = sum(curr_vals.values())
+        bx = float(aligned_bench.loc[ts]) if aligned_bench is not None else float("nan")
+        has_bx = pd.notna(bx) and bx > 0
+
+        if idx_i > 0:
+            prev_active_sum = sum(prev_vals.values())
+            same_active_sum = sum(curr_vals[k] for k in prev_vals if k in curr_vals)
+            new_launch_sum = sum(v for k, v in curr_vals.items() if k not in prev_vals)
+            if prev_active_sum > 0:
+                twr_index *= same_active_sum / prev_active_sum
+            elif pv > 0 and v0 <= 0:
+                v0 = pv
+            if new_launch_sum > 0:
+                net_inv += new_launch_sum
+                xirr_p_cfs.append((ts.date(), -new_launch_sum))
+                if has_bx:
+                    bench_units += new_launch_sum / bx
+                    xirr_b_cfs.append((ts.date(), -new_launch_sum))
+
+        prev_vals = curr_vals
+        p_idx = twr_index
         p_ret = p_idx - 100.0
 
         b_val: float | None = None
         b_idx: float | None = None
         b_ret: float | None = None
-        if aligned_bench is not None and b0:
-            bx = float(aligned_bench.loc[ts])
-            if pd.notna(bx) and bx > 0:
-                b_val = bench_units * bx
-                b_idx = bx / b0 * 100.0
-                b_ret = b_idx - 100.0
+        if has_bx and b0:
+            b_val = bench_units * bx
+            b_idx = bx / b0 * 100.0
+            b_ret = b_idx - 100.0
 
         timeseries.append(
             {
                 "date": ts.date().isoformat(),
                 "portfolio_value": round(pv, 2),
-                "net_invested": round(v0, 2),
+                "net_invested": round(net_inv, 2),
                 "benchmark_value": round(b_val, 2) if b_val is not None else None,
                 "portfolio_index": round(p_idx, 4),
                 "benchmark_index": round(b_idx, 4) if b_idx is not None else None,
@@ -1479,9 +1503,9 @@ def compare_mf_vs_benchmark(
 
     v_end = timeseries[-1]["portfolio_value"]
     b_end = timeseries[-1]["benchmark_value"]
-    d0, dn = calendar[0].date(), calendar[-1].date()
-    port_xirr = compute_xirr([(d0, -v0), (dn, v_end)]) if v0 > 0 else None
-    bench_xirr = compute_xirr([(d0, -v0), (dn, b_end)]) if (v0 > 0 and b_end is not None) else None
+    dn = calendar[-1].date()
+    port_xirr = compute_xirr(xirr_p_cfs + [(dn, v_end)]) if (xirr_p_cfs and v_end >= 0) else None
+    bench_xirr = compute_xirr(xirr_b_cfs + [(dn, b_end)]) if (xirr_b_cfs and b_end is not None) else None
     port_ret = timeseries[-1]["portfolio_return_pct"]
     bench_ret = timeseries[-1]["benchmark_return_pct"]
     alpha_twr = round(port_ret - bench_ret, 2) if bench_ret is not None else None
@@ -1501,7 +1525,7 @@ def compare_mf_vs_benchmark(
             "end_date": end_iso,
             "portfolio_start_value": round(v0, 2),
             "portfolio_end_value": round(v_end, 2),
-            "net_invested": round(v0, 2),
+            "net_invested": round(net_inv, 2),
             "portfolio_simple_return_pct": round(port_ret, 2),
             "portfolio_twr_pct": round(port_ret, 2),
             "portfolio_xirr": round(port_xirr, 6) if port_xirr is not None else None,
@@ -1701,10 +1725,14 @@ def compare_combined_portfolio_vs_benchmark(
     if include_mf and mf_ts:
         warns.append("MF sleeve is simulated using current units × historical AMFI NAVs (snapshot unit replay).")
 
+    comb_net_inv = float(eq_sum.get("net_invested") or 0.0) + (
+        float((mf_res or {}).get("summary", {}).get("net_invested") or 0.0) if (include_mf and mf_ts) else 0.0
+    ) + static_mf_inr
     summary = {
         **eq_sum,
         "portfolio_start_value": round(v0, 2),
         "portfolio_end_value": round(v_end, 2),
+        "net_invested": round(comb_net_inv, 2),
         "portfolio_twr_pct": round(port_twr, 2),
         "benchmark_matched_value": last_row["benchmark_value"],
         "benchmark_twr_pct": round(float(bench_twr), 2) if bench_twr is not None else None,
@@ -1751,16 +1779,32 @@ def compute_cap_distribution(
     large_val = mid_val = small_val = cash_val = foreign_val = unmapped_val = 0.0
     mapped_count = 0
     latest_ts = ""
+    by_asset: dict[str, dict[str, Any]] = {}
 
     for h in filtered:
         val = max(0.0, float(h.get("current_value") or 0.0))
         region = str(h.get("region") or "India").strip().lower()
+        is_eq = h.get("asset_class") == "EQUITY"
+        key = str(h.get("symbol") if is_eq else h.get("scheme_name") or "").strip().upper()
+        cls_name = "EQUITY" if is_eq else "MF"
         if region == "foreign":
             foreign_val += val
             mapped_count += 1
+            entry = by_asset.setdefault(
+                key or "FOREIGN",
+                {
+                    "asset_key": key or "FOREIGN",
+                    "asset_class": cls_name,
+                    "value": 0.0,
+                    "large_pct": 0.0,
+                    "mid_pct": 0.0,
+                    "small_pct": 0.0,
+                    "other_pct": 0.0,
+                    "is_foreign": True,
+                },
+            )
+            entry["value"] += val
             continue
-        is_eq = h.get("asset_class") == "EQUITY"
-        key = str(h.get("symbol") if is_eq else h.get("scheme_name") or "").strip().upper()
         cap = cap_map.get(key)
         if not cap:
             unmapped_val += val
@@ -1769,15 +1813,45 @@ def compute_cap_distribution(
         ts = str(cap.get("updated_at") or "")
         if ts > latest_ts:
             latest_ts = ts
-        large_val += val * float(cap.get("large_pct") or 0.0) / 100.0
-        mid_val += val * float(cap.get("mid_pct") or 0.0) / 100.0
-        small_val += val * float(cap.get("small_pct") or 0.0) / 100.0
-        cash_val += val * float(cap.get("other_pct") or 0.0) / 100.0
+        lg_p = float(cap.get("large_pct") or 0.0)
+        md_p = float(cap.get("mid_pct") or 0.0)
+        sm_p = float(cap.get("small_pct") or 0.0)
+        ot_p = float(cap.get("other_pct") or 0.0)
+        large_val += val * lg_p / 100.0
+        mid_val += val * md_p / 100.0
+        small_val += val * sm_p / 100.0
+        cash_val += val * ot_p / 100.0
+        entry = by_asset.setdefault(
+            key,
+            {
+                "asset_key": key,
+                "asset_class": cls_name,
+                "value": 0.0,
+                "large_pct": lg_p,
+                "mid_pct": md_p,
+                "small_pct": sm_p,
+                "other_pct": ot_p,
+                "is_foreign": False,
+            },
+        )
+        entry["value"] += val
 
     mapped_total = large_val + mid_val + small_val + cash_val + foreign_val
     total_val = mapped_total + unmapped_val
     denom = mapped_total if mapped_total > 0 else 1.0
     cash_pct = round(cash_val / denom * 100.0, 2) if mapped_total > 0 else 0.0
+    breakdown = sorted(
+        (
+            {
+                **row,
+                "value": round(row["value"], 2),
+                "weight_pct": round((row["value"] / denom * 100.0) if mapped_total > 0 else 0.0, 2),
+            }
+            for row in by_asset.values()
+        ),
+        key=lambda r: r["value"],
+        reverse=True,
+    )
 
     return {
         "segment": seg,
@@ -1800,6 +1874,7 @@ def compute_cap_distribution(
         "mapped_count": mapped_count,
         "total_count": len(filtered),
         "last_updated": latest_ts[:10] if latest_ts else "",
+        "breakdown": breakdown,
     }
 
 

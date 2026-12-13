@@ -48,7 +48,7 @@ def _detect_port(default_port: int = 8501) -> int:
 
 def schedule_server_restart(
     port: int | None = None,
-    delay_seconds: float = 0.6,
+    delay_seconds: float = 0.25,
     app_path: Path | None = None,
     log_path: Path | None = None,
 ) -> Path:
@@ -83,7 +83,7 @@ try:
 except ProcessLookupError:
     pass
 
-deadline = time.monotonic() + 3.5
+deadline = time.monotonic() + 1.2
 while time.monotonic() < deadline:
     try:
         os.kill(pid, 0)

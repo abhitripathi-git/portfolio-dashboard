@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
-import streamlit.components.v1 as components
 
 from config import DB_PATH, DEFAULT_OWNERS
 from core.db import init_db, list_accounts
@@ -88,12 +87,39 @@ def render_sidebar() -> SidebarSelection:
                 key="sidebar_restart_btn",
                 help="Kills the running Streamlit server and starts a fresh instance automatically.",
             ):
-                port = st.get_option("server.port") or 8501
-                schedule_server_restart(port=int(port), delay_seconds=0.6)
-                st.warning("Restarting dashboard server — reloading automatically...")
-                components.html(
-                    "<script>(function(){const u=window.parent.location.href;async function p(){try{const r=await fetch(u,{cache:'no-store'});if(r.ok){window.parent.location.reload();return;}}catch(e){}setTimeout(p,800);}setTimeout(p,1400);})();</script>",
-                    height=0,
+                host_hdr = ""
+                try:
+                    host_hdr = str(st.context.headers.get("Host", "") or "")
+                except Exception:
+                    host_hdr = ""
+                port_val: int | None = None
+                if ":" in host_hdr:
+                    try:
+                        port_val = int(host_hdr.rsplit(":", 1)[1])
+                    except ValueError:
+                        port_val = None
+                port = port_val or int(st.get_option("server.port") or 8501)
+                schedule_server_restart(port=port, delay_seconds=0.35)
+                st.html(
+                    "<style>"
+                    "div[data-testid='stDialog'],div[role='dialog'],[data-testid='stStatusWidget']{display:none!important;}"
+                    "#__agy_restart_ov{position:fixed;inset:0;z-index:999999;background:rgba(15,23,42,0.92);"
+                    "color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+                    "font-family:system-ui,-apple-system,sans-serif;gap:0.5rem;backdrop-filter:blur(6px);}"
+                    "</style>"
+                    "<div id='__agy_restart_ov'>"
+                    "<div style='font-size:1.15rem;font-weight:600;'>Restarting dashboard server…</div>"
+                    "<div style='font-size:0.88rem;opacity:0.75;'>Waiting for fresh server process &amp; reloading automatically</div>"
+                    "</div>"
+                    "<script>(function(){"
+                    "const u=window.location.href;"
+                    "async function p(){"
+                    "try{const r=await fetch(u,{cache:'no-store'});if(r.ok){window.location.reload();return;}}catch(e){}"
+                    "setTimeout(p,300);"
+                    "}"
+                    "setTimeout(p,900);"
+                    "})();</script>",
+                    unsafe_allow_javascript=True,
                 )
                 st.stop()
 
