@@ -25,6 +25,8 @@ from core.market_data import (
     fetch_mf_nav,
     fetch_stock_splits,
     fetch_usdinr_rate,
+    get_cached_prices_only,
+    save_disk_price_cache,
 )
 
 
@@ -230,6 +232,7 @@ def get_portfolio_snapshot(
     db_path: Path | str | None = None,
     include_xirr: bool = True,
     include_equity: bool = True,
+    live_prices: bool = True,
 ) -> dict[str, Any]:
     """Build a live portfolio snapshot for an owner (or combined) with on-demand pricing."""
     excluded_list = sorted({s.strip().upper() for s in (exclude_symbols or []) if s and s.strip()})
@@ -263,8 +266,14 @@ def get_portfolio_snapshot(
 
     latest_prices: dict[str, dict[str, Any]] = {}
     mf_nav_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    usdinr_rate: float | None = None
+    cached_at_label = ""
 
-    if unique_eq_symbols or unique_mf_keys:
+    if not live_prices:
+        latest_prices, mf_nav_cache, usdinr_rate, cached_at_label = get_cached_prices_only(
+            unique_eq_symbols, unique_mf_keys
+        )
+    elif unique_eq_symbols or unique_mf_keys:
         pool = ThreadPoolExecutor(max_workers=8)
         timed_out = False
         try:
@@ -296,17 +305,17 @@ def get_portfolio_snapshot(
     equity_invested = 0.0
     equity_current_value = 0.0
     equity_day_change = 0.0
-    usdinr_rate: float | None = None
 
     def _get_fx() -> float:
         nonlocal usdinr_rate
         if usdinr_rate is None:
-            fetched = fetch_usdinr_rate()
+            fetched = fetch_usdinr_rate() if live_prices else None
             if fetched is not None and fetched > 0:
                 usdinr_rate = fetched
             else:
                 usdinr_rate = 85.0
-                warnings.append("Live USD/INR FX unavailable; used fallback ₹85.00/USD.")
+                if live_prices:
+                    warnings.append("Live USD/INR FX unavailable; used fallback ₹85.00/USD.")
         return usdinr_rate
 
     for row in eq_rows:
@@ -507,10 +516,14 @@ def get_portfolio_snapshot(
         )
         warnings.extend(xirr_notes)
 
+    if live_prices and (latest_prices or mf_nav_cache):
+        save_disk_price_cache(latest_prices, mf_nav_cache, usdinr_rate)
+
     return {
         "owner": owner.strip().title() if owner and owner.strip().lower() not in ("all", "combined", "both", "*") else "Combined",
         "as_of_date": today.isoformat(),
-        "fetched_at": pd.Timestamp.now().strftime("%H:%M"),
+        "fetched_at": pd.Timestamp.now().strftime("%H:%M") if live_prices else (cached_at_label or "cached"),
+        "is_live": live_prices,
         "totals": {
             "invested": round(total_invested, 2),
             "current_value": round(total_current, 2),
@@ -730,6 +743,7 @@ def compare_portfolio_vs_benchmark(
             {str(tx["symbol"]).strip().upper() for tx in eq_txs} | baseline_symbols
         )
         split_since = min(earliest_tx_date, start_iso)
+        full_price_df = fetch_historical_prices(included_symbols, start_date=split_since, end_date=end_iso, db_path=db_path)
         splits_map = _build_split_multiplier_fn(included_symbols, split_since, adjust_for_splits, db_path)
 
         # Normalize transactions to adjusted share basis
@@ -773,7 +787,9 @@ def compare_portfolio_vs_benchmark(
 
         norm_txs.sort(key=lambda x: x["date"])
 
-        price_df = fetch_historical_prices(included_symbols, start_date=start_iso, end_date=end_iso, db_path=db_path)
+        price_df = full_price_df.loc[pd.Timestamp(start_iso) :] if (full_price_df is not None and not full_price_df.empty) else pd.DataFrame()
+        if price_df.empty:
+            price_df = fetch_historical_prices(included_symbols, start_date=start_iso, end_date=end_iso, db_path=db_path)
         bench_series = fetch_benchmark_series(benchmark_key=benchmark_key, start_date=start_iso, end_date=end_iso)
 
         return _simulate_transactions_vs_benchmark(

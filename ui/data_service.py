@@ -34,6 +34,7 @@ _BG_TTL_SECONDS = 300.0
 _BG_LOCK = threading.Lock()
 _BG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-warm")
 _FG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-fg")
+_SNAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snap-live")
 _BG_BENCH_RESULTS: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _BG_INFLIGHT_FUTURES: dict[tuple[Any, ...], Future[dict[str, Any]]] = {}
 DEFAULT_WARMUP_BENCHMARK = "NIFTY_MIDCAP_150"
@@ -58,6 +59,7 @@ def _run_or_join_single_flight(
     bg_key: tuple[Any, ...],
     fn: Any,
     wait: bool,
+    executor_override: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any] | None:
     """Share an in-flight Future or return fresh (<300s TTL) result; never duplicate concurrent work."""
     now = time.monotonic()
@@ -84,7 +86,7 @@ def _run_or_join_single_flight(
                     with _BG_LOCK:
                         _BG_INFLIGHT_FUTURES.pop(bg_key, None)
 
-            executor = _FG_EXECUTOR if wait else _BG_EXECUTOR
+            executor = executor_override or (_FG_EXECUTOR if wait else _BG_EXECUTOR)
             fut = executor.submit(_wrapped)
             _BG_INFLIGHT_FUTURES[bg_key] = fut
 
@@ -131,11 +133,9 @@ def default_warmup_specs(
 
 
 def trigger_background_warmup(owner: str | None, db_path: Path, version: int) -> None:
-    """Launch single-flight non-blocking warmup for default 1Y equity, MF, combined, and MF peer comparisons."""
+    """Launch non-blocking warmup for default 1Y combined benchmark and MF peer comparisons (2 workers, zero queuing)."""
     if not db_path.exists():
         return
-    for bg_key, fn in default_warmup_specs(owner=owner, db_path=db_path, version=version):
-        _run_or_join_single_flight(bg_key, fn, wait=False)
     today = date.today()
     start_1y = (today - timedelta(days=365)).isoformat()
     end_iso = today.isoformat()
@@ -163,12 +163,32 @@ def cached_snapshot(
     version: int,
 ) -> dict[str, Any]:
     _ = version
-    return get_portfolio_snapshot(
-        owner=owner,
-        include_mf=include_mf,
-        db_path=Path(db_path_str),
-        include_xirr=False,
+    bg_key = ("snap", owner, include_mf, db_path_str, version)
+    res = _run_or_join_single_flight(
+        bg_key,
+        lambda: get_portfolio_snapshot(
+            owner=owner,
+            include_mf=include_mf,
+            db_path=Path(db_path_str),
+            include_xirr=False,
+            live_prices=True,
+        ),
+        wait=True,
+        executor_override=_SNAP_EXECUTOR,
     )
+    assert res is not None
+    return res
+
+
+def is_snapshot_live_ready(owner: str | None, db_path: Path, version: int) -> bool:
+    """Return True when the background live snapshot has finished (or is not running)."""
+    bg_key = ("snap", owner, True, str(db_path), version)
+    with _BG_LOCK:
+        cached = _BG_BENCH_RESULTS.get(bg_key)
+        if cached is not None and (time.monotonic() - cached[0]) < _BG_TTL_SECONDS:
+            return True
+        fut = _BG_INFLIGHT_FUTURES.get(bg_key)
+        return fut is None or fut.done()
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -247,28 +267,6 @@ def cached_benchmark_comparison(
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def cached_mf_peer_comparison(
-    owner: str | None,
-    window: str,
-    db_path_str: str,
-    version: int,
-) -> dict[str, Any]:
-    _ = version
-    bg_key = ("mf_peer", owner, window, db_path_str, version)
-    res = _run_or_join_single_flight(
-        bg_key,
-        lambda: build_mf_peer_comparison(
-            owner=owner,
-            window=window,
-            db_path=Path(db_path_str),
-        ),
-        wait=True,
-    )
-    assert res is not None
-    return res
-
-
-@st.cache_data(ttl=300, show_spinner=False)
 def cached_mf_benchmark_comparison(
     owner: str | None,
     benchmark_key: str,
@@ -333,20 +331,14 @@ def _cached_eq_mf_rows(
     )
 
 
-def get_enriched_snapshot(
+def _enrich_raw_snapshot(
+    raw_snap: dict[str, Any],
     owner: str | None,
     account_id: int | None,
     db_path: Path,
+    version: int,
 ) -> dict[str, Any]:
-    """Return live snapshot enriched with `extra_data` and optionally filtered to `account_id`."""
-    version = get_data_version()
-    raw_snap = cached_snapshot(
-        owner=owner,
-        include_mf=True,
-        db_path_str=str(db_path),
-        version=version,
-    )
-
+    """Enrich a raw snapshot with `extra_data` and optionally filter to `account_id`."""
     eq_db_rows, mf_db_rows = _cached_eq_mf_rows(
         owner=owner,
         account_id=account_id,
@@ -440,6 +432,8 @@ def get_enriched_snapshot(
     return {
         "owner": raw_snap["owner"],
         "as_of_date": raw_snap["as_of_date"],
+        "fetched_at": raw_snap.get("fetched_at", ""),
+        "is_live": raw_snap.get("is_live", True),
         "totals": {
             "invested": round(tot_inv, 2),
             "current_value": round(tot_val, 2),
@@ -462,6 +456,58 @@ def get_enriched_snapshot(
         "excluded_symbols": raw_snap.get("excluded_symbols", []),
         "warnings": raw_snap.get("warnings", []),
     }
+
+
+def get_enriched_snapshot(
+    owner: str | None,
+    account_id: int | None,
+    db_path: Path,
+) -> dict[str, Any]:
+    """Return live snapshot enriched with `extra_data` and optionally filtered to `account_id`."""
+    version = get_data_version()
+    raw_snap = cached_snapshot(
+        owner=owner,
+        include_mf=True,
+        db_path_str=str(db_path),
+        version=version,
+    )
+    return _enrich_raw_snapshot(raw_snap, owner, account_id, db_path, version)
+
+
+def get_enriched_snapshot_progressive(
+    owner: str | None,
+    account_id: int | None,
+    db_path: Path,
+) -> tuple[dict[str, Any], bool]:
+    """Return `(snapshot, is_live_refreshing)`: paints instant cached/DB snapshot on cold start while refreshing live prices."""
+    version = get_data_version()
+    snap_key = ("snap", owner, True, str(db_path), version)
+    with _BG_LOCK:
+        cached = _BG_BENCH_RESULTS.get(snap_key)
+        is_ready = cached is not None and (time.monotonic() - cached[0]) < _BG_TTL_SECONDS
+    if is_ready:
+        return get_enriched_snapshot(owner, account_id, db_path), False
+
+    _run_or_join_single_flight(
+        snap_key,
+        lambda: get_portfolio_snapshot(
+            owner=owner,
+            include_mf=True,
+            db_path=db_path,
+            include_xirr=False,
+            live_prices=True,
+        ),
+        wait=False,
+        executor_override=_SNAP_EXECUTOR,
+    )
+    fast_raw = get_portfolio_snapshot(
+        owner=owner,
+        include_mf=True,
+        db_path=db_path,
+        include_xirr=False,
+        live_prices=False,
+    )
+    return _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version), True
 
 
 def load_db_status(db_path: Path) -> dict[str, Any]:

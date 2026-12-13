@@ -18,7 +18,13 @@ from ui import (
     render_tax_tab,
     render_upload_tab,
 )
-from ui.data_service import get_data_version, get_enriched_snapshot, trigger_background_warmup
+import ui.data_service as _data_service
+from ui.data_service import (
+    get_data_version,
+    get_enriched_snapshot,
+    trigger_background_warmup,
+)
+_ORIG_GET_ENRICHED_SNAPSHOT = get_enriched_snapshot
 from ui.formatters import inject_custom_css
 
 
@@ -74,8 +80,16 @@ def main() -> None:
     selection = render_sidebar()
     _sync_tab_widget_state((selection.owner, selection.account_id))
 
-    with st.spinner("Loading portfolio snapshot..."):
+    _prog_fn = getattr(_data_service, "get_enriched_snapshot_progressive", None)
+    if get_enriched_snapshot is not _ORIG_GET_ENRICHED_SNAPSHOT or _prog_fn is None:
         snapshot = get_enriched_snapshot(
+            owner=selection.owner,
+            account_id=selection.account_id,
+            db_path=selection.db_path,
+        )
+        is_live_refreshing = False
+    else:
+        snapshot, is_live_refreshing = _prog_fn(
             owner=selection.owner,
             account_id=selection.account_id,
             db_path=selection.db_path,
@@ -101,7 +115,12 @@ def main() -> None:
     if cost_cnt:
         fresh_parts.append(f"{cost_cnt} cost-valued")
     fetched_at = str(snapshot.get("fetched_at") or datetime.now().strftime("%H:%M"))
-    freshness_str = " · ".join(fresh_parts) + f" · {fetched_at}"
+    if is_live_refreshing:
+        freshness_str = f"cached · {fetched_at} · updating live..."
+        sync_pill = '<span class="owner-pill" style="background:rgba(59,130,246,0.16);color:#93c5fd;border-color:rgba(59,130,246,0.35);">Updating live…</span>'
+    else:
+        freshness_str = " · ".join(fresh_parts) + f" · {fetched_at}"
+        sync_pill = ""
 
     title_text = (
         f"{selection.owner_label}’s Portfolio"
@@ -116,6 +135,7 @@ def main() -> None:
         f'<div class="hero-sub">{html.escape(scope_text)} · {eq_cnt} Equities · {mf_cnt} MFs · {html.escape(freshness_str)}</div>'
         '</div>'
         '<div class="hero-badges">'
+        f'{sync_pill}'
         f'<span class="owner-pill">{html.escape(selection.owner_label)}</span>'
         '</div>'
         '</div>'
@@ -165,6 +185,16 @@ def main() -> None:
         render_upload_tab(selection)
     elif active_tab == "gemini":
         render_gemini_tab(selection, snapshot=snapshot)
+
+    if is_live_refreshing:
+        _ready_fn = getattr(_data_service, "is_snapshot_live_ready", None)
+        if _ready_fn is not None:
+            @st.fragment(run_every="0.5s")
+            def _poll_live_snapshot() -> None:
+                if _ready_fn(selection.owner, selection.db_path, get_data_version()):
+                    st.rerun(scope="app")
+
+            _poll_live_snapshot()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,9 @@ Public market histories and live prices are NEVER persisted to SQLite.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -61,15 +63,124 @@ _MFTOOL_INSTANCE: Any = None
 _HTTP_LOCK = threading.Lock()
 _HTTP_SESSION: Any = None
 _YF_LOCK = threading.RLock()
+_DISK_PRICE_LOCK = threading.Lock()
+_DISK_PRICE_CACHE_MEM: dict[str, Any] | None = None
 
 try:
     import tempfile as _tempfile
+    _DISK_PRICE_CACHE_FILE = Path(_tempfile.gettempdir()) / "portfolio_dashboard_price_cache.json"
     if hasattr(yf, "set_tz_cache_location"):
         _yf_cache_dir = Path(_tempfile.gettempdir()) / "portfolio_yf_tz_cache"
         _yf_cache_dir.mkdir(parents=True, exist_ok=True)
         yf.set_tz_cache_location(str(_yf_cache_dir))
 except Exception:
-    pass
+    _DISK_PRICE_CACHE_FILE = Path("/tmp/portfolio_dashboard_price_cache.json")
+
+
+def load_disk_price_cache() -> dict[str, Any]:
+    """Load last-known equity prices, MF NAVs, and USD/INR rate from local temp disk cache."""
+    global _DISK_PRICE_CACHE_MEM
+    with _DISK_PRICE_LOCK:
+        if _DISK_PRICE_CACHE_MEM is not None:
+            return _DISK_PRICE_CACHE_MEM
+        try:
+            if _DISK_PRICE_CACHE_FILE.exists():
+                data = json.loads(_DISK_PRICE_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    _DISK_PRICE_CACHE_MEM = data
+                    return data
+        except Exception:
+            pass
+        return {"eq": {}, "mf": {}, "fx": None, "saved_at": ""}
+
+
+def save_disk_price_cache(
+    latest_prices: dict[str, dict[str, Any]],
+    mf_nav_cache: dict[tuple[str, str], dict[str, Any] | None],
+    fx_rate: float | None = None,
+) -> None:
+    """Persist fetched live prices/NAVs to temp disk so cold restarts paint immediately."""
+    with _DISK_PRICE_LOCK:
+        global _DISK_PRICE_CACHE_MEM
+        existing = load_disk_price_cache_unlocked() if _DISK_PRICE_CACHE_MEM is None else dict(_DISK_PRICE_CACHE_MEM)
+        eq_map = dict(existing.get("eq") or {})
+        for sym, info in (latest_prices or {}).items():
+            if isinstance(info, dict) and info.get("price") is not None:
+                eq_map[str(sym).strip().upper()] = {
+                    "price": float(info["price"]),
+                    "prev_close": float(info["prev_close"]) if info.get("prev_close") is not None else None,
+                    "change_pct": float(info.get("change_pct") or 0.0),
+                    "currency": str(info.get("currency") or "INR"),
+                    "yahoo_symbol": str(info.get("yahoo_symbol") or sym),
+                }
+        mf_map = dict(existing.get("mf") or {})
+        for (code, name), nav_info in (mf_nav_cache or {}).items():
+            if isinstance(nav_info, dict) and nav_info.get("nav") is not None:
+                mf_map[f"{code}|{name}"] = {
+                    "nav": float(nav_info["nav"]),
+                    "scheme_code": nav_info.get("scheme_code") or code,
+                    "last_updated": str(nav_info.get("last_updated") or ""),
+                }
+        payload = {
+            "eq": eq_map,
+            "mf": mf_map,
+            "fx": float(fx_rate) if (fx_rate is not None and fx_rate > 0) else existing.get("fx"),
+            "saved_at": datetime.now().strftime("%H:%M"),
+        }
+        _DISK_PRICE_CACHE_MEM = payload
+        try:
+            tmp_path = _DISK_PRICE_CACHE_FILE.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, _DISK_PRICE_CACHE_FILE)
+        except Exception:
+            pass
+
+
+def load_disk_price_cache_unlocked() -> dict[str, Any]:
+    try:
+        if _DISK_PRICE_CACHE_FILE.exists():
+            data = json.loads(_DISK_PRICE_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"eq": {}, "mf": {}, "fx": None, "saved_at": ""}
+
+
+def get_cached_prices_only(
+    symbols: list[str],
+    mf_keys: list[tuple[str, str]],
+) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any] | None], float | None, str]:
+    """Return in-memory or disk-cached prices/NAVs with zero network I/O."""
+    disk = load_disk_price_cache()
+    disk_eq = disk.get("eq") or {}
+    disk_mf = disk.get("mf") or {}
+    saved_at = str(disk.get("saved_at") or "")
+
+    eq_out: dict[str, dict[str, Any]] = {}
+    for sym in symbols:
+        s = str(sym).strip().upper()
+        hit, val = _CACHE.get(("latest", s))
+        if hit and isinstance(val, dict) and val.get("price") is not None:
+            eq_out[s] = val
+        elif s in disk_eq:
+            eq_out[s] = disk_eq[s]
+
+    mf_out: dict[tuple[str, str], dict[str, Any] | None] = {}
+    for code, name in mf_keys:
+        hit, val = _CACHE.get(("mf_nav", code or name))
+        if hit and isinstance(val, dict) and val.get("nav") is not None:
+            mf_out[(code, name)] = val
+        else:
+            dkey = f"{code}|{name}"
+            if dkey in disk_mf:
+                mf_out[(code, name)] = disk_mf[dkey]
+            else:
+                mf_out[(code, name)] = None
+
+    fx_hit, fx_val = _CACHE.get(("fx", "USDINR"))
+    fx_rate = float(fx_val) if (fx_hit and fx_val) else disk.get("fx")
+    return eq_out, mf_out, (float(fx_rate) if fx_rate else None), saved_at
 
 
 def _get_http_session() -> Any:
@@ -155,12 +266,13 @@ def fetch_usdinr_rate() -> float | None:
     return None
 
 
-def _extract_close_series_from_download(
+def _extract_field_series_from_download(
     data: pd.DataFrame | None,
     yahoo_symbol: str,
+    field_name: str = "Close",
     requested_count: int = 1,
 ) -> pd.Series:
-    """Extract a clean Close price Series for one ticker from yf.download output."""
+    """Extract a clean named field Series (e.g. 'Close' or 'Stock Splits') for one ticker from yf.download output."""
     if data is None or data.empty:
         return pd.Series(dtype=float)
 
@@ -170,8 +282,8 @@ def _extract_close_series_from_download(
     if isinstance(cols, pd.MultiIndex):
         level0 = list(cols.get_level_values(0))
         level1 = list(cols.get_level_values(1))
-        if "Close" in level0:
-            sub = data["Close"]
+        if field_name in level0:
+            sub = data[field_name]
             if isinstance(sub, pd.Series):
                 series = sub
             elif yahoo_symbol in sub.columns:
@@ -180,25 +292,34 @@ def _extract_close_series_from_download(
                 series = sub.iloc[:, 0]
         elif yahoo_symbol in level0:
             sub = data[yahoo_symbol]
-            if isinstance(sub, pd.DataFrame) and "Close" in sub.columns:
-                series = sub["Close"]
-        elif "Close" in level1 and yahoo_symbol in level0:
-            series = data[(yahoo_symbol, "Close")]
+            if isinstance(sub, pd.DataFrame) and field_name in sub.columns:
+                series = sub[field_name]
+        elif field_name in level1 and yahoo_symbol in level0:
+            series = data[(yahoo_symbol, field_name)]
     else:
-        if "Close" in cols:
-            col_data = data["Close"]
+        if field_name in cols:
+            col_data = data[field_name]
             series = col_data if isinstance(col_data, pd.Series) else col_data.iloc[:, 0]
         elif yahoo_symbol in cols:
             col_data = data[yahoo_symbol]
             series = col_data if isinstance(col_data, pd.Series) else col_data.iloc[:, 0]
 
-    if series is None:
+    if series is None or series.empty:
         return pd.Series(dtype=float)
 
     clean = pd.to_numeric(series, errors="coerce").dropna()
     if clean.empty:
         return pd.Series(dtype=float)
     return _normalize_dt_index(clean)
+
+
+def _extract_close_series_from_download(
+    data: pd.DataFrame | None,
+    yahoo_symbol: str,
+    requested_count: int = 1,
+) -> pd.Series:
+    """Extract a clean Close price Series for one ticker from yf.download output."""
+    return _extract_field_series_from_download(data, yahoo_symbol, field_name="Close", requested_count=requested_count)
 
 
 _ABBREV_MAP = {
@@ -496,7 +617,7 @@ def fetch_latest_prices(
                     period="5d",
                     auto_adjust=True,
                     progress=False,
-                    threads=False,
+                    threads=True,
                 )
         except Exception as exc:
             logger.warning("Batch yf.download failed for latest prices: %s", exc)
@@ -569,17 +690,31 @@ def fetch_historical_prices(
                 start=start_iso,
                 end=yf_end_iso,
                 auto_adjust=True,
+                actions=True,
                 progress=False,
-                threads=False,
+                threads=True,
             )
     except Exception as exc:
         logger.warning("Batch historical yf.download failed: %s", exc)
 
     series_map: dict[str, pd.Series] = {}
+    batch_ok = batch_df is not None and not batch_df.empty
+    fallback_count = 0
     for sym in clean_symbols:
         ysym = sym_to_yahoo[sym]
+        # Populate split cache from batch download so _build_split_multiplier_fn avoids 150+ individual Ticker.splits calls
+        sp_raw = _extract_field_series_from_download(batch_df, ysym, field_name="Stock Splits", requested_count=len(unique_yahoo))
+        if batch_ok:
+            sp_pos = sp_raw[sp_raw > 0] if not sp_raw.empty else pd.Series(dtype=float)
+            _CACHE.set(("splits", ysym, start_iso), sp_pos.copy())
+            prev_hit, prev_val = _CACHE.get(("splits_min_dt", ysym))
+            if not prev_hit or not isinstance(prev_val, tuple) or start_iso <= prev_val[0]:
+                _CACHE.set(("splits_min_dt", ysym), (start_iso, sp_pos.copy()))
+
         s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
-        if s.empty:
+        # Only run per-ticker fallback if batch download itself failed or for <= 3 symbols
+        if s.empty and (not batch_ok or (len(unique_yahoo) <= 5 and fallback_count < 3)):
+            fallback_count += 1
             try:
                 with _YF_LOCK:
                     hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
@@ -736,6 +871,30 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
     if hit:
         return dict(cached) if cached is not None else None
 
+    # Fast path: 200-byte JSON from mfapi.in/latest via pooled HTTP session
+    if code and _get_mftool() is not None:
+        try:
+            resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}/latest", timeout=8)
+            if resp.status_code == 200:
+                payload = resp.json() or {}
+                meta = payload.get("meta") or {}
+                data_rows = payload.get("data") or []
+                if data_rows:
+                    nav_val = float(str(data_rows[0].get("nav", "0")).replace(",", ""))
+                    if nav_val > 0:
+                        res = {
+                            "scheme_code": str(meta.get("scheme_code") or code),
+                            "scheme_name": str(meta.get("scheme_name") or name or code),
+                            "nav": nav_val,
+                            "last_updated": str(data_rows[0].get("date") or ""),
+                            "plan": "Direct" if "direct" in str(meta.get("scheme_name") or name).lower() else "",
+                            "option": "Growth" if "growth" in str(meta.get("scheme_name") or name).lower() else "",
+                        }
+                        _CACHE.set(cache_key, res)
+                        return dict(res)
+        except Exception as exc:
+            logger.debug("mfapi.in latest failed for %s: %s", code, exc)
+
     mf = _get_mftool()
     if mf is None:
         return None
@@ -871,11 +1030,17 @@ def fetch_stock_splits(
         return pd.Series(dtype=float)
 
     start_ts = pd.Timestamp(start_date).normalize()
+    start_iso = start_ts.date().isoformat()
     ysym = resolve_yahoo_symbol(symbol, db_path=db_path)
-    cache_key = ("splits", ysym, start_ts.date().isoformat())
+    cache_key = ("splits", ysym, start_iso)
     hit, cached = _CACHE.get(cache_key)
     if hit:
         return cached.copy()
+    min_hit, min_val = _CACHE.get(("splits_min_dt", ysym))
+    if min_hit and isinstance(min_val, tuple) and min_val[0] <= start_iso:
+        sp_cached = min_val[1]
+        filtered_cached = sp_cached[sp_cached.index >= start_ts] if not sp_cached.empty else pd.Series(dtype=float)
+        return filtered_cached.copy()
 
     try:
         with _YF_LOCK:
