@@ -36,6 +36,8 @@ _PERSISTENT_WIDGET_KEYS = (
     "eq_advisory_filter",
     "eq_show_details",
     "mf_show_details",
+    "mf_exposure_view",
+    "mf_weight_base",
     "movers_metric_radio",
     "movers_scope_radio",
 )
