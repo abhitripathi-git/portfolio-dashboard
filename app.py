@@ -142,9 +142,7 @@ def main() -> None:
     )
     st.markdown(hero_html, unsafe_allow_html=True)
 
-    # Start warming Benchmarks in a background thread so Overview paints immediately
-    trigger_background_warmup(selection.owner, selection.db_path, get_data_version())
-
+    # Start warming Benchmarks in a background thread once Overview live snapshot isn't competing for Yahoo lock (or immediately on Benchmarks tab)
     nav_items = [
         ("overview", ":material/dashboard: Overview"),
         ("benchmarks", ":material/monitoring: Benchmarks"),
@@ -170,6 +168,9 @@ def main() -> None:
     if chosen_tab:
         st.session_state["active_nav_tab"] = chosen_tab
     active_tab = st.session_state["active_nav_tab"]
+
+    if not is_live_refreshing or active_tab == "benchmarks":
+        trigger_background_warmup(selection.owner, selection.db_path, get_data_version())
 
     if active_tab == "overview":
         render_overview_tab(snapshot, selection)

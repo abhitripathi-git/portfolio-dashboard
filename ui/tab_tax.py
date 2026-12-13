@@ -27,6 +27,7 @@ def _load_or_init(owner: str, fy: str, db_path: Any) -> dict[str, Any]:
     return base
 
 
+@st.fragment
 def render_tax_tab(selection: SidebarSelection) -> None:
     """Render the individual Income Tax & Advance Tax tab."""
     st.subheader("Income Tax & Quarterly Advance Tax (New Tax Regime)")

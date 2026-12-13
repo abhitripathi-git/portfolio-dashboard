@@ -11,8 +11,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core.db import query_other_assets, save_other_assets
-from ui.data_service import invalidate_all_caches
+from core.db import save_other_assets
+from ui.data_service import get_cached_tab_metadata, get_data_version, invalidate_all_caches
 from ui.formatters import (
     COLOR_PALETTE,
     format_inr,
@@ -30,7 +30,12 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
     mf_val = float(totals.get("mf_current_value", 0.0))
     market_val = float(totals.get("current_value", 0.0))
 
-    other_rows = query_other_assets(owner=selection.owner, db_path=db_path)
+    other_rows = get_cached_tab_metadata(
+        owner=selection.owner,
+        account_id=selection.account_id,
+        db_path_str=str(db_path),
+        version=get_data_version(),
+    )["other_rows"]
     alt_invested = sum(float(r.get("invested_value") or 0.0) for r in other_rows)
     alt_current = sum(float(r.get("current_value") or 0.0) for r in other_rows)
 
@@ -135,100 +140,104 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
 
         st.divider()
 
-    st.markdown("##### Edit & Add Alternative Assets")
-    alt_show_meta = st.toggle(
-        "Show valuation date & notes",
-        value=False,
-        key=f"alt_show_meta_{selection.owner or 'all'}",
-    )
-    all_editor_cols = ["owner", "name", "category", "invested_value", "current_value", "as_of_date", "notes"]
-    visible_cols = (
-        all_editor_cols
-        if alt_show_meta
-        else (["owner"] if selection.owner is None else []) + ["name", "category", "invested_value", "current_value"]
-    )
-    alt_df = pd.DataFrame(other_rows)[visible_cols].copy() if other_rows else pd.DataFrame(columns=visible_cols)
+    @st.fragment
+    def _render_alt_assets_editor() -> None:
+        st.markdown("##### Edit & Add Alternative Assets")
+        alt_show_meta = st.toggle(
+            "Show valuation date & notes",
+            value=False,
+            key=f"alt_show_meta_{selection.owner or 'all'}",
+        )
+        all_editor_cols = ["owner", "name", "category", "invested_value", "current_value", "as_of_date", "notes"]
+        visible_cols = (
+            all_editor_cols
+            if alt_show_meta
+            else (["owner"] if selection.owner is None else []) + ["name", "category", "invested_value", "current_value"]
+        )
+        alt_df = pd.DataFrame(other_rows)[visible_cols].copy() if other_rows else pd.DataFrame(columns=visible_cols)
 
-    edited_alt_df = st.data_editor(
-        alt_df,
-        key=f"other_assets_editor_{selection.owner or 'all'}",
-        width="stretch",
-        hide_index=True,
-        num_rows="dynamic",
-        column_config={
-            "owner": st.column_config.SelectboxColumn(
-                "Owner",
-                options=["Abhishek", "Tanu", "Joint"],
-                required=True,
-                default=selection.owner or "Abhishek",
-            ),
-            "name": st.column_config.TextColumn("Asset Name", required=True, width="large"),
-            "category": st.column_config.SelectboxColumn(
-                "Category",
-                options=["Retirement & PPF", "Real Estate & Land", "Fixed Income", "Other"],
-                required=True,
-                default="Retirement & PPF",
-            ),
-            "invested_value": st.column_config.NumberColumn(
-                "Invested / Cost (₹)", min_value=0.0, format="₹%,.0f", default=0.0
-            ),
-            "current_value": st.column_config.NumberColumn(
-                "Current Est. Value (₹)", min_value=0.0, format="₹%,.0f", default=0.0
-            ),
-            "as_of_date": st.column_config.TextColumn("Valuation Date", default=date.today().isoformat()),
-            "notes": st.column_config.TextColumn("Notes / Folio / Unit"),
-        },
-    )
-
-    btn_col, msg_col = st.columns([1.2, 3])
-    with btn_col:
-        if st.button(
-            "Save Alternative Assets",
-            type="primary",
+        edited_alt_df = st.data_editor(
+            alt_df,
+            key=f"other_assets_editor_{selection.owner or 'all'}",
             width="stretch",
-            key=f"save_alt_btn_{selection.owner or 'all'}",
-        ):
-            existing_meta = {
-                (str(r.get("owner") or "").strip().lower(), str(r.get("name") or "").strip().lower()): r
-                for r in other_rows
-            }
-            payload: list[dict[str, Any]] = []
-            for row in edited_alt_df.to_dict(orient="records"):
-                nm = "" if pd.isna(row.get("name")) else str(row.get("name")).strip()
-                if not nm:
-                    continue
-                ow = "" if pd.isna(row.get("owner")) else str(row.get("owner")).strip()
-                eff_ow = ow or selection.owner or "Abhishek"
-                prev = existing_meta.get((eff_ow.lower(), nm.lower()), {})
-                cat = "" if pd.isna(row.get("category")) else str(row.get("category")).strip()
-                inv_v = 0.0 if pd.isna(row.get("invested_value")) else float(row.get("invested_value"))
-                cur_v = 0.0 if pd.isna(row.get("current_value")) else float(row.get("current_value"))
-                dt_v = (
-                    ("" if pd.isna(row.get("as_of_date")) else str(row.get("as_of_date")).strip())
-                    if "as_of_date" in row
-                    else str(prev.get("as_of_date") or "").strip()
-                )
-                note_v = (
-                    ("" if pd.isna(row.get("notes")) else str(row.get("notes")).strip())
-                    if "notes" in row
-                    else str(prev.get("notes") or "").strip()
-                )
-                payload.append(
-                    {
-                        "owner": eff_ow,
-                        "name": nm,
-                        "category": cat or "Other",
-                        "invested_value": inv_v,
-                        "current_value": cur_v,
-                        "as_of_date": dt_v or date.today().isoformat(),
-                        "notes": note_v,
-                    }
-                )
-            res = save_other_assets(payload, owner=selection.owner, replace_scope=True, db_path=db_path)
-            invalidate_all_caches(clear_live_market=False)
-            st.session_state["other_assets_saved_msg"] = f"Saved {res['saved']} alternative asset(s) to database."
-            st.rerun()
-    with msg_col:
-        saved_msg = st.session_state.pop("other_assets_saved_msg", None)
-        if saved_msg:
-            st.success(saved_msg)
+            hide_index=True,
+            num_rows="dynamic",
+            column_config={
+                "owner": st.column_config.SelectboxColumn(
+                    "Owner",
+                    options=["Abhishek", "Tanu", "Joint"],
+                    required=True,
+                    default=selection.owner or "Abhishek",
+                ),
+                "name": st.column_config.TextColumn("Asset Name", required=True, width="large"),
+                "category": st.column_config.SelectboxColumn(
+                    "Category",
+                    options=["Retirement & PPF", "Real Estate & Land", "Fixed Income", "Other"],
+                    required=True,
+                    default="Retirement & PPF",
+                ),
+                "invested_value": st.column_config.NumberColumn(
+                    "Invested / Cost (₹)", min_value=0.0, format="₹%,.0f", default=0.0
+                ),
+                "current_value": st.column_config.NumberColumn(
+                    "Current Est. Value (₹)", min_value=0.0, format="₹%,.0f", default=0.0
+                ),
+                "as_of_date": st.column_config.TextColumn("Valuation Date", default=date.today().isoformat()),
+                "notes": st.column_config.TextColumn("Notes / Folio / Unit"),
+            },
+        )
+
+        btn_col, msg_col = st.columns([1.2, 3])
+        with btn_col:
+            if st.button(
+                "Save Alternative Assets",
+                type="primary",
+                width="stretch",
+                key=f"save_alt_btn_{selection.owner or 'all'}",
+            ):
+                existing_meta = {
+                    (str(r.get("owner") or "").strip().lower(), str(r.get("name") or "").strip().lower()): r
+                    for r in other_rows
+                }
+                payload: list[dict[str, Any]] = []
+                for row in edited_alt_df.to_dict(orient="records"):
+                    nm = "" if pd.isna(row.get("name")) else str(row.get("name")).strip()
+                    if not nm:
+                        continue
+                    ow = "" if pd.isna(row.get("owner")) else str(row.get("owner")).strip()
+                    eff_ow = ow or selection.owner or "Abhishek"
+                    prev = existing_meta.get((eff_ow.lower(), nm.lower()), {})
+                    cat = "" if pd.isna(row.get("category")) else str(row.get("category")).strip()
+                    inv_v = 0.0 if pd.isna(row.get("invested_value")) else float(row.get("invested_value"))
+                    cur_v = 0.0 if pd.isna(row.get("current_value")) else float(row.get("current_value"))
+                    dt_v = (
+                        ("" if pd.isna(row.get("as_of_date")) else str(row.get("as_of_date")).strip())
+                        if "as_of_date" in row
+                        else str(prev.get("as_of_date") or "").strip()
+                    )
+                    note_v = (
+                        ("" if pd.isna(row.get("notes")) else str(row.get("notes")).strip())
+                        if "notes" in row
+                        else str(prev.get("notes") or "").strip()
+                    )
+                    payload.append(
+                        {
+                            "owner": eff_ow,
+                            "name": nm,
+                            "category": cat or "Other",
+                            "invested_value": inv_v,
+                            "current_value": cur_v,
+                            "as_of_date": dt_v or date.today().isoformat(),
+                            "notes": note_v,
+                        }
+                    )
+                res = save_other_assets(payload, owner=selection.owner, replace_scope=True, db_path=db_path)
+                invalidate_all_caches(clear_live_market=False)
+                st.session_state["other_assets_saved_msg"] = f"Saved {res['saved']} alternative asset(s) to database."
+                st.rerun(scope="app")
+        with msg_col:
+            saved_msg = st.session_state.pop("other_assets_saved_msg", None)
+            if saved_msg:
+                st.success(saved_msg)
+
+    _render_alt_assets_editor()

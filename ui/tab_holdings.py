@@ -8,7 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from core.db import query_other_assets
+from ui.data_service import get_cached_tab_metadata, get_data_version
 from ui.formatters import (
     GAIN_COLOR,
     LOSS_COLOR,
@@ -19,6 +19,7 @@ from ui.formatters import (
 from ui.sidebar import SidebarSelection
 
 
+@st.fragment
 def _render_movers_chart(holdings: list[dict[str, Any]]) -> None:
     st.subheader("Top Gainers & Top Losers")
     if not holdings:
@@ -132,8 +133,12 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
     all_holdings: list[dict[str, Any]] = snapshot.get("holdings", [])
 
     # 1. Equity Holdings Table
-    st.subheader(f"Equity Holdings ({len(eq_holdings)})")
-    if eq_holdings:
+    @st.fragment
+    def _render_equity_holdings_section() -> None:
+        st.subheader(f"Equity Holdings ({len(eq_holdings)})")
+        if not eq_holdings:
+            st.info("No equity holdings found for this selection.")
+            return
         fc_eq1, fc_eq2, fc_eq3 = st.columns([1.8, 0.85, 0.95])
         with fc_eq1:
             search_eq = st.text_input(
@@ -227,14 +232,18 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             mime="text/csv",
             key="dl_eq_holdings_csv",
         )
-    else:
-        st.info("No equity holdings found for this selection.")
+
+    _render_equity_holdings_section()
 
     st.divider()
 
     # 2. Mutual Fund Holdings Table
-    st.subheader(f"Mutual Fund Holdings ({len(mf_holdings)})")
-    if mf_holdings:
+    @st.fragment
+    def _render_mf_holdings_section() -> None:
+        st.subheader(f"Mutual Fund Holdings ({len(mf_holdings)})")
+        if not mf_holdings:
+            st.info("No mutual fund holdings found for this selection.")
+            return
         c_mf_view, c_mf_base = st.columns([1.2, 1.3], vertical_alignment="center")
         with c_mf_view:
             mf_view = st.segmented_control(
@@ -254,10 +263,13 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             ) or "Net Worth"
 
         fin_total = float(snapshot.get("totals", {}).get("current_value") or 0.0)
-        alt_total = sum(
-            float(r.get("current_value") or 0.0)
-            for r in query_other_assets(owner=selection.owner, db_path=selection.db_path)
+        meta = get_cached_tab_metadata(
+            owner=selection.owner,
+            account_id=selection.account_id,
+            db_path_str=str(selection.db_path),
+            version=get_data_version(),
         )
+        alt_total = sum(float(r.get("current_value") or 0.0) for r in meta["other_rows"])
         net_worth_total = fin_total + alt_total
         india_eq_total = sum(
             float(h.get("current_value") or 0.0)
@@ -431,8 +443,8 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 mime="text/csv",
                 key="dl_mf_holdings_csv",
             )
-    else:
-        st.info("No mutual fund holdings found for this selection.")
+
+    _render_mf_holdings_section()
 
     st.divider()
 

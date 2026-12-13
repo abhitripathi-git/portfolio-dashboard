@@ -10,6 +10,25 @@ from pathlib import Path
 from config import BASE_DIR, DATA_DIR
 
 
+_EPHEMERAL_PROXY_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+    "GIT_SSL_CAINFO", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE", "AWS_CA_BUNDLE", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "NODE_EXTRA_CA_CERTS", "PIP_CERT",
+)
+
+
+def _clean_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip ephemeral localhost proxy / temp CA env vars so detached servers & git push work directly."""
+    env = dict(base_env if base_env is not None else os.environ)
+    for k in _EPHEMERAL_PROXY_KEYS:
+        val = env.get(k, "")
+        if "127.0.0.1:" in val or "proxy_cert_" in val:
+            env.pop(k, None)
+    return env
+
+
 def _detect_port(default_port: int = 8501) -> int:
     """Detect `--server.port` from sys.argv if passed, else return `default_port`."""
     args = sys.argv[1:]
@@ -43,6 +62,7 @@ def schedule_server_restart(
     target_log = Path(log_path or (DATA_DIR / "streamlit.log"))
     target_log.parent.mkdir(parents=True, exist_ok=True)
     python_exe = sys.executable
+    clean_env = _clean_subprocess_env()
 
     helper_script = f"""
 import os, signal, socket, subprocess, time
@@ -54,6 +74,7 @@ python_exe = {python_exe!r}
 app_path = {target_app!r}
 cwd = {str(BASE_DIR)!r}
 log_path = {str(target_log)!r}
+clean_env = {clean_env!r}
 
 time.sleep(delay)
 
@@ -92,6 +113,7 @@ with open(log_path, "ab") as lf:
             "--server.headless", "true",
         ],
         cwd=cwd,
+        env=clean_env,
         stdin=subprocess.DEVNULL,
         stdout=lf,
         stderr=subprocess.STDOUT,
@@ -180,7 +202,7 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
     from datetime import datetime
 
     root = Path(repo_dir or BASE_DIR)
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
 
     if not (root / ".git").exists():
         return {"ok": False, "message": "Git repository not initialized in project root."}

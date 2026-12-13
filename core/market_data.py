@@ -672,62 +672,84 @@ def fetch_historical_prices(
 
     start_iso = pd.Timestamp(start_date).date().isoformat()
     end_iso, yf_end_iso = _inclusive_yf_end(end_date)
+    end_iso_eff = end_iso or date.today().isoformat()
+    db_str = str(db_path or "")
 
-    cache_key = ("hist_prices", tuple(clean_symbols), start_iso, end_iso or "", str(db_path or ""))
+    cache_key = ("hist_prices", tuple(clean_symbols), start_iso, end_iso or "", db_str)
     hit, cached = _CACHE.get(cache_key)
     if hit:
         return cached.copy()
 
-    sym_to_yahoo = {sym: resolve_yahoo_symbol(sym, db_path=db_path) for sym in clean_symbols}
-    unique_yahoo = sorted(set(sym_to_yahoo.values()))
-
-    batch_df: pd.DataFrame | None = None
-    try:
-        tickers_arg = unique_yahoo[0] if len(unique_yahoo) == 1 else unique_yahoo
-        with _YF_LOCK:
-            batch_df = yf.download(
-                tickers=tickers_arg,
-                start=start_iso,
-                end=yf_end_iso,
-                auto_adjust=True,
-                actions=True,
-                progress=False,
-                threads=True,
-            )
-    except Exception as exc:
-        logger.warning("Batch historical yf.download failed: %s", exc)
-
     series_map: dict[str, pd.Series] = {}
-    batch_ok = batch_df is not None and not batch_df.empty
-    fallback_count = 0
+    symbols_to_fetch: list[str] = []
     for sym in clean_symbols:
-        ysym = sym_to_yahoo[sym]
-        # Populate split cache from batch download so _build_split_multiplier_fn avoids 150+ individual Ticker.splits calls
-        sp_raw = _extract_field_series_from_download(batch_df, ysym, field_name="Stock Splits", requested_count=len(unique_yahoo))
-        if batch_ok:
-            sp_pos = sp_raw[sp_raw > 0] if not sp_raw.empty else pd.Series(dtype=float)
-            _CACHE.set(("splits", ysym, start_iso), sp_pos.copy())
-            prev_hit, prev_val = _CACHE.get(("splits_min_dt", ysym))
-            if not prev_hit or not isinstance(prev_val, tuple) or start_iso <= prev_val[0]:
-                _CACHE.set(("splits_min_dt", ysym), (start_iso, sp_pos.copy()))
+        sp_hit, sp_val = _CACHE.get(("hist_sym_span", sym, db_str))
+        if sp_hit and isinstance(sp_val, tuple) and len(sp_val) == 3:
+            c_start, c_end, c_ser = sp_val
+            if c_start <= start_iso and c_end >= end_iso_eff:
+                if not c_ser.empty:
+                    sub = c_ser.loc[pd.Timestamp(start_iso) :]
+                    if end_iso:
+                        sub = sub.loc[: pd.Timestamp(end_iso)]
+                    if not sub.empty:
+                        series_map[sym] = sub
+                continue
+        symbols_to_fetch.append(sym)
 
-        s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
-        # Only run per-ticker fallback if batch download itself failed or for <= 3 symbols
-        if s.empty and (not batch_ok or (len(unique_yahoo) <= 5 and fallback_count < 3)):
-            fallback_count += 1
-            try:
-                with _YF_LOCK:
-                    hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
-                if hist is not None and not hist.empty and "Close" in hist.columns:
-                    clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
-                    if not clean.empty:
-                        s = _normalize_dt_index(clean)
-            except Exception as exc:
-                logger.debug("Historical fallback failed for %s (%s): %s", sym, ysym, exc)
-        if not s.empty:
-            if end_iso:
-                s = s.loc[: pd.Timestamp(end_iso)]
-            series_map[sym] = s
+    if symbols_to_fetch:
+        sym_to_yahoo = {sym: resolve_yahoo_symbol(sym, db_path=db_path) for sym in symbols_to_fetch}
+        unique_yahoo = sorted(set(sym_to_yahoo.values()))
+
+        batch_df: pd.DataFrame | None = None
+        try:
+            tickers_arg = unique_yahoo[0] if len(unique_yahoo) == 1 else unique_yahoo
+            with _YF_LOCK:
+                batch_df = yf.download(
+                    tickers=tickers_arg,
+                    start=start_iso,
+                    end=yf_end_iso,
+                    auto_adjust=True,
+                    actions=True,
+                    progress=False,
+                    threads=True,
+                )
+        except Exception as exc:
+            logger.warning("Batch historical yf.download failed: %s", exc)
+
+        batch_ok = batch_df is not None and not batch_df.empty
+        fallback_count = 0
+        for sym in symbols_to_fetch:
+            ysym = sym_to_yahoo[sym]
+            # Populate split cache from batch download so _build_split_multiplier_fn avoids 150+ individual Ticker.splits calls
+            sp_raw = _extract_field_series_from_download(batch_df, ysym, field_name="Stock Splits", requested_count=len(unique_yahoo))
+            if batch_ok:
+                sp_pos = sp_raw[sp_raw > 0] if not sp_raw.empty else pd.Series(dtype=float)
+                _CACHE.set(("splits", ysym, start_iso), sp_pos.copy())
+                prev_hit, prev_val = _CACHE.get(("splits_min_dt", ysym))
+                if not prev_hit or not isinstance(prev_val, tuple) or start_iso <= prev_val[0]:
+                    _CACHE.set(("splits_min_dt", ysym), (start_iso, sp_pos.copy()))
+
+            s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
+            # Only run per-ticker fallback if batch download itself failed or for <= 3 symbols
+            if s.empty and (not batch_ok or (len(unique_yahoo) <= 5 and fallback_count < 3)):
+                fallback_count += 1
+                try:
+                    with _YF_LOCK:
+                        hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
+                    if hist is not None and not hist.empty and "Close" in hist.columns:
+                        clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                        if not clean.empty:
+                            s = _normalize_dt_index(clean)
+                except Exception as exc:
+                    logger.debug("Historical fallback failed for %s (%s): %s", sym, ysym, exc)
+            if not s.empty:
+                if end_iso:
+                    s = s.loc[: pd.Timestamp(end_iso)]
+                series_map[sym] = s
+            if batch_ok or not s.empty:
+                prev_hit, prev_span = _CACHE.get(("hist_sym_span", sym, db_str))
+                if not prev_hit or not isinstance(prev_span, tuple) or start_iso <= prev_span[0]:
+                    _CACHE.set(("hist_sym_span", sym, db_str), (start_iso, end_iso_eff, s.copy()))
 
     if not series_map:
         return pd.DataFrame(columns=clean_symbols)
@@ -754,11 +776,24 @@ def fetch_benchmark_series(
         else (date.today() - timedelta(days=365)).isoformat()
     )
     end_iso, yf_end_iso = _inclusive_yf_end(end_date)
+    end_iso_eff = end_iso or date.today().isoformat()
 
     cache_key = ("benchmark", benchmark_key, start_iso, end_iso or "")
     hit, cached = _CACHE.get(cache_key)
     if hit:
         return cached.copy()
+
+    sp_hit, sp_val = _CACHE.get(("benchmark_span", benchmark_key))
+    if sp_hit and isinstance(sp_val, tuple) and len(sp_val) == 3:
+        c_start, c_end, c_ser = sp_val
+        if c_start <= start_iso and c_end >= end_iso_eff and not c_ser.empty:
+            sub = c_ser.loc[pd.Timestamp(start_iso) :]
+            if end_iso:
+                sub = sub.loc[: pd.Timestamp(end_iso)]
+            if not sub.empty:
+                sub.name = benchmark_key
+                _CACHE.set(cache_key, sub.copy())
+                return sub
 
     cfg = BENCHMARKS.get(benchmark_key)
     candidates = list(cfg["tickers"]) if cfg and cfg.get("tickers") else [benchmark_key]
@@ -786,6 +821,9 @@ def fetch_benchmark_series(
                     series = series.loc[: pd.Timestamp(end_iso)]
                 series.name = benchmark_key
                 _CACHE.set(cache_key, series.copy())
+                prev_hit, prev_sp = _CACHE.get(("benchmark_span", benchmark_key))
+                if not prev_hit or not isinstance(prev_sp, tuple) or start_iso <= prev_sp[0]:
+                    _CACHE.set(("benchmark_span", benchmark_key), (start_iso, end_iso_eff, series.copy()))
                 return series
         except Exception as exc:
             logger.debug("Benchmark ticker %s failed: %s", ticker, exc)

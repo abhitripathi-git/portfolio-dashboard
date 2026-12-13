@@ -12,13 +12,14 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core.analytics import compute_cap_distribution
-from core.db import (
-    query_cap_allocations,
-    query_holding_baselines,
-    query_other_assets,
-    query_transactions,
+from core.db import query_transactions
+from core.gemini_chat import load_env_api_key
+from ui.data_service import (
+    get_cached_tab_metadata,
+    get_cap_split_status,
+    get_data_version,
+    start_cap_split_refresh,
 )
-from core.gemini_chat import fetch_cap_allocations_via_gemini, load_env_api_key
 from ui.formatters import (
     COLOR_PALETTE,
     format_inr,
@@ -113,8 +114,14 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             for w in snapshot["warnings"]:
                 st.caption(f"• {w}")
 
+    meta = get_cached_tab_metadata(
+        owner=selection.owner,
+        account_id=selection.account_id,
+        db_path_str=str(db_path),
+        version=get_data_version(),
+    )
     # 1. Uniform Equal-Height 5-Card KPI Grid (Market Portfolio: Equity + ETFs + SIF + MFs)
-    other_rows = query_other_assets(owner=selection.owner, db_path=db_path)
+    other_rows = meta["other_rows"]
     alt_invested = sum(float(r.get("invested_value") or 0.0) for r in other_rows)
     alt_current = sum(float(r.get("current_value") or 0.0) for r in other_rows)
 
@@ -409,125 +416,154 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
 
     st.divider()
 
-    # 4. Market-Cap Distribution (Instant SQLite cache + 1-click Gemini refresh)
+    # 4. Market-Cap Distribution (Instant SQLite cache + non-blocking 1-click Gemini refresh)
     if holdings:
-        c_cap_hdr, c_cap_seg, c_cap_btn = st.columns([2.2, 1.4, 1.1], vertical_alignment="bottom")
-        with c_cap_hdr:
-            st.subheader("Market-Cap Distribution")
-        with c_cap_seg:
-            adv_choices = sorted({str(h.get("advisory_source") or "Self").strip() for h in holdings})
-            seg_options = ["All Combined", "India Equities", "Equities Only", "Mutual Funds Only"] + adv_choices
-            cap_segment = st.selectbox(
-                "Segment",
-                options=seg_options,
-                index=0,
-                key="overview_cap_segment",
-            )
-        with c_cap_btn:
-            refresh_cap = st.button(
-                "Refresh Cap Split",
-                icon=":material/auto_awesome:",
-                width="stretch",
-                key="overview_refresh_cap_btn",
-                help="Sends your unique stock & MF names to Gemini once and caches Large/Mid/Small % in SQLite.",
-            )
-
-        if refresh_cap:
-            api_key = st.session_state.get("gemini_api_key") or load_env_api_key()
-            if not api_key:
-                st.warning("Set your `GEMINI_API_KEY` in **Ask Gemini → Settings & Configuration** first.")
-            else:
-                model_choice = st.session_state.get("gemini_model_choice", "gemini-3.6-flash")
-                with st.spinner("Fetching Large / Mid / Small Cap split from Gemini..."):
-                    try:
-                        cap_res = fetch_cap_allocations_via_gemini(
-                            holdings=holdings,
-                            api_key=api_key,
-                            model=model_choice,
-                            db_path=db_path,
-                        )
-                        st.toast(f"Updated cap split for {cap_res['saved']} assets via {cap_res['model']}.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Cap split refresh failed: {exc}")
-
-        cap_map = query_cap_allocations(db_path=db_path)
-        cap_dist = compute_cap_distribution(holdings, cap_map, segment=cap_segment)
-        if cap_dist["mapped_count"] == 0:
-            st.info(
-                "No cached Large/Mid/Small/Cash/Foreign split yet. Click **Refresh Cap Split** to fetch approximate "
-                "weights from Gemini once (saved locally for instant loading)."
-            )
-        else:
-            cap_tiles_html = (
-                '<div class="tech-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:0.65rem;">'
-                '<div class="tech-tile">'
-                '<div class="tech-tile-label">Large Cap</div>'
-                f'<div class="tech-tile-val">{cap_dist["large_pct"]:.1f}%</div>'
-                f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["large_val"]))}</div>'
-                '</div>'
-                '<div class="tech-tile">'
-                '<div class="tech-tile-label">Mid Cap</div>'
-                f'<div class="tech-tile-val">{cap_dist["mid_pct"]:.1f}%</div>'
-                f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["mid_val"]))}</div>'
-                '</div>'
-                '<div class="tech-tile">'
-                '<div class="tech-tile-label">Small Cap</div>'
-                f'<div class="tech-tile-val">{cap_dist["small_pct"]:.1f}%</div>'
-                f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["small_val"]))}</div>'
-                '</div>'
-                '<div class="tech-tile">'
-                '<div class="tech-tile-label">Cash</div>'
-                f'<div class="tech-tile-val">{cap_dist["cash_pct"]:.1f}%</div>'
-                f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["cash_val"]))}</div>'
-                '</div>'
-                '<div class="tech-tile">'
-                '<div class="tech-tile-label">Foreign</div>'
-                f'<div class="tech-tile-val">{cap_dist["foreign_pct"]:.1f}%</div>'
-                f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["foreign_val"]))}</div>'
-                '</div>'
-                '</div>'
-            )
-            st.markdown(cap_tiles_html, unsafe_allow_html=True)
-            st.caption(
-                f"Mapped: {cap_dist['mapped_count']}/{cap_dist['total_count']} ({cap_dist['coverage_pct']:.0f}%)"
-                + (f" · Last refreshed: {cap_dist['last_updated']}" if cap_dist["last_updated"] else "")
-            )
-
-            cap_chart_df = pd.DataFrame(
-                [
-                    {"Bucket": b, "Value": v, "Share": p}
-                    for b, v, p in [
-                        ("Large Cap", cap_dist["large_val"], cap_dist["large_pct"]),
-                        ("Mid Cap", cap_dist["mid_val"], cap_dist["mid_pct"]),
-                        ("Small Cap", cap_dist["small_val"], cap_dist["small_pct"]),
-                        ("Cash", cap_dist["cash_val"], cap_dist["cash_pct"]),
-                        ("Foreign", cap_dist["foreign_val"], cap_dist["foreign_pct"]),
-                    ]
-                    if v > 0
-                ]
-            )
-            if not cap_chart_df.empty:
-                fig_cap = px.bar(
-                    cap_chart_df,
-                    x="Share",
-                    y="Bucket",
-                    orientation="h",
-                    text=cap_chart_df.apply(lambda r: f"{r['Share']:.1f}% ({format_inr_compact(r['Value'])})", axis=1),
-                    color="Bucket",
-                    color_discrete_sequence=COLOR_PALETTE[:5],
+        @st.fragment
+        def _render_cap_distribution_fragment() -> None:
+            c_cap_hdr, c_cap_seg, c_cap_btn = st.columns([2.2, 1.4, 1.1], vertical_alignment="bottom")
+            with c_cap_hdr:
+                st.subheader("Market-Cap Distribution")
+            with c_cap_seg:
+                adv_choices = sorted({str(h.get("advisory_source") or "Self").strip() for h in holdings})
+                seg_options = ["All Combined", "India Equities", "Equities Only", "Mutual Funds Only"] + adv_choices
+                cap_segment = st.selectbox(
+                    "Segment",
+                    options=seg_options,
+                    index=0,
+                    key="overview_cap_segment",
                 )
-                fig_cap.update_traces(textposition="outside", hovertemplate="%{y}: %{x:.1f}%<extra></extra>")
-                style_plotly_fig(fig_cap, title=f"Cap Split — {cap_segment}", height=260)
-                fig_cap.update_layout(showlegend=False, hovermode="closest", yaxis_title="", xaxis_title="Weight %", xaxis_range=[0, 115])
-                st.plotly_chart(fig_cap, width="stretch")
+            with c_cap_btn:
+                cap_status = get_cap_split_status(selection.owner, db_path)
+                is_cap_running = cap_status.get("state") == "running"
+                refresh_cap = st.button(
+                    "Refreshing..." if is_cap_running else "Refresh Cap Split",
+                    icon=":material/auto_awesome:",
+                    width="stretch",
+                    key="overview_refresh_cap_btn",
+                    disabled=is_cap_running,
+                    help="Sends your unique stock & MF names to Gemini in the background and caches Large/Mid/Small % in SQLite.",
+                )
+
+            if refresh_cap:
+                api_key = st.session_state.get("gemini_api_key") or load_env_api_key()
+                if not api_key:
+                    st.warning("Set your `GEMINI_API_KEY` in **Ask Gemini → Settings & Configuration** first.")
+                else:
+                    model_choice = st.session_state.get("gemini_model_choice", "gemini-3.6-flash")
+                    start_cap_split_refresh(
+                        owner=selection.owner,
+                        holdings=holdings,
+                        api_key=api_key,
+                        model=model_choice,
+                        db_path=db_path,
+                    )
+                    st.rerun(scope="app")
+
+            cap_status = get_cap_split_status(selection.owner, db_path)
+            if cap_status.get("state") == "done":
+                res = cap_status.get("res") or {}
+                get_cap_split_status(selection.owner, db_path, clear_terminal=True)
+                get_cached_tab_metadata.clear()
+                st.toast(f"Updated cap split for {res.get('saved', 0)} assets via {res.get('model', 'Gemini')}.")
+            elif cap_status.get("state") == "error":
+                err_msg = cap_status.get("error")
+                get_cap_split_status(selection.owner, db_path, clear_terminal=True)
+                st.error(f"Cap split refresh failed: {err_msg}")
+
+            if cap_status.get("state") == "running":
+                st.caption("Refreshing Large / Mid / Small Cap split in background — all other cards stay live.")
+
+            frag_meta = get_cached_tab_metadata(
+                owner=selection.owner,
+                account_id=selection.account_id,
+                db_path_str=str(db_path),
+                version=get_data_version(),
+            )
+            cap_map = frag_meta["cap_map"]
+            cap_dist = compute_cap_distribution(holdings, cap_map, segment=cap_segment)
+            if cap_dist["mapped_count"] == 0:
+                st.info(
+                    "No cached Large/Mid/Small/Cash/Foreign split yet. Click **Refresh Cap Split** to fetch approximate "
+                    "weights from Gemini once (saved locally for instant loading)."
+                )
+            else:
+                cap_tiles_html = (
+                    '<div class="tech-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:0.65rem;">'
+                    '<div class="tech-tile">'
+                    '<div class="tech-tile-label">Large Cap</div>'
+                    f'<div class="tech-tile-val">{cap_dist["large_pct"]:.1f}%</div>'
+                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["large_val"]))}</div>'
+                    '</div>'
+                    '<div class="tech-tile">'
+                    '<div class="tech-tile-label">Mid Cap</div>'
+                    f'<div class="tech-tile-val">{cap_dist["mid_pct"]:.1f}%</div>'
+                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["mid_val"]))}</div>'
+                    '</div>'
+                    '<div class="tech-tile">'
+                    '<div class="tech-tile-label">Small Cap</div>'
+                    f'<div class="tech-tile-val">{cap_dist["small_pct"]:.1f}%</div>'
+                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["small_val"]))}</div>'
+                    '</div>'
+                    '<div class="tech-tile">'
+                    '<div class="tech-tile-label">Cash</div>'
+                    f'<div class="tech-tile-val">{cap_dist["cash_pct"]:.1f}%</div>'
+                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["cash_val"]))}</div>'
+                    '</div>'
+                    '<div class="tech-tile">'
+                    '<div class="tech-tile-label">Foreign</div>'
+                    f'<div class="tech-tile-val">{cap_dist["foreign_pct"]:.1f}%</div>'
+                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["foreign_val"]))}</div>'
+                    '</div>'
+                    '</div>'
+                )
+                st.markdown(cap_tiles_html, unsafe_allow_html=True)
+                st.caption(
+                    f"Mapped: {cap_dist['mapped_count']}/{cap_dist['total_count']} ({cap_dist['coverage_pct']:.0f}%)"
+                    + (f" · Last refreshed: {cap_dist['last_updated']}" if cap_dist["last_updated"] else "")
+                )
+
+                cap_chart_df = pd.DataFrame(
+                    [
+                        {"Bucket": b, "Value": v, "Share": p}
+                        for b, v, p in [
+                            ("Large Cap", cap_dist["large_val"], cap_dist["large_pct"]),
+                            ("Mid Cap", cap_dist["mid_val"], cap_dist["mid_pct"]),
+                            ("Small Cap", cap_dist["small_val"], cap_dist["small_pct"]),
+                            ("Cash", cap_dist["cash_val"], cap_dist["cash_pct"]),
+                            ("Foreign", cap_dist["foreign_val"], cap_dist["foreign_pct"]),
+                        ]
+                        if v > 0
+                    ]
+                )
+                if not cap_chart_df.empty:
+                    fig_cap = px.bar(
+                        cap_chart_df,
+                        x="Share",
+                        y="Bucket",
+                        orientation="h",
+                        text=cap_chart_df.apply(lambda r: f"{r['Share']:.1f}% ({format_inr_compact(r['Value'])})", axis=1),
+                        color="Bucket",
+                        color_discrete_sequence=COLOR_PALETTE[:5],
+                    )
+                    fig_cap.update_traces(textposition="outside", hovertemplate="%{y}: %{x:.1f}%<extra></extra>")
+                    style_plotly_fig(fig_cap, title=f"Cap Split — {cap_segment}", height=260)
+                    fig_cap.update_layout(showlegend=False, hovermode="closest", yaxis_title="", xaxis_title="Weight %", xaxis_range=[0, 115])
+                    st.plotly_chart(fig_cap, width="stretch")
+
+        _render_cap_distribution_fragment()
+
+        if get_cap_split_status(selection.owner, db_path).get("state") == "running":
+            @st.fragment(run_every="0.5s")
+            def _poll_cap_split() -> None:
+                if get_cap_split_status(selection.owner, db_path).get("state") != "running":
+                    st.rerun(scope="app")
+
+            _poll_cap_split()
 
     st.divider()
 
     # 5. System, Sync & Tech Settings Section
-    baselines = query_holding_baselines(
-        owner=selection.owner, account_id=selection.account_id, db_path=db_path
-    )
+    baselines = meta["baselines"]
     baseline_dt = max((str(b["as_of_date"]) for b in baselines), default="None")
     db_stat = selection.db_status
     last_log = db_stat.get("last_log") or {}

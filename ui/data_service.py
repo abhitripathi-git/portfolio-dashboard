@@ -22,21 +22,27 @@ from core.analytics import (
 from core.db import (
     get_connection,
     get_import_logs,
+    query_cap_allocations,
+    query_holding_baselines,
     query_holdings,
     query_mf_holdings,
+    query_other_assets,
     query_transactions,
 )
 from core.market_data import clear_market_cache
 
 logger = logging.getLogger(__name__)
 
-_BG_TTL_SECONDS = 300.0
+_BG_TTL_SECONDS = 900.0
 _BG_LOCK = threading.Lock()
 _BG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-warm")
 _FG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-fg")
 _SNAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snap-live")
+_CAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cap-split")
 _BG_BENCH_RESULTS: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _BG_INFLIGHT_FUTURES: dict[tuple[Any, ...], Future[dict[str, Any]]] = {}
+_BG_TASK_ERRORS: dict[tuple[Any, ...], str] = {}
+_CAP_JOBS: dict[tuple[Any, ...], dict[str, Any]] = {}
 DEFAULT_WARMUP_BENCHMARK = "NIFTY_MIDCAP_150"
 
 
@@ -51,8 +57,48 @@ def invalidate_all_caches(clear_live_market: bool = False) -> None:
     with _BG_LOCK:
         _BG_BENCH_RESULTS.clear()
         _BG_INFLIGHT_FUTURES.clear()
+        _BG_TASK_ERRORS.clear()
     st.session_state["data_version"] = get_data_version() + 1
     st.cache_data.clear()
+
+
+def _ensure_bg_future(
+    bg_key: tuple[Any, ...],
+    fn: Any,
+    executor: ThreadPoolExecutor,
+) -> tuple[dict[str, Any] | None, Future[dict[str, Any]] | None]:
+    """Return `(fresh_result, None)` or `(None, inflight_future)` without duplicating concurrent work."""
+    now = time.monotonic()
+    with _BG_LOCK:
+        cached = _BG_BENCH_RESULTS.get(bg_key)
+        if cached is not None:
+            ts, payload = cached
+            if (now - ts) < _BG_TTL_SECONDS:
+                return payload, None
+            _BG_BENCH_RESULTS.pop(bg_key, None)
+
+        fut = _BG_INFLIGHT_FUTURES.get(bg_key)
+        if fut is None:
+            _BG_TASK_ERRORS.pop(bg_key, None)
+
+            def _wrapped() -> dict[str, Any]:
+                try:
+                    res = fn()
+                    with _BG_LOCK:
+                        _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+                    return res
+                except Exception as exc:
+                    with _BG_LOCK:
+                        _BG_TASK_ERRORS[bg_key] = str(exc) or type(exc).__name__
+                    logger.warning("Benchmark task failed for %s: %s", bg_key[:3], exc)
+                    raise
+                finally:
+                    with _BG_LOCK:
+                        _BG_INFLIGHT_FUTURES.pop(bg_key, None)
+
+            fut = executor.submit(_wrapped)
+            _BG_INFLIGHT_FUTURES[bg_key] = fut
+        return None, fut
 
 
 def _run_or_join_single_flight(
@@ -61,38 +107,48 @@ def _run_or_join_single_flight(
     wait: bool,
     executor_override: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any] | None:
-    """Share an in-flight Future or return fresh (<300s TTL) result; never duplicate concurrent work."""
+    """Share an in-flight Future or return fresh (<900s TTL) result; never duplicate concurrent work."""
+    executor = executor_override or (_FG_EXECUTOR if wait else _BG_EXECUTOR)
+    payload, fut = _ensure_bg_future(bg_key, fn, executor)
+    if payload is not None:
+        return payload
+    if not wait or fut is None:
+        return None
+    return fut.result(timeout=35)
+
+
+def request_or_peek_bg_task(
+    bg_key: tuple[Any, ...],
+    fn: Any,
+    quick_wait: float = 0.35,
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Wait briefly (`<= quick_wait`s) so fast slices render inline; otherwise return `(None, None, True)` without blocking UI."""
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    payload, fut = _ensure_bg_future(bg_key, fn, _FG_EXECUTOR)
+    if payload is not None:
+        return payload, None, False
+    assert fut is not None
+    try:
+        res = fut.result(timeout=quick_wait)
+        return res, None, False
+    except FuturesTimeoutError:
+        return None, None, True
+    except Exception as exc:
+        return None, (str(exc) or type(exc).__name__), False
+
+
+def is_bg_task_finished(bg_key: tuple[Any, ...]) -> bool:
+    """Return True once `bg_key` has either completed with a result/error or is not running."""
     now = time.monotonic()
     with _BG_LOCK:
         cached = _BG_BENCH_RESULTS.get(bg_key)
-        if cached is not None:
-            ts, payload = cached
-            if (now - ts) < _BG_TTL_SECONDS:
-                return payload
-            _BG_BENCH_RESULTS.pop(bg_key, None)
-
+        if cached is not None and (now - cached[0]) < _BG_TTL_SECONDS:
+            return True
+        if bg_key in _BG_TASK_ERRORS:
+            return True
         fut = _BG_INFLIGHT_FUTURES.get(bg_key)
-        if fut is None:
-            def _wrapped() -> dict[str, Any]:
-                try:
-                    res = fn()
-                    with _BG_LOCK:
-                        _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
-                    return res
-                except Exception as exc:
-                    logger.warning("Benchmark task failed for %s: %s", bg_key[:3], exc)
-                    raise
-                finally:
-                    with _BG_LOCK:
-                        _BG_INFLIGHT_FUTURES.pop(bg_key, None)
-
-            executor = executor_override or (_FG_EXECUTOR if wait else _BG_EXECUTOR)
-            fut = executor.submit(_wrapped)
-            _BG_INFLIGHT_FUTURES[bg_key] = fut
-
-    if not wait:
-        return None
-    return fut.result(timeout=35)
+        return fut is None or fut.done()
 
 
 def default_warmup_specs(
@@ -132,30 +188,70 @@ def default_warmup_specs(
     ]
 
 
+def _store_bg_if_fresh(bg_key: tuple[Any, ...], res: dict[str, Any]) -> None:
+    with _BG_LOCK:
+        _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+
+
 def trigger_background_warmup(owner: str | None, db_path: Path, version: int) -> None:
-    """Launch non-blocking warmup for default 1Y combined benchmark and MF peer comparisons (2 workers, zero queuing)."""
+    """Launch non-blocking warmup: 2 priority workers + chained slice jobs using cached market history."""
     if not db_path.exists():
         return
     today = date.today()
     start_1y = (today - timedelta(days=365)).isoformat()
     end_iso = today.isoformat()
     db_str = str(db_path)
-    _run_or_join_single_flight(
-        ("comb", owner, DEFAULT_WARMUP_BENCHMARK, "NIFTY_50", start_1y, end_iso, (), True, db_str, version, None, None, True),
-        lambda: compare_combined_portfolio_vs_benchmark(
+
+    def _run_comb_and_followups() -> dict[str, Any]:
+        primary = compare_combined_portfolio_vs_benchmark(
             owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK, secondary_benchmark_key="NIFTY_50",
             start_date=start_1y, end_date=end_iso, adjust_for_splits=True, include_mf=True, db_path=db_path,
-        ),
+        )
+        # Chain cheap slices that reuse the already-cached market series (~20ms each)
+        for follow_key, follow_fn in (
+            (
+                ("mf", owner, DEFAULT_WARMUP_BENCHMARK, start_1y, end_iso, "ALL", db_str, version),
+                lambda: compare_mf_vs_benchmark(
+                    owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK,
+                    start_date=start_1y, end_date=end_iso, scheme_filter="ALL", db_path=db_path,
+                ),
+            ),
+            (
+                ("comb", owner, DEFAULT_WARMUP_BENCHMARK, "NIFTY_50", start_1y, end_iso, (), True, db_str, version, "India", None, True),
+                lambda: compare_combined_portfolio_vs_benchmark(
+                    owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK, secondary_benchmark_key="NIFTY_50",
+                    start_date=start_1y, end_date=end_iso, adjust_for_splits=True, region="India", include_mf=True, db_path=db_path,
+                ),
+            ),
+        ):
+            try:
+                _store_bg_if_fresh(follow_key, follow_fn())
+            except Exception:
+                pass
+        return primary
+
+    def _run_peer_and_followups() -> dict[str, Any]:
+        primary = build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path)
+        for win in ("3Y", "6M"):
+            try:
+                _store_bg_if_fresh(("mf_peer", owner, win, db_str, version), build_mf_peer_comparison(owner=owner, window=win, db_path=db_path))
+            except Exception:
+                pass
+        return primary
+
+    _run_or_join_single_flight(
+        ("comb", owner, DEFAULT_WARMUP_BENCHMARK, "NIFTY_50", start_1y, end_iso, (), True, db_str, version, None, None, True),
+        _run_comb_and_followups,
         wait=False,
     )
     _run_or_join_single_flight(
         ("mf_peer", owner, "1Y", db_str, version),
-        lambda: build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path),
+        _run_peer_and_followups,
         wait=False,
     )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def cached_snapshot(
     owner: str | None,
     include_mf: bool,
@@ -191,7 +287,7 @@ def is_snapshot_live_ready(owner: str | None, db_path: Path, version: int) -> bo
         return fut is None or fut.done()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def cached_combined_benchmark_comparison(
     owner: str | None,
     benchmark_key: str,
@@ -232,7 +328,7 @@ def cached_combined_benchmark_comparison(
     return res
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def cached_benchmark_comparison(
     owner: str | None,
     benchmark_key: str,
@@ -266,7 +362,7 @@ def cached_benchmark_comparison(
     return res
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def cached_mf_benchmark_comparison(
     owner: str | None,
     benchmark_key: str,
@@ -316,7 +412,7 @@ def cached_mf_peer_comparison(
     return res
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def _cached_eq_mf_rows(
     owner: str | None,
     account_id: int | None,
@@ -508,6 +604,87 @@ def get_enriched_snapshot_progressive(
         live_prices=False,
     )
     return _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version), True
+
+
+def start_cap_split_refresh(
+    owner: str | None,
+    holdings: list[dict[str, Any]],
+    api_key: str,
+    model: str,
+    db_path: Path,
+) -> None:
+    """Launch Gemini market-cap split fetch in background so Overview never blocks."""
+    from core.gemini_chat import fetch_cap_allocations_via_gemini
+
+    job_key = (owner, str(db_path))
+    with _BG_LOCK:
+        existing = _CAP_JOBS.get(job_key)
+        if existing and existing.get("state") == "running":
+            return
+        _CAP_JOBS[job_key] = {"state": "running", "res": None, "error": None}
+
+    holdings_copy = [dict(h) for h in holdings]
+
+    def _run() -> None:
+        try:
+            res = fetch_cap_allocations_via_gemini(
+                holdings=holdings_copy,
+                api_key=api_key,
+                model=model,
+                db_path=db_path,
+            )
+            with _BG_LOCK:
+                _CAP_JOBS[job_key] = {"state": "done", "res": res, "error": None}
+        except Exception as exc:
+            with _BG_LOCK:
+                _CAP_JOBS[job_key] = {"state": "error", "res": None, "error": str(exc) or type(exc).__name__}
+
+    _CAP_EXECUTOR.submit(_run)
+
+
+def get_cap_split_status(owner: str | None, db_path: Path, clear_terminal: bool = False) -> dict[str, Any]:
+    """Inspect current background Market-Cap Split refresh state for `(owner, db_path)`."""
+    job_key = (owner, str(db_path))
+    with _BG_LOCK:
+        entry = dict(_CAP_JOBS.get(job_key) or {"state": "idle", "res": None, "error": None})
+        if clear_terminal and entry.get("state") in ("done", "error"):
+            _CAP_JOBS.pop(job_key, None)
+    return entry
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_cached_tab_metadata(
+    owner: str | None,
+    account_id: int | None,
+    db_path_str: str,
+    version: int,
+) -> dict[str, Any]:
+    """Cached SQLite metadata shared across Overview, Holdings, and Benchmarks tabs."""
+    _ = version
+    path = Path(db_path_str)
+    eq_all = query_holdings(owner=owner, db_path=path)
+    mf_all = query_mf_holdings(owner=owner, db_path=path)
+    eq_txs = [
+        tx
+        for tx in query_transactions(owner=owner, db_path=path)
+        if str(tx.get("asset_type", "EQUITY")).strip().upper() != "MF"
+    ]
+    all_symbols = sorted(
+        {str(h["symbol"]).strip().upper() for h in eq_all if h.get("symbol")}
+        | {str(tx["symbol"]).strip().upper() for tx in eq_txs if tx.get("symbol")}
+    )
+    advisors_present = sorted(
+        {str(h.get("advisory_source") or "Self").strip() for h in eq_all} or {"Self"}
+    )
+    return {
+        "other_rows": query_other_assets(owner=owner, db_path=path),
+        "cap_map": query_cap_allocations(db_path=path),
+        "baselines": query_holding_baselines(owner=owner, account_id=account_id, db_path=path),
+        "eq_holdings": eq_all,
+        "mf_holdings": mf_all,
+        "all_symbols": all_symbols,
+        "advisors_present": advisors_present,
+    }
 
 
 def load_db_status(db_path: Path) -> dict[str, Any]:
