@@ -151,18 +151,38 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             key=f"tax_ais_up_{tax_owner}_{tax_fy}",
         )
         ais_pwd = st.text_input("AIS PDF Password (PAN+DOB)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
-        if ais_file is not None and st.button("Apply AIS (Div, Int, LRS TCS & Paid)", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
-            try:
-                ais = parse_ais_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
-                profile.update(ais)
-                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                st.success(
-                    f"Applied AIS: Div {format_inr(ais['dividend_income'])}, Int {format_inr(ais['bank_interest'])}, "
-                    f"LRS TCS {format_inr(ais['tds_lrs_tcs'])}, Paid {format_inr(ais['advance_tax_paid'])}"
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not parse AIS PDF (check password): {exc}")
+        if ais_file is not None:
+            if st.button("Scan & Preview AIS PDF", key=f"tax_ais_scan_{tax_owner}_{tax_fy}"):
+                try:
+                    ais = parse_ais_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
+                    st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
+                except Exception as exc:
+                    st.error(f"Could not parse AIS PDF (check password): {exc}")
+            ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
+            if isinstance(ais_prev, dict):
+                prev_rows = [
+                    {"Field": "Dividend Income", "Current DB (₹)": float(profile.get("dividend_income") or 0.0), "AIS PDF (₹)": float(ais_prev.get("dividend_income") or 0.0)},
+                    {"Field": "Bank / FD Interest (AIS)", "Current DB (₹)": float(profile.get("bank_interest") or 0.0), "AIS PDF (₹)": float(ais_prev.get("bank_interest") or 0.0)},
+                    {"Field": "EPF Taxable Interest (AIS)", "Current DB (₹)": float(profile.get("epf_interest") or 0.0), "AIS PDF (₹)": float(ais_prev.get("epf_interest") or 0.0)},
+                    {"Field": "LRS TCS (PPFAS GIFT)", "Current DB (₹)": float(profile.get("tds_lrs_tcs") or 0.0), "AIS PDF (₹)": float(ais_prev.get("tds_lrs_tcs") or 0.0)},
+                    {"Field": "Dividend TDS", "Current DB (₹)": float(profile.get("tds_dividend") or 0.0), "AIS PDF (₹)": float(ais_prev.get("tds_dividend") or 0.0)},
+                    {"Field": "Interest TDS", "Current DB (₹)": float(profile.get("tds_interest") or 0.0), "AIS PDF (₹)": float(ais_prev.get("tds_interest") or 0.0)},
+                    {"Field": "Advance Tax (Part B3)", "Current DB (₹)": float(profile.get("advance_tax_paid") or 0.0), "AIS PDF (₹)": float(ais_prev.get("advance_tax_paid") or 0.0)},
+                ]
+                st.dataframe(prev_rows, width="stretch", hide_index=True)
+                st.caption("Safe-merge: non-zero DB values are never wiped by `0` in AIS, and Advance Tax uses `max(DB, AIS)`.")
+                if st.button("Confirm & Safe-Apply AIS", type="primary", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
+                    for key in ("dividend_income", "tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
+                        val = float(ais_prev.get(key) or 0.0)
+                        if val > 0.0:
+                            profile[key] = val
+                    ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
+                    if ais_adv > float(profile.get("advance_tax_paid") or 0.0):
+                        profile["advance_tax_paid"] = ais_adv
+                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                    st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
+                    st.success("Safe-applied AIS values to DB.")
+                    st.rerun()
 
     with u3:
         st.markdown("#### HDFC Bank Statement")
@@ -180,12 +200,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             if scan["matched_rows"]:
                 with st.expander("Preview Matched Rows", expanded=False):
                     st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
-            if st.button("Apply Scanned Div & Int", key=f"tax_bk_btn_{tax_owner}_{tax_fy}"):
-                profile["dividend_income"] = scan["dividend_total"]
+            if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}"):
+                if scan["dividend_total"] > 0.0:
+                    profile["dividend_income"] = max(float(profile.get("dividend_income") or 0.0), scan["dividend_total"])
                 profile["bank_interest"] = scan["interest_total"]
                 profile["last_bank_file"] = bk_file.name
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                st.success(f"Saved Dividend ({format_inr(scan['dividend_total'])}) & Interest ({format_inr(scan['interest_total'])}) to DB.")
+                st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
                 st.rerun()
         elif profile.get("last_bank_file"):
             st.caption(f"Last: `{profile['last_bank_file']}`")
@@ -260,6 +281,63 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     st.divider()
 
+    # 4B. Advance Tax Challans Audit Log
+    st.markdown("#### Advance Tax Challans Paid (e-Pay Tax Log)")
+    challans: list[dict[str, Any]] = list(profile.get("advance_tax_challans") or [])
+    if challans:
+        ch_df = pd.DataFrame(challans)
+        st.dataframe(
+            ch_df,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "date": "Payment Date",
+                "ref": "Bank Ref / CIN",
+                "type": "Challan Type",
+                "amount": st.column_config.NumberColumn("Amount (₹)", format="₹%,.0f"),
+                "notes": "Notes",
+            },
+        )
+        ch_labels = [
+            f"{i + 1}. {c.get('date', '')} · {c.get('ref', '')} · {format_inr(float(c.get('amount') or 0.0))}"
+            for i, c in enumerate(challans)
+        ]
+        cc1, cc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
+        del_ch = cc1.selectbox("Remove a challan", options=ch_labels, key=f"ch_del_{tax_owner}_{tax_fy}")
+        if cc2.button("Delete Selected Challan", key=f"ch_del_btn_{tax_owner}_{tax_fy}"):
+            challans.pop(ch_labels.index(del_ch))
+            profile["advance_tax_challans"] = challans
+            profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in challans)
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.rerun()
+    else:
+        st.caption(f"No individual challans logged yet (using manual Advance Tax Paid: {format_inr(calc['advance_tax_paid'])}).")
+
+    with st.expander("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)", expanded=False):
+        ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3])
+        ch_date = ac1.text_input("Date", value="2026-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
+        ch_ref = ac2.text_input("Bank Ref / CIN", value="", key=f"ch_rf_{tax_owner}_{tax_fy}")
+        ch_type = ac3.text_input("Type", value="Advance Tax(100)", key=f"ch_tp_{tax_owner}_{tax_fy}")
+        ch_amt = ac4.number_input("Amount (₹)", min_value=0.0, value=0.0, step=10000.0, key=f"ch_am_{tax_owner}_{tax_fy}")
+        ch_notes = ac5.text_input("Notes", value="", key=f"ch_nt_{tax_owner}_{tax_fy}")
+        if st.button("Add Challan", key=f"ch_add_{tax_owner}_{tax_fy}") and ch_amt > 0:
+            challans.append(
+                {
+                    "date": ch_date.strip(),
+                    "ref": ch_ref.strip(),
+                    "type": ch_type.strip(),
+                    "amount": float(ch_amt),
+                    "notes": ch_notes.strip(),
+                }
+            )
+            profile["advance_tax_challans"] = challans
+            profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in challans)
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.success(f"Added challan {format_inr(ch_amt)} (Total Paid: {format_inr(profile['advance_tax_paid'])})")
+            st.rerun()
+
+    st.divider()
+
     # 5. Simplified Tax Inputs Form (Core visible, rarely-changed inside expander)
     with st.form(key=f"tax_profile_form_{tax_owner}_{tax_fy}"):
         st.markdown("#### Income, Credits & Advance Tax Paid")
@@ -278,14 +356,23 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             commodity_pnl = st.number_input("Gross Commodity P&L (₹)", value=float(profile["commodity_pnl"]), step=25000.0)
             fno_comm_charges = st.number_input("F&O + Commodity STT & Charges (₹)", min_value=0.0, value=float(profile["fno_comm_charges"]), step=5000.0)
             dividend_income = st.number_input("Dividend Income (₹)", min_value=0.0, value=float(profile["dividend_income"]), step=5000.0)
-            bank_interest = st.number_input("Bank / EPF / FD Interest (₹)", min_value=0.0, value=float(profile["bank_interest"]), step=5000.0)
+            i1, i2 = st.columns(2)
+            bank_interest = i1.number_input("Bank / FD Interest (HDFC, ₹)", min_value=0.0, value=float(profile["bank_interest"]), step=5000.0)
+            epf_interest = i2.number_input("EPF Taxable Interest (AIS, ₹)", min_value=0.0, value=float(profile.get("epf_interest") or 0.0), step=5000.0)
 
         st.markdown("**TDS / TCS Credits & Advance Tax Paid**")
         t1, t2, t3, t4 = st.columns(4)
         tds_lrs_tcs = t1.number_input("LRS TCS (PPFAS GIFT etc., ₹)", min_value=0.0, value=float(profile["tds_lrs_tcs"]), step=5000.0)
         tds_dividend = t2.number_input("Dividend TDS (₹)", min_value=0.0, value=float(profile["tds_dividend"]), step=2000.0)
         tds_interest = t3.number_input("Interest TDS (₹)", min_value=0.0, value=float(profile["tds_interest"]), step=2000.0)
-        advance_tax_paid = t4.number_input("Advance Tax Paid Till Date (₹)", min_value=0.0, value=float(profile["advance_tax_paid"]), step=10000.0)
+        has_challans = bool(profile.get("advance_tax_challans"))
+        advance_tax_paid = t4.number_input(
+            "Advance Tax Paid Till Date (₹)" + (" [auto from challans]" if has_challans else ""),
+            min_value=0.0,
+            value=float(calc["advance_tax_paid"]),
+            step=10000.0,
+            disabled=has_challans,
+        )
 
         with st.expander("Advanced: Carry-Forward Losses, Salary Overrides & Meru Settings", expanded=False):
             adv_a, adv_b = st.columns(2)
@@ -328,6 +415,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     "meru_include_gst": bool(meru_include_gst),
                     "dividend_income": float(dividend_income),
                     "bank_interest": float(bank_interest),
+                    "epf_interest": float(epf_interest),
                     "other_income": float(other_income),
                     "cf_fno_loss": float(cf_fno_loss),
                     "tds_lrs_tcs": float(tds_lrs_tcs),

@@ -237,11 +237,13 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
     div_total = 0.0
     div_tds = 0.0
     int_total = 0.0
+    epf_int_total = 0.0
     int_tds = 0.0
     lrs_tcs = 0.0
     adv_tax = 0.0
     section = ""
     b1_kind = ""  # "dividend" | "interest" | "lrs_tcs" | ""
+    b1_is_epf = False
 
     _row_re = re.compile(r"^\d+\s+Q[1-4]\([^)]+\)\s+\d{2}/\d{2}/\d{4}\s+(.+?)\s+(Active|Inactive)$", re.I)
     _adv_re = re.compile(r"^\d+\s+(\d{4}-\d{2})\s+.*?Advance Tax\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+", re.I)
@@ -271,15 +273,19 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
                 if section == "b1":
                     if "dividend received" in low or "units of mutual funds" in low:
                         b1_kind = "dividend"
+                        b1_is_epf = False
                         continue
                     if "interest from deposit" in low or "interest other than" in low:
                         b1_kind = "interest"
+                        b1_is_epf = ("provident fund" in low or "epfo" in low or "epf " in low)
                         continue
                     if "remittance under lrs" in low or "tcs-394" in low or "tcs-206c" in low:
                         b1_kind = "lrs_tcs"
+                        b1_is_epf = False
                         continue
                     if "salary received" in low or "tds-392" in low or "tds-192" in low:
                         b1_kind = ""
+                        b1_is_epf = False
                         continue
 
                     m = _row_re.match(line)
@@ -291,7 +297,10 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
                                 div_total += amt
                                 div_tds += tax_ded
                             elif b1_kind == "interest":
-                                int_total += amt
+                                if b1_is_epf:
+                                    epf_int_total += amt
+                                else:
+                                    int_total += amt
                                 int_tds += tax_ded
                             elif b1_kind == "lrs_tcs":
                                 lrs_tcs += tax_ded
@@ -305,6 +314,7 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
         "dividend_income": round(div_total, 2),
         "tds_dividend": round(div_tds, 2),
         "bank_interest": round(int_total, 2),
+        "epf_interest": round(epf_int_total, 2),
         "tds_interest": round(int_tds, 2),
         "tds_lrs_tcs": round(lrs_tcs, 2),
         "advance_tax_paid": round(adv_tax, 2),

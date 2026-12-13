@@ -54,9 +54,10 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "cf_ltcl": 0.0,
         "cf_fno_loss": 0.0,
         "cf_spec_loss": 0.0,
-        # 5. Other Income (HDFC Bank / Statements)
+        # 5. Other Income (HDFC Bank / AIS Statements)
         "dividend_income": 0.0,
         "bank_interest": 0.0,
+        "epf_interest": 0.0,
         "other_income": 0.0,
         # 6. TDS / TCS & Tax Paid
         "tds_lrs_tcs": 0.0,
@@ -64,6 +65,8 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "tds_interest": 0.0,
         "tds_other": 0.0,
         "advance_tax_paid": 0.0,
+        # List of {"date": str, "ref": str, "type": str, "amount": float, "notes": str}
+        "advance_tax_challans": [],
         # Metadata
         "last_5paisa_file": "",
         "last_bank_file": "",
@@ -205,9 +208,10 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     taxable_intraday = max(0.0, intraday_raw)
     cf_out_spec_loss = max(0.0, -intraday_raw)
 
-    # 4. Other slab income (dividends + bank/FD interest + other)
+    # 4. Other slab income (dividends + bank/FD/EPF interest + other)
     div_income = max(0.0, float(profile.get("dividend_income") or 0.0))
     bank_int = max(0.0, float(profile.get("bank_interest") or 0.0))
+    epf_int = max(0.0, float(profile.get("epf_interest") or 0.0))
     other_inc = max(0.0, float(profile.get("other_income") or 0.0))
     other_cg_slab = float(profile.get("other_cg_slab") or 0.0)
 
@@ -238,7 +242,7 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     cf_out_fno_loss = 0.0
     taxable_fno_comm = max(0.0, fno_comm_net)
     taxable_other_cg_slab = max(0.0, other_cg_slab)
-    taxable_bank_other = bank_int + other_inc
+    taxable_bank_other = bank_int + epf_int + other_inc
     taxable_div = div_income
 
     if fno_comm_net < 0.0:
@@ -320,7 +324,11 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     tds_int = max(0.0, float(profile.get("tds_interest") or 0.0))
     tds_other = max(0.0, float(profile.get("tds_other") or 0.0))
     total_tds_tcs = salary_tds + tds_lrs + tds_div + tds_int + tds_other
-    advance_paid = max(0.0, float(profile.get("advance_tax_paid") or 0.0))
+    challans = list(profile.get("advance_tax_challans") or [])
+    if challans:
+        advance_paid = sum(max(0.0, float(c.get("amount") or 0.0)) for c in challans)
+    else:
+        advance_paid = max(0.0, float(profile.get("advance_tax_paid") or 0.0))
 
     net_tax_payable = max(0.0, total_tax_liability - total_tds_tcs - advance_paid)
     refund_due = max(0.0, (total_tds_tcs + advance_paid) - total_tax_liability)
@@ -348,6 +356,8 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "taxable_fno_comm": round(taxable_fno_comm, 2),
         "taxable_intraday": round(taxable_intraday, 2),
         "taxable_div": round(taxable_div, 2),
+        "bank_interest": round(bank_int, 2),
+        "epf_interest": round(epf_int, 2),
         "taxable_bank_other": round(taxable_bank_other, 2),
         "net_stcg": round(net_stcg, 2),
         "net_ltcg": round(net_ltcg, 2),

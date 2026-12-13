@@ -155,11 +155,11 @@ When the user uploads an **AIS (Form 168)** screenshot or PDF:
 3. **Field Mapping Rules (Critical Anti-Mistake Guards):**
    - **Salary (`TDS-392`):** Check the date range (`COUNT` / months shown). If AIS only covers H1 (e.g., Apr–Sep = 6 months) and `profile["gross_salary"]` already contains the annualized Form 16 / CTC estimate with `assume_salary_tds_full = True`, **DO NOT overwrite full-year `gross_salary` with partial H1 salary** unless the user explicitly asks to switch to YTD-only salary. Mention what AIS showed vs. what was preserved.
    - **Interest (`TDS-393(1)` — Bank / FD / EPF Trust):**
-     - **Important:** Taxable interest from an **Employees Provident Fund Trust** (e.g., `BITS EMPLOYEES PROVIDENT FUND TRUST`) goes into `bank_interest` (UI label: *"Bank / EPF / FD Interest (₹)"*) and its TDS goes into `tds_interest`.
-     - If user also uploaded an HDFC bank statement earlier, confirm whether AIS interest is additive (e.g., EPF interest not in HDFC) or replaces the bank figure, and explain clearly.
+     - **Important:** Taxable interest from an **Employees Provident Fund Trust** (e.g., `BITS EMPLOYEES PROVIDENT FUND TRUST`) goes into **`epf_interest`** (separate from HDFC `bank_interest`), and its TDS goes into `tds_interest`. `compute_tax_summary()` sums `bank_interest + epf_interest + other_income`.
+     - In the UI (`tab_tax.py`), AIS PDF upload uses a **Scan & Preview** step with **safe-merge guards**: `0.0` from AIS never overwrites a non-zero DB field, and `advance_tax_paid` takes `max(current, ais)`.
    - **Dividends (`TDS-394` / `194` / `194K`):** Update `dividend_income` and `tds_dividend`.
    - **LRS TCS (`TCS-394` / `206C(1G)` — e.g., PPFAS GIFT City USD transfers):** Update `tds_lrs_tcs` with the **TCS collected/deposited** amount (not the remittance principal!).
-   - **Advance Tax (`Part B3`):** Cross-check against e-Pay Tax challans so nothing is double-counted.
+   - **Advance Tax (`Part B3` & e-Pay Tax Challans):** Log individual e-Pay Tax challans in `profile["advance_tax_challans"]` (`{"date", "ref", "type", "amount", "notes"}`) and keep `advance_tax_paid = sum(challans)` so AIS Part B3 never overwrites newer e-Pay Tax payments.
 4. **PDF Automation Option:** If given the actual AIS PDF file + password (`PAN + DOB` in `DDMMYYYY`), you can call `ingestion.tax_statements.parse_ais_pdf(pdf_bytes, password, fy)`. Always inspect the output before saving so H1 vs full-year nuances aren't clobbered.
 
 ### Playbook C: 5paisa Tax P&L, HDFC Bank Statement & Meru Capital Invoices
@@ -172,7 +172,7 @@ When the user uploads an **AIS (Form 168)** screenshot or PDF:
   - **Anti-Double-Counting Invariant (`core/tax.py:compute_meru_deduction`):**
     - `net_trading_profit = (fno_pnl + commodity_pnl) - fno_comm_charges`.
     - Each dict in `profile["meru_invoices"]` has `{"date", "period", "profit_covered", "fee_amount", "notes"}`.
-    - If `profit_covered == 0`, `compute_meru_deduction()` infers covered profit as `fee_amount / effective_rate`.
+    - If `profit_covered == 0`, `compute_meru_deduction()` infers covered profit as `fee_amount / effective_rate` (`fee_amount / 0.30`). Meru's 30% fee is **GST-inclusive** (~25.42% base + 18% IGST = 30% total), so `meru_include_gst=False` and `fee_amount` equals the full 30% total invoice.
     - Tentative 30% deduction applies **only** to `max(0, net_trading_profit - covered_profit)`.
     - Always append real invoices to `profile["meru_invoices"]` rather than inflating `fno_comm_charges`.
 

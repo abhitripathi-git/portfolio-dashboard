@@ -135,3 +135,24 @@ def test_non_5paisa_realized_cg_fifo_and_excludes_5paisa(tmp_path) -> None:
     assert cg["stcg"] == 200.0  # 1200 - (995 + 5)
     assert cg["ltcg"] == 0.0
     assert list(cg["symbols"].keys()) == ["ALTIVA_SIF"]
+
+
+def test_epf_interest_challans_and_meru_gst_note_inference() -> None:
+    p = default_tax_profile("Tanu", "2026-27")
+    p["fno_pnl"] = 1_000_000.0
+    p["bank_interest"] = 10_000.0
+    p["epf_interest"] = 22_002.0
+    # Meru total invoice (120,000) IS 30% GST-inclusive (~101,695 + 18% GST = 120,000) -> covers 4,00,000 profit
+    p["meru_invoices"] = [
+        {"date": "2026-10-01", "period": "Jan-Sep 2026", "profit_covered": 0.0, "fee_amount": 120_000.0, "notes": "Meru/013 (101,695 + 18,305 IGST)"}
+    ]
+    p["advance_tax_challans"] = [
+        {"date": "2026-09-15", "ref": "2074089695", "type": "Advance Tax(100)", "amount": 100_000.0, "notes": ""},
+        {"date": "2026-09-15", "ref": "P2625800027952", "type": "Advance Tax(100)", "amount": 130_000.0, "notes": ""},
+    ]
+    res = compute_tax_summary(p)
+    assert res["taxable_bank_other"] == 32_002.0
+    assert res["advance_tax_paid"] == 230_000.0
+    # covered_profit inferred as 120,000 / 0.30 = 4,00,000 -> remaining 6,00,000 * 30% = 1,80,000
+    assert abs(res["meru"]["covered_profit"] - 400_000.0) < 1.0
+    assert abs(res["meru"]["tentative_meru_fee"] - 180_000.0) < 1.0
