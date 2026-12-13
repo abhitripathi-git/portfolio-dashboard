@@ -14,6 +14,7 @@ from core.db import query_holdings, query_mf_holdings, query_transactions
 from ui.data_service import (
     cached_benchmark_comparison,
     cached_mf_benchmark_comparison,
+    cached_mf_peer_comparison,
     get_data_version,
 )
 from ui.formatters import (
@@ -538,3 +539,90 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 st.plotly_chart(fig_mf, width="stretch")
             else:
                 st.info("No historical NAV points found for the selected mutual fund and date range.")
+
+        st.divider()
+        st.subheader("All Mutual Funds vs. Nifty 50 / 500 / Midcap 150 / Smallcap 250")
+        c_win, c_note = st.columns([1.0, 2.5], vertical_alignment="center")
+        with c_win:
+            peer_win = st.segmented_control(
+                "MF Comparison Window",
+                options=["6M", "1Y", "3Y"],
+                default="1Y",
+                key="mf_peer_win",
+                label_visibility="collapsed",
+            ) or "1Y"
+        with c_note:
+            st.caption("Normalized to Base 100 from window start. Newer funds (<3Y) show `N/A` in 3Y CAGR and are omitted from the 3Y chart.")
+
+        with st.spinner("Loading AMFI NAVs & Nifty index series..."):
+            peer_res = cached_mf_peer_comparison(
+                owner=selection.owner,
+                window=peer_win,
+                db_path_str=str(db_path),
+                version=get_data_version(),
+            )
+
+        peer_traces = peer_res.get("traces", [])
+        peer_board = peer_res.get("scoreboard", [])
+        if peer_traces:
+            fig_peer = go.Figure()
+            bench_styles = {
+                "Nifty 50": ("#475569", "dash"),
+                "Nifty 500": ("#0EA5E9", "dash"),
+                "Nifty Midcap 150": ("#D97706", "dot"),
+                "Nifty Smallcap 250": ("#DC2626", "dashdot"),
+            }
+            mf_idx = 0
+            for tr in peer_traces:
+                is_b = bool(tr.get("is_benchmark"))
+                tname = str(tr.get("name", ""))
+                if is_b:
+                    color, dash = bench_styles.get(tname, ("#64748B", "dash"))
+                    line_cfg = dict(color=color, width=2.0, dash=dash)
+                else:
+                    color = COLOR_PALETTE[mf_idx % len(COLOR_PALETTE)]
+                    mf_idx += 1
+                    line_cfg = dict(color=color, width=2.6)
+                fig_peer.add_trace(
+                    go.Scatter(
+                        x=pd.to_datetime(tr["dates"]),
+                        y=tr["values"],
+                        mode="lines",
+                        name=tname,
+                        line=line_cfg,
+                        customdata=tr["returns"],
+                        hovertemplate=f"{tname}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                    )
+                )
+            fig_peer.add_hline(y=100.0, line_dash="dash", line_color="rgba(148,163,184,0.45)")
+            style_plotly_fig(
+                fig_peer,
+                title=f"NAV & Index Comparison ({peer_win}, Base 100) · {peer_res.get('start_date')} to {peer_res.get('end_date')}",
+                height=440,
+            )
+            fig_peer.update_yaxes(title_text="Normalized Value (Base = 100)")
+            st.plotly_chart(fig_peer, width="stretch")
+
+        if peer_board:
+            board_df = pd.DataFrame(peer_board)
+            show_cols = [
+                "name", "type", "since_date",
+                "ret_1y_pct", "cat_median_1y_pct", "alpha_vs_cat_1y",
+                "cagr_3y_pct", "cat_median_3y_pct", "alpha_vs_nifty50_1y",
+            ]
+            st.dataframe(
+                board_df[[c for c in show_cols if c in board_df.columns]],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "name": "Fund / Index",
+                    "type": "Category",
+                    "since_date": "Data Since",
+                    "ret_1y_pct": st.column_config.NumberColumn("1Y Return %", format="%.2f%%"),
+                    "cat_median_1y_pct": st.column_config.NumberColumn("Cat. Med 1Y", format="%.2f%%"),
+                    "alpha_vs_cat_1y": st.column_config.NumberColumn("Alpha vs Cat 1Y", format="%+.2f%%"),
+                    "cagr_3y_pct": st.column_config.NumberColumn("3Y CAGR %", format="%.2f%%"),
+                    "cat_median_3y_pct": st.column_config.NumberColumn("Cat. Med 3Y", format="%.2f%%"),
+                    "alpha_vs_nifty50_1y": st.column_config.NumberColumn("1Y Alpha vs Nifty 50", format="%+.2f%%"),
+                },
+            )

@@ -58,6 +58,24 @@ class _TTLCache:
 _CACHE = _TTLCache(ttl_seconds=DEFAULT_CACHE_TTL_SECONDS)
 _MFTOOL_LOCK = threading.RLock()
 _MFTOOL_INSTANCE: Any = None
+_HTTP_LOCK = threading.Lock()
+_HTTP_SESSION: Any = None
+
+
+def _get_http_session() -> Any:
+    """Return a shared requests.Session with connection pooling for parallel mfapi.in calls."""
+    global _HTTP_SESSION
+    with _HTTP_LOCK:
+        if _HTTP_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _HTTP_SESSION = sess
+        return _HTTP_SESSION
 
 
 def clear_market_cache() -> None:
@@ -771,9 +789,7 @@ def fetch_mf_historical_nav(
     if full_series is None:
         rows_list: list[tuple[pd.Timestamp, float]] = []
         try:
-            import requests
-
-            resp = requests.get(f"https://api.mfapi.in/mf/{code}", timeout=12)
+            resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}", timeout=12)
             if resp.status_code == 200:
                 payload = resp.json()
                 for item in payload.get("data", []) or []:

@@ -34,17 +34,17 @@ portfolio-dashboard/
 │   ├── fivepaisa.py              # 5paisa & generic broker CSV/XLSX/PDF parser & SQLite importer
 │   ├── cams_cas.py               # CAMS/KFintech CAS PDF/XLSX/CSV MF parser & importer (casparser + pdfplumber)
 │   ├── manual_delta.py           # Shorthand text/CSV monthly delta parser (`YYYY-MM-DD BUY SYMBOL QTY @ PRICE`)
-│   └── tax_statements.py         # Parsers for 5paisa Tax P&L, Income Tax AIS PDF (Form 168), and HDFC Bank statements
+│   └── tax_statements.py         # Parsers for 5paisa Tax P&L (w/ FY check), AIS (Form 168), Form 26AS, and HDFC Bank
 ├── ui/
 │   ├── __init__.py               # Exports sidebar + all 7 tab renderers
 │   ├── data_service.py           # Streamlit `@st.cache_data` wrappers, single-flight warmup, `get_enriched_snapshot`
 │   ├── formatters.py             # Material WealthTech CSS, Indian INR formatting, `extra_data` expansion, Plotly theme
 │   ├── sidebar.py                # Owner/account filters, Refresh/Restart, Sync Online (Drive DB + GitHub), DB status
 │   ├── tab_overview.py           # KPIs, Net Worth strip, cap/allocation charts, advisory & geography breakdowns
-│   ├── tab_benchmark.py          # Overall Combined + Benchmark + Segment (`India`/`Foreign`/`Advisory`) & MF overlays
-│   ├── tab_holdings.py           # Searchable/filterable Equity/SIF, MF, and Transactions tables + Movers chart
+│   ├── tab_benchmark.py          # Overall + Segment + MF vs Nifty 50/500/Mid150/Small250 & 7-Peer Category Medians
+│   ├── tab_holdings.py           # Equity/SIF tables + MF Grouped-by-Fund (Net Worth/India Equity/MF Book) & Movers
 │   ├── tab_alt_assets.py         # Dedicated Alternative & Fixed Assets (NPS/EPFO/PPF/Real Estate) + Net Worth mix
-│   ├── tab_tax.py                # Individual Income Tax & Advance Tax (5paisa/AIS/HDFC uploaders, Meru invoices, Q1-Q4)
+│   ├── tab_tax.py                # Individual Tax & Advance Tax (5paisa/AIS+26AS preview/HDFC, Meru, Challan log, Next-Due banner)
 │   ├── tab_upload.py             # 5paisa upload, CAMS CAS upload, Quick Monthly Delta, Accounts/Aliases/Logs
 │   └── tab_gemini.py             # Ask Gemini chat UI (Settings & Configuration expander + streaming chat)
 ├── scripts/
@@ -262,7 +262,7 @@ erDiagram
 ## 4. Market Data & Quantitative Analytics (`core/market_data.py`, `core/analytics.py`)
 
 ### Market Data & Caching (`core/market_data.py`)
-- **Strict separation of private vs. public data:** Live prices, historical OHLC, splits, USD/INR FX (`USDINR=X` via `fetch_usdinr_rate`), and AMFI NAVs are **never** written to SQLite. They live only in an in-memory thread-safe `_TTLCache` (`DEFAULT_CACHE_TTL_SECONDS = 900`, plus Streamlit `@st.cache_data(ttl=300)`).
+- **Strict separation of private vs. public data:** Live prices, historical OHLC, splits, USD/INR FX (`USDINR=X` via `fetch_usdinr_rate`), and AMFI NAVs (`mfapi.in` via pooled `requests.Session` + `mftool` fallback) are **never** written to SQLite. They live only in an in-memory thread-safe `_TTLCache` (`DEFAULT_CACHE_TTL_SECONDS = 900`, plus Streamlit `@st.cache_data(ttl=300)`).
 - **Specialized Funds (`SIF`) & Foreign USD→INR Unification (`core/analytics.py`):** `asset_type = 'SIF'` (e.g., Altiva SIF) counts under `equity_holdings` and supports `extra_data.manual_ltp` when no live exchange feed exists. Foreign funds priced in USD (`extra_data.cost_currency = 'USD'` / `'live_currency' = 'USD'`, e.g., PPFAS GIFT City) convert into unified INR (`₹`) via `fetch_usdinr_rate()`.
 - **Ticker Resolution (`resolve_yahoo_symbol`)**: Checks `SYMBOL_OVERRIDES` (`config.py`) → `symbol_aliases` (SQLite) → NSE `EQUITY_L.csv` (ISIN or company-name match) → Yahoo Finance search/probe (`.NS` then `.BO`), persisting verified mappings into `symbol_aliases`.
 
@@ -275,6 +275,7 @@ erDiagram
    - **Baseline-aware replay:** When `holding_baselines` exist for the filtered account, `_simulate_transactions_vs_benchmark()` unwinds transactions in `[first_day, baseline_date]` backward from `baseline_qty_map` to determine exact opening quantities on `first_day`, then replays `[first_day, end_date]` forward. This ensures imported/pre-history positions (like `MON100`) are accurately included across `Overall Combined`, `India`, `Foreign`, and `Advisory` curves.
    - Outputs both **Time-Weighted Return (TWR, Base 100)** and **Cashflow-Matched Benchmark (₹ Value)** alongside **Benchmark XIRR** and **Alpha**.
 3. **Market-Cap Distribution (`compute_cap_distribution`)**: Combines `cap_allocations` with live snapshot weights across equities and MFs.
+4. **MF Peer & Category Median Comparison (`build_mf_peer_comparison`)**: Fetches 3Y+ AMFI NAV history for held MFs, curated 7-fund Direct-Growth peer baskets (`CATEGORY_PEER_BASKETS` for `Flexi Cap`, `Mid Cap`, `Small Cap`), and 4 Nifty indices (`NIFTY_50`, `NIFTY_500`, `NIFTY_MIDCAP_150`, `NIFTY_SMALLCAP_250`) in parallel (`6M`/`1Y`/`3Y` Base 100 + Category Medians).
 
 ---
 

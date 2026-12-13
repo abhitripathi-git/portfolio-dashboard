@@ -20,6 +20,10 @@ BENCHMARKS = {
         "label": "Nifty 50",
         "tickers": ["^NSEI"],
     },
+    "NIFTY_500": {
+        "label": "Nifty 500",
+        "tickers": ["^CRSLDX"],
+    },
     "NIFTY_MIDCAP_150": {
         "label": "Nifty Midcap 150",
         "tickers": ["NIFTYMIDCAP150.NS", "MIDCAPETF.NS", "^CRSLDX"],

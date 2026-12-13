@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from core.db import get_connection, get_or_create_account, get_tax_profile, init_db, upsert_tax_profile
 from core.tax import compute_meru_deduction, compute_non_5paisa_realized_cg, compute_tax_summary, default_tax_profile
-from ingestion.tax_statements import parse_bank_statement_income
+from ingestion.tax_statements import parse_bank_statement_income, parse_fivepaisa_tax_pnl
 
 
 def test_meru_tentative_vs_actual_no_double_count() -> None:
@@ -156,3 +156,19 @@ def test_epf_interest_challans_and_meru_gst_note_inference() -> None:
     # covered_profit inferred as 120,000 / 0.30 = 4,00,000 -> remaining 6,00,000 * 30% = 1,80,000
     assert abs(res["meru"]["covered_profit"] - 400_000.0) < 1.0
     assert abs(res["meru"]["tentative_meru_fee"] - 180_000.0) < 1.0
+
+
+def test_fivepaisa_tax_pnl_detected_fy_and_pretax_label() -> None:
+    csv_data = (
+        "5paisa Tax P&L Summary for FY 2025-26,\n"
+        "Short Term Capital Gain,150000\n"
+        "Long Term Capital Gain,250000\n"
+        "F&O Non-Speculative Pre-Tax Profit,800000\n"
+        "F&O STT & Brokerage Charges,50000\n"
+    ).encode("utf-8")
+    parsed = parse_fivepaisa_tax_pnl(csv_data, "5p_tax_2526.csv")
+    assert parsed["detected_fy"] == "2025-26"
+    assert parsed["stcg_equity"] == 150_000.0
+    assert parsed["ltcg_equity"] == 250_000.0
+    assert parsed["fno_pnl"] == 800_000.0
+    assert parsed["fno_comm_charges"] == 50_000.0

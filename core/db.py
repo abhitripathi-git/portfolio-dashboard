@@ -29,8 +29,8 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -16000;")
         yield conn
         if conn.in_transaction:
             conn.commit()
@@ -49,6 +49,8 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
     if cache_key in _INITIALIZED_DB_KEYS and path.exists():
         return path
     with get_connection(path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS accounts (
@@ -203,6 +205,15 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 updated_at TEXT NOT NULL,
                 UNIQUE(owner, fy)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_holdings_acct
+                ON holdings(account_id);
+            CREATE INDEX IF NOT EXISTS idx_mf_holdings_acct
+                ON mf_holdings(account_id);
+            CREATE INDEX IF NOT EXISTS idx_baselines_acct
+                ON holding_baselines(account_id);
+            CREATE INDEX IF NOT EXISTS idx_other_assets_owner
+                ON other_assets(owner);
             """
         )
         for tbl in ("transactions", "holdings", "mf_holdings", "holding_baselines"):

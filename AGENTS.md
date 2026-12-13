@@ -148,23 +148,24 @@ When the user uploads a screenshot of the Income Tax **e-Filing → e-Pay Tax �
      `SELECT owner, fy, json_extract(data_json, '$.advance_tax_paid') AS advance_tax_paid, updated_at FROM tax_profiles WHERE owner = ? AND fy = ?;`
    - Report old value → new value, list each challan (Date, Bank Ref, Amount), and show updated `net_tax_payable` and Q3/Q4 `net_due_now`.
 
-### Playbook B: Income Tax AIS (Form 168) Screenshot / PDF → Update `tax_profiles`
-When the user uploads an **AIS (Form 168)** screenshot or PDF:
+### Playbook B: Income Tax AIS (Form 168) / Form 26AS Screenshot or PDF → Update `tax_profiles`
+When the user uploads an **AIS (Form 168)** or **Form 26AS** screenshot or PDF:
 1. **Verify Assessee & Tax Year (T.Y.):** Confirm `TANU SHUKLA` → `"Tanu"` or `ABHISHEK` → `"Abhishek"`, and `T.Y. 2026-27` → `fy="2026-27"`.
-2. **Only Count `STATUS = Active` Rows:** Ignore `Inactive` rows.
+2. **Only Count `STATUS = Active` Rows (AIS):** Ignore `Inactive` rows.
 3. **Field Mapping Rules (Critical Anti-Mistake Guards):**
-   - **Salary (`TDS-392`):** Check the date range (`COUNT` / months shown). If AIS only covers H1 (e.g., Apr–Sep = 6 months) and `profile["gross_salary"]` already contains the annualized Form 16 / CTC estimate with `assume_salary_tds_full = True`, **DO NOT overwrite full-year `gross_salary` with partial H1 salary** unless the user explicitly asks to switch to YTD-only salary. Mention what AIS showed vs. what was preserved.
+   - **Salary (`TDS-392` / `192`):** Check the date range (`COUNT` / months shown). If AIS/26AS only covers partial months and `profile["gross_salary"]` already contains the annualized Form 16 / compensation-letter figure with `assume_salary_tds_full = True`, **DO NOT overwrite full-year `gross_salary` with partial YTD salary** unless the user explicitly asks to switch to YTD-only salary. Mention what AIS/26AS showed vs. what was preserved.
+   - *(Note on Abhishek's Salary Letter: Fixed Pay + annual May Cash/Share Bonus minus exempt ~4.2% Employer PF is already reflected in `gross_salary`; never double-add bonus on top of a Form 16 / total compensation figure.)*
    - **Interest (`TDS-393(1)` — Bank / FD / EPF Trust):**
      - **Important:** Taxable interest from an **Employees Provident Fund Trust** (e.g., `BITS EMPLOYEES PROVIDENT FUND TRUST`) goes into **`epf_interest`** (separate from HDFC `bank_interest`), and its TDS goes into `tds_interest`. `compute_tax_summary()` sums `bank_interest + epf_interest + other_income`.
      - In the UI (`tab_tax.py`), AIS PDF upload uses a **Scan & Preview** step with **safe-merge guards**: `0.0` from AIS never overwrites a non-zero DB field, and `advance_tax_paid` takes `max(current, ais)`.
    - **Dividends (`TDS-394` / `194` / `194K`):** Update `dividend_income` and `tds_dividend`.
    - **LRS TCS (`TCS-394` / `206C(1G)` — e.g., PPFAS GIFT City USD transfers):** Update `tds_lrs_tcs` with the **TCS collected/deposited** amount (not the remittance principal!).
    - **Advance Tax (`Part B3` & e-Pay Tax Challans):** Log individual e-Pay Tax challans in `profile["advance_tax_challans"]` (`{"date", "ref", "type", "amount", "notes"}`) and keep `advance_tax_paid = sum(challans)` so AIS Part B3 never overwrites newer e-Pay Tax payments.
-4. **PDF Automation Option:** If given the actual AIS PDF file + password (`PAN + DOB` in `DDMMYYYY`), you can call `ingestion.tax_statements.parse_ais_pdf(pdf_bytes, password, fy)`. Always inspect the output before saving so H1 vs full-year nuances aren't clobbered.
+4. **PDF Automation Option:** If given an AIS Form 168 or TRACES Form 26AS PDF (+ password `PAN + DOB` in `DDMMYYYY`), call `ingestion.tax_statements.parse_ais_or_26as_pdf(pdf_bytes, password, fy)`. The UI (`tab_tax.py`) provides a **Scan & Preview** safe-merge step so `0` never wipes non-zero DB fields and challans are deduplicated.
 
 ### Playbook C: 5paisa Tax P&L, HDFC Bank Statement & Meru Capital Invoices
 - **5paisa Tax P&L (`.xlsx`/`.xls`/`.csv`):**
-  - Parsed by `ingestion.tax_statements.parse_fivepaisa_tax_pnl()`.
+  - Parsed by `ingestion.tax_statements.parse_fivepaisa_tax_pnl()`, which also extracts `detected_fy` (warning in UI if it mismatches selected `tax_fy`) and avoids misclassifying `"Pre-Tax"` / `"Non-Speculative"` rows.
   - `stcg_equity` = `parsed["stcg_equity"] + non_5p["stcg"]` and `ltcg_equity` = `parsed["ltcg_equity"] + non_5p["ltcg"]`, where `non_5p = compute_non_5paisa_realized_cg(owner, fy)` computes FIFO realized CG from non-5paisa accounts (e.g., Altiva SIF) and explicitly excludes 5paisa to prevent double counting.
   - Updates `fno_pnl`, `commodity_pnl`, `intraday_pnl`, `fno_comm_charges`, `last_5paisa_file`.
 - **Meru Capital 30% Fee (`meru_invoices`):**

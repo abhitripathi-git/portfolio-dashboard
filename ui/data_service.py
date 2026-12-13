@@ -13,6 +13,7 @@ from typing import Any
 import streamlit as st
 
 from core.analytics import (
+    build_mf_peer_comparison,
     compare_mf_vs_benchmark,
     compare_portfolio_vs_benchmark,
     get_portfolio_snapshot,
@@ -129,11 +130,16 @@ def default_warmup_specs(
 
 
 def trigger_background_warmup(owner: str | None, db_path: Path, version: int) -> None:
-    """Launch single-flight non-blocking warmup for default 1Y equity & MF benchmarks."""
+    """Launch single-flight non-blocking warmup for default 1Y equity, MF, and MF peer comparisons."""
     if not db_path.exists():
         return
     for bg_key, fn in default_warmup_specs(owner=owner, db_path=db_path, version=version):
         _run_or_join_single_flight(bg_key, fn, wait=False)
+    _run_or_join_single_flight(
+        ("mf_peer", owner, "1Y", str(db_path), version),
+        lambda: build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path),
+        wait=False,
+    )
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -187,6 +193,28 @@ def cached_benchmark_comparison(
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def cached_mf_peer_comparison(
+    owner: str | None,
+    window: str,
+    db_path_str: str,
+    version: int,
+) -> dict[str, Any]:
+    _ = version
+    bg_key = ("mf_peer", owner, window, db_path_str, version)
+    res = _run_or_join_single_flight(
+        bg_key,
+        lambda: build_mf_peer_comparison(
+            owner=owner,
+            window=window,
+            db_path=Path(db_path_str),
+        ),
+        wait=True,
+    )
+    assert res is not None
+    return res
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_mf_benchmark_comparison(
     owner: str | None,
     benchmark_key: str,
@@ -206,6 +234,28 @@ def cached_mf_benchmark_comparison(
             start_date=start_date,
             end_date=end_date,
             scheme_filter=scheme_filter,
+            db_path=Path(db_path_str),
+        ),
+        wait=True,
+    )
+    assert res is not None
+    return res
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_mf_peer_comparison(
+    owner: str | None,
+    window: str,
+    db_path_str: str,
+    version: int,
+) -> dict[str, Any]:
+    _ = version
+    bg_key = ("mf_peer", owner, window, db_path_str, version)
+    res = _run_or_join_single_flight(
+        bg_key,
+        lambda: build_mf_peer_comparison(
+            owner=owner,
+            window=window,
             db_path=Path(db_path_str),
         ),
         wait=True,

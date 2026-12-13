@@ -41,8 +41,9 @@ uv sync --extra dev
 4. **Tax Profiles & Meru Capital Invoices (`tax_profiles`, `core/tax.py`):**
    - Tax computation is strictly **Individual** (`Abhishek` and `Tanu` separately, FY 2026-27 New Regime `115BAC`).
    - Never overwrite full-year `gross_salary` with partial H1 AIS salary when `assume_salary_tds_full=True` unless requested.
-   - EPF taxable interest from AIS (`TDS-393(1)`) belongs in `bank_interest` + `tds_interest`.
-   - Never double-count Meru Capital's 30% fee: store actual invoices in `profile["meru_invoices"]` so `compute_meru_deduction()` applies the tentative 30% estimate only to remaining uninvoiced positive profit.
+   - EPF taxable interest from AIS/26AS (`TDS-393(1)`/`194A`) belongs in `epf_interest` + `tds_interest` (separate from HDFC `bank_interest`).
+   - Log e-Pay Tax challans in `advance_tax_challans` (`advance_tax_paid = sum(challans)`); AIS/26AS safe-merge never clobbers higher `advance_tax_paid` or non-zero fields with `0`.
+   - Meru Capital's 30% fee is **GST-inclusive** (`fee_amount` = full 30% total); store actual invoices in `profile["meru_invoices"]` so `compute_meru_deduction()` applies the tentative 30% estimate only to remaining uninvoiced positive profit.
    - Quarterly advance tax `net_due_now` is **cumulative from today** (`Cum. Required - advance_tax_paid`), computed on YTD income only.
 5. **Public Market Data Is Never Stored in SQLite:**
    - All live prices, historical series, splits, USD/INR FX (`USDINR=X`), and AMFI NAVs stay in memory (`core/market_data.py`).

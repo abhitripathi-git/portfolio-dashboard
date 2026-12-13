@@ -1573,3 +1573,210 @@ def compute_cap_distribution(
         "total_count": len(filtered),
         "last_updated": latest_ts[:10] if latest_ts else "",
     }
+
+
+CATEGORY_PEER_BASKETS: dict[str, tuple[str, ...]] = {
+    "Flexi Cap": ("122639", "118955", "120166", "150346", "119076", "149094", "118535"),
+    "Mid Cap": ("118989", "119775", "118668", "140228", "120505", "119071", "153326"),
+    "Small Cap": ("118778", "125497", "130503", "125354", "145206", "147946", "120828"),
+}
+
+
+def _infer_mf_category(scheme_name: str) -> str:
+    low = (scheme_name or "").lower()
+    if "flexi" in low or "multi cap" in low or "multicap" in low:
+        return "Flexi Cap"
+    if "mid cap" in low or "midcap" in low or "mid-cap" in low:
+        return "Mid Cap"
+    if "small cap" in low or "smallcap" in low:
+        return "Small Cap"
+    return "Other"
+
+
+def build_mf_peer_comparison(
+    owner: str | None = None,
+    window: str = "1Y",
+    db_path: Path | str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Fetch 3Y+ NAV history for held MFs, curated category peers, and 4 Nifty indices (50/500/Mid150/Small250)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from statistics import median
+
+    from config import BENCHMARKS
+    from core.market_data import fetch_benchmark_series, fetch_mf_historical_nav
+
+    end_dt = _to_date(end_date) if end_date else date.today()
+    start_3y = end_dt - timedelta(days=365 * 3 + 5)
+    days_map = {"6M": 182, "1Y": 365, "3Y": 365 * 3}
+    win_key = window if window in days_map else "1Y"
+    win_start = end_dt - timedelta(days=days_map[win_key])
+
+    mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
+    unique_mfs: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    needed_cats: set[str] = set()
+    for r in mf_rows:
+        code = str(r.get("amfi_code") or "").strip()
+        name = str(r.get("scheme_name") or "").strip()
+        if not code.isdigit() or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        cat = _infer_mf_category(name)
+        if cat in CATEGORY_PEER_BASKETS:
+            needed_cats.add(cat)
+        unique_mfs.append({"code": code, "name": name, "category": cat})
+
+    peer_codes: set[str] = set()
+    for cat in needed_cats:
+        peer_codes.update(CATEGORY_PEER_BASKETS[cat])
+
+    bench_keys = ["NIFTY_50", "NIFTY_500", "NIFTY_MIDCAP_150", "NIFTY_SMALLCAP_250"]
+    raw_series: dict[str, tuple[pd.Series, bool, str, str]] = {}
+    peer_series: dict[str, pd.Series] = {}
+
+    def _fetch_mf(item: dict[str, str]) -> tuple[str, pd.Series, bool, str, str]:
+        s = fetch_mf_historical_nav(
+            amfi_code=item["code"],
+            scheme_name=item["name"],
+            start_date=start_3y.isoformat(),
+            end_date=end_dt.isoformat(),
+        )
+        short = item["name"].split(" - ")[0].replace(" Direct Plan-Growth", "").replace(" Direct Growth", "")
+        return item["name"], s, False, short, item["category"]
+
+    def _fetch_peer(pcode: str) -> tuple[str, pd.Series]:
+        s = fetch_mf_historical_nav(
+            amfi_code=pcode,
+            start_date=start_3y.isoformat(),
+            end_date=end_dt.isoformat(),
+        )
+        return pcode, s
+
+    def _fetch_bench(bkey: str) -> tuple[str, pd.Series, bool, str, str]:
+        s = fetch_benchmark_series(bkey, start_date=start_3y.isoformat(), end_date=end_dt.isoformat())
+        label = BENCHMARKS.get(bkey, {}).get("label", bkey)
+        return label, s, True, label, "Index"
+
+    extra_peers = [c for c in sorted(peer_codes) if c not in seen_codes]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        mf_futs = [pool.submit(_fetch_mf, m) for m in unique_mfs]
+        bench_futs = [pool.submit(_fetch_bench, bk) for bk in bench_keys]
+        peer_futs = [pool.submit(_fetch_peer, pc) for pc in extra_peers]
+
+        code_to_cat = {m["code"]: m["name"] for m in unique_mfs}
+        for fut in mf_futs + bench_futs:
+            try:
+                full_name, ser, is_bench, short, cat = fut.result()
+                if ser is not None and not ser.empty:
+                    ser = ser.sort_index()
+                    raw_series[full_name] = (ser, is_bench, short, cat)
+            except Exception as exc:
+                logger.debug("MF peer fetch failed: %s", exc)
+        for m_code, m_name in code_to_cat.items():
+            if m_name in raw_series:
+                peer_series[m_code] = raw_series[m_name][0]
+        for fut in peer_futs:
+            try:
+                pcode, ser = fut.result()
+                if ser is not None and not ser.empty:
+                    peer_series[pcode] = ser.sort_index()
+            except Exception as exc:
+                logger.debug("Category peer fetch failed: %s", exc)
+
+    def _period_return(ser: pd.Series, target_start: date, cagr: bool = False) -> tuple[float | None, bool]:
+        if ser.empty:
+            return None, False
+        first_dt = ser.index[0].date()
+        has_full = first_dt <= (target_start + timedelta(days=20))
+        sub = ser[ser.index >= pd.Timestamp(target_start)]
+        if len(sub) < 2:
+            return None, False
+        start_val = float(sub.iloc[0])
+        end_val = float(sub.iloc[-1])
+        if start_val <= 0:
+            return None, has_full
+        if not has_full and cagr:
+            return None, False
+        total_ret = (end_val / start_val) - 1.0
+        if cagr:
+            yrs = max(0.1, (sub.index[-1].date() - sub.index[0].date()).days / 365.25)
+            return round(((end_val / start_val) ** (1.0 / yrs) - 1.0) * 100.0, 2), has_full
+        return round(total_ret * 100.0, 2), has_full
+
+    # Compute 1Y and 3Y Category Medians from curated peer baskets
+    cat_medians: dict[str, tuple[float | None, float | None]] = {}
+    for cat in needed_cats:
+        r1s: list[float] = []
+        r3s: list[float] = []
+        for pc in CATEGORY_PEER_BASKETS[cat]:
+            ps = peer_series.get(pc)
+            if ps is None or ps.empty:
+                continue
+            r1, f1 = _period_return(ps, end_dt - timedelta(days=365), cagr=False)
+            r3, f3 = _period_return(ps, end_dt - timedelta(days=365 * 3), cagr=True)
+            if r1 is not None and f1:
+                r1s.append(r1)
+            if r3 is not None and f3:
+                r3s.append(r3)
+        cat_medians[cat] = (
+            round(float(median(r1s)), 2) if r1s else None,
+            round(float(median(r3s)), 2) if r3s else None,
+        )
+
+    n50_entry = raw_series.get("Nifty 50")
+    n50_1y = _period_return(n50_entry[0], end_dt - timedelta(days=365))[0] if n50_entry else None
+
+    scoreboard: list[dict[str, Any]] = []
+    traces: list[dict[str, Any]] = []
+
+    for full_name, (ser, is_bench, short, cat) in raw_series.items():
+        ret_1y, full_1y = _period_return(ser, end_dt - timedelta(days=365), cagr=False)
+        cagr_3y, full_3y = _period_return(ser, end_dt - timedelta(days=365 * 3), cagr=True)
+        alpha_1y = round(ret_1y - n50_1y, 2) if (ret_1y is not None and n50_1y is not None and not is_bench) else None
+        med_1y, med_3y = cat_medians.get(cat, (None, None))
+        alpha_cat_1y = round(ret_1y - med_1y, 2) if (ret_1y is not None and full_1y and med_1y is not None and not is_bench) else None
+
+        sub_win = ser[ser.index >= pd.Timestamp(win_start)]
+        has_win = not sub_win.empty and (sub_win.index[0].date() <= win_start + timedelta(days=20))
+        if not sub_win.empty and (win_key != "3Y" or has_win):
+            base = float(sub_win.iloc[0])
+            if base > 0:
+                norm = (sub_win / base) * 100.0
+                ret_series = ((sub_win / base) - 1.0) * 100.0
+                label = short if has_win else f"{short} (since {sub_win.index[0].date().isoformat()})"
+                traces.append(
+                    {
+                        "name": label,
+                        "is_benchmark": is_bench,
+                        "dates": [d.date().isoformat() for d in norm.index],
+                        "values": [round(float(v), 2) for v in norm.values],
+                        "returns": [round(float(r), 2) for r in ret_series.values],
+                    }
+                )
+
+        scoreboard.append(
+            {
+                "name": short,
+                "type": "Index" if is_bench else cat,
+                "since_date": ser.index[0].date().isoformat(),
+                "ret_1y_pct": ret_1y if full_1y else None,
+                "cat_median_1y_pct": med_1y if not is_bench else None,
+                "alpha_vs_cat_1y": alpha_cat_1y,
+                "cagr_3y_pct": cagr_3y if full_3y else None,
+                "cat_median_3y_pct": med_3y if not is_bench else None,
+                "alpha_vs_nifty50_1y": alpha_1y if full_1y else None,
+            }
+        )
+
+    scoreboard.sort(
+        key=lambda r: (1 if r["type"] == "Index" else 0, -(r["ret_1y_pct"] if r["ret_1y_pct"] is not None else -999.0))
+    )
+    return {
+        "window": win_key,
+        "start_date": win_start.isoformat(),
+        "end_date": end_dt.isoformat(),
+        "traces": traces,
+        "scoreboard": scoreboard,
+    }

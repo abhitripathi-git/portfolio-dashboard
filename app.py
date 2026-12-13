@@ -28,6 +28,7 @@ _PERSISTENT_WIDGET_KEYS = (
     "bench_preset",
     "bench_segment_select",
     "bench_mf_select",
+    "mf_peer_win",
     "bench_exclude_scrips",
     "bench_adjust_splits",
     "bench_chart_mode",
