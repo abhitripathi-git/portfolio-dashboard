@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 _BG_TTL_SECONDS = 300.0
 _BG_LOCK = threading.Lock()
-_BG_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bench-warm")
+_BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bench-warm")
 _FG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bench-fg")
 _BG_BENCH_RESULTS: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _BG_INFLIGHT_FUTURES: dict[tuple[Any, ...], Future[dict[str, Any]]] = {}
