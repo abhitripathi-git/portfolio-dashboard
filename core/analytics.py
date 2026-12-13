@@ -1821,12 +1821,6 @@ def build_mf_peer_comparison(
     win_start = end_dt - timedelta(days=days_map[win_key])
 
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
-    if region and region.strip():
-        reg_l = region.strip().lower()
-        mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
-    if advisory_source and advisory_source.strip():
-        adv_l = advisory_source.strip().lower()
-        mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
     unique_mfs: list[dict[str, str]] = []
     seen_codes: set[str] = set()
     needed_cats: set[str] = set()
