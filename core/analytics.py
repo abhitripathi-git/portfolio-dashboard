@@ -1601,16 +1601,19 @@ def compare_combined_portfolio_vs_benchmark(
         out["summary"] = dict(eq_res["summary"], secondary_benchmark_label=sec_label)
         return out
 
-    # Forward-fill / backfill daily equity & MF values onto unified calendar
-    eq_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["portfolio_value"]) for d in eq_map}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if eq_map else pd.Series(0.0, index=pd.to_datetime(all_dates))
-    mf_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_value"]) for d in mf_map}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if mf_map else pd.Series(0.0, index=pd.to_datetime(all_dates))
-    bench_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["benchmark_index"]) for d in eq_map if eq_map[d].get("benchmark_index") is not None}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if eq_map else pd.Series(dtype=float)
+    # Forward-fill / backfill daily equity & MF values and TWR indices onto unified calendar
+    dt_index = pd.to_datetime(all_dates)
+    eq_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["portfolio_value"]) for d in eq_map}).reindex(dt_index).ffill().bfill() if eq_map else pd.Series(0.0, index=dt_index)
+    eq_idx_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["portfolio_index"]) for d in eq_map}).reindex(dt_index).ffill().bfill() if eq_map else pd.Series(100.0, index=dt_index)
+    mf_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_value"]) for d in mf_map}).reindex(dt_index).ffill().bfill() if mf_map else pd.Series(0.0, index=dt_index)
+    mf_idx_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_index"]) for d in mf_map}).reindex(dt_index).ffill().bfill() if mf_map else pd.Series(100.0, index=dt_index)
+    bench_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["benchmark_index"]) for d in eq_map if eq_map[d].get("benchmark_index") is not None}).reindex(dt_index).ffill().bfill() if eq_map else pd.Series(dtype=float)
     if bench_ser.empty and mf_map:
-        bench_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["benchmark_index"]) for d in mf_map if mf_map[d].get("benchmark_index") is not None}).reindex(pd.to_datetime(all_dates)).ffill().bfill()
+        bench_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["benchmark_index"]) for d in mf_map if mf_map[d].get("benchmark_index") is not None}).reindex(dt_index).ffill().bfill()
 
     sec_aligned = None
     if sec_ser is not None and not sec_ser.empty:
-        sec_aligned = sec_ser.reindex(pd.to_datetime(all_dates)).ffill().bfill()
+        sec_aligned = sec_ser.reindex(dt_index).ffill().bfill()
 
     total_ser = eq_ser + mf_ser + static_mf_inr
     v0 = float(total_ser.iloc[0]) if not total_ser.empty else 0.0
@@ -1618,13 +1621,27 @@ def compare_combined_portfolio_vs_benchmark(
     b0 = float(bench_ser.iloc[0]) if (not bench_ser.empty and float(bench_ser.iloc[0]) > 0) else None
     s0 = float(sec_aligned.iloc[0]) if (sec_aligned is not None and not sec_aligned.dropna().empty and float(sec_aligned.iloc[0]) > 0) else None
 
-    # Use Equity TWR index as base when no MFs, or combined value-weighted TWR when MFs included
+    # Chain daily value-weighted TWR returns from eq_idx_ser & mf_idx_ser so cashflows/sales never cause fake cliffs
     combined_ts: list[dict[str, Any]] = []
-    for dt_ts in pd.to_datetime(all_dates):
+    cur_p_idx = 100.0
+    for i, dt_ts in enumerate(dt_index):
         d_str = dt_ts.date().isoformat()
         pv = float(total_ser.loc[dt_ts])
         if include_mf and mf_ts:
-            p_idx = (pv / v0 * 100.0) if v0 > 0 else 100.0
+            if i > 0:
+                prev_ts = dt_index[i - 1]
+                prev_eq_v = float(eq_ser.loc[prev_ts])
+                prev_mf_v = float(mf_ser.loc[prev_ts])
+                prev_tot = prev_eq_v + prev_mf_v + static_mf_inr
+                prev_eq_i = float(eq_idx_ser.loc[prev_ts])
+                prev_mf_i = float(mf_idx_ser.loc[prev_ts])
+                eq_r = ((float(eq_idx_ser.loc[dt_ts]) / prev_eq_i) - 1.0) if prev_eq_i > 0 else 0.0
+                mf_r = ((float(mf_idx_ser.loc[dt_ts]) / prev_mf_i) - 1.0) if prev_mf_i > 0 else 0.0
+                if prev_tot > 0:
+                    w_eq = prev_eq_v / prev_tot
+                    w_mf = prev_mf_v / prev_tot
+                    cur_p_idx *= 1.0 + (w_eq * eq_r + w_mf * mf_r)
+            p_idx = cur_p_idx
         else:
             p_idx = float(eq_map[d_str]["portfolio_index"]) if d_str in eq_map else ((pv / v0 * 100.0) if v0 > 0 else 100.0)
         p_ret = p_idx - 100.0
