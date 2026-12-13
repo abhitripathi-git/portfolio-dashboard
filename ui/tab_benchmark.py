@@ -13,6 +13,7 @@ from config import BENCHMARKS
 from core.db import query_holdings, query_mf_holdings, query_transactions
 from ui.data_service import (
     cached_benchmark_comparison,
+    cached_combined_benchmark_comparison,
     cached_mf_benchmark_comparison,
     cached_mf_peer_comparison,
     get_data_version,
@@ -77,28 +78,38 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         return
 
     # Controls row
-    c1, c2, c3, c4, c5 = st.columns([1.15, 0.8, 1.15, 1.3, 0.85])
+    c1, c1b, c2, c3, c4, c5 = st.columns([1.05, 0.95, 0.75, 1.25, 1.15, 0.8])
     benchmark_keys = list(BENCHMARKS.keys())
     default_idx = benchmark_keys.index("NIFTY_MIDCAP_150") if "NIFTY_MIDCAP_150" in benchmark_keys else 0
+    sec_options = ["NONE"] + benchmark_keys
+    default_sec_idx = sec_options.index("NIFTY_50") if "NIFTY_50" in sec_options else 0
 
-    # Build dynamic segment options (Region + Advisory Sources)
-    regions_present = sorted({str(h.get("region") or "India").strip() for h in eq_holdings} or {"India"})
+    # Build dynamic scope options (Overall Total, India Total, India Direct, Foreign, Advisory)
     advisors_present = sorted({str(h.get("advisory_source") or "Self").strip() for h in eq_holdings} or {"Self"})
-    segment_options: list[tuple[str, str, str | None, str | None]] = [
-        ("NONE", "Overall Combined Only", None, None),
+    scope_options: list[tuple[str, str, str | None, str | None, bool]] = [
+        ("OVERALL", "Overall Portfolio (All)", None, None, True),
+        ("INDIA_ALL", "Region: India (Direct + MFs)", "India", None, True),
+        ("INDIA_EQ", "Region: India (Direct Stocks Only)", "India", None, False),
+        ("FOREIGN", "Region: Foreign / US (All)", "Foreign", None, True),
     ]
-    for reg in regions_present:
-        segment_options.append((f"REGION:{reg}", f"Region: {reg}", reg, None))
     for adv in advisors_present:
-        segment_options.append((f"ADV:{adv}", f"Advisory: {adv}", None, adv))
+        scope_options.append((f"ADV:{adv}", f"Advisory: {adv}", None, adv, False))
 
     with c1:
         bench_key = st.selectbox(
-            "Benchmark Index",
+            "Primary Benchmark",
             options=benchmark_keys,
             index=default_idx,
             format_func=lambda k: BENCHMARKS[k]["label"],
             key="bench_select",
+        )
+    with c1b:
+        sec_bench_key = st.selectbox(
+            "Secondary Benchmark",
+            options=sec_options,
+            index=default_sec_idx,
+            format_func=lambda k: "None" if k == "NONE" else BENCHMARKS[k]["label"],
+            key="bench_sec_select",
         )
     with c2:
         preset = st.selectbox(
@@ -108,24 +119,20 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             key="bench_preset",
         )
     with c3:
-        default_seg_idx = next(
-            (i for i, opt in enumerate(segment_options) if opt[0] == "REGION:India"),
-            0,
-        )
-        selected_segment = st.selectbox(
-            "Compare Segment",
-            options=segment_options,
-            index=default_seg_idx,
+        selected_scope = st.selectbox(
+            "Portfolio Scope",
+            options=scope_options,
+            index=0,
             format_func=lambda opt: opt[1],
             key="bench_segment_select",
-            help="Overall Combined (blue line) is always shown. Pick a region or advisory source to overlay its line.",
+            help="Pick Overall Portfolio (Equities + ETFs + MFs) or isolate India, Foreign, or an Advisory sleeve.",
         )
     with c4:
         excluded_scrips = st.multiselect(
-            "Exclude Scrips (What-If Simulator)",
+            "Exclude Scrips",
             options=all_symbols,
             default=[],
-            placeholder="Pick stocks to exclude (e.g. top 5)...",
+            placeholder="Exclude stocks...",
             key="bench_exclude_scrips",
         )
     with c5:
@@ -156,40 +163,57 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 key="bench_custom_end",
             )
 
-    adjust_splits = st.checkbox(
-        "Adjust tradebook quantities for corporate stock splits",
-        value=True,
-        key="bench_adjust_splits",
-    )
+    scope_code, scope_label, scope_region, scope_adv, scope_inc_mf = selected_scope
+    chk1, chk2 = st.columns([1.8, 1.5])
+    with chk1:
+        adjust_splits = st.checkbox(
+            "Adjust tradebook quantities for corporate stock splits",
+            value=True,
+            key="bench_adjust_splits",
+        )
+    with chk2:
+        overlay_overall = False
+        if scope_code != "OVERALL":
+            overlay_overall = st.checkbox(
+                "Overlay Overall Portfolio line",
+                value=False,
+                key="bench_overlay_overall",
+            )
 
     start_iso, end_iso = _resolve_date_window(preset, custom_start, custom_end)
-    seg_code, seg_label, seg_region, seg_adv = selected_segment
+    sec_arg = None if sec_bench_key == "NONE" else sec_bench_key
 
     with st.spinner("Computing portfolio replay & fetching benchmark prices..."):
         try:
-            res = cached_benchmark_comparison(
+            res = cached_combined_benchmark_comparison(
                 owner=selection.owner,
                 benchmark_key=bench_key,
+                secondary_benchmark_key=sec_arg,
                 start_date=start_iso,
                 end_date=end_iso,
                 exclude_symbols=tuple(sorted(excluded_scrips)),
                 adjust_for_splits=adjust_splits,
                 db_path_str=str(db_path),
                 version=get_data_version(),
+                region=scope_region,
+                advisory_source=scope_adv,
+                include_mf=scope_inc_mf,
             )
             seg_res: dict[str, Any] | None = None
-            if seg_code != "NONE":
-                seg_res = cached_benchmark_comparison(
+            if overlay_overall and scope_code != "OVERALL":
+                seg_res = cached_combined_benchmark_comparison(
                     owner=selection.owner,
                     benchmark_key=bench_key,
+                    secondary_benchmark_key=None,
                     start_date=start_iso,
                     end_date=end_iso,
                     exclude_symbols=tuple(sorted(excluded_scrips)),
                     adjust_for_splits=adjust_splits,
                     db_path_str=str(db_path),
                     version=get_data_version(),
-                    region=seg_region,
-                    advisory_source=seg_adv,
+                    region=None,
+                    advisory_source=None,
+                    include_mf=True,
                 )
         except Exception as exc:
             st.warning(f"Benchmark calculation timed out or failed ({exc}). Try again or switch date window.")
@@ -275,10 +299,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     x=df["date"],
                     y=df["portfolio_index"],
                     mode="lines",
-                    name=f"Overall Combined ({summary.get('owner', 'Combined')})",
+                    name=scope_label,
                     line=dict(color=COLOR_PALETTE[0], width=2.8),
                     customdata=df["portfolio_return_pct"],
-                    hovertemplate="Overall Combined: %{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                    hovertemplate=f"{scope_label}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                 )
             )
             if not seg_df.empty:
@@ -287,10 +311,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         x=seg_df["date"],
                         y=seg_df["portfolio_index"],
                         mode="lines",
-                        name=seg_label,
-                        line=dict(color=COLOR_PALETTE[1], width=2.5),
+                        name="Overall Portfolio (All)",
+                        line=dict(color=COLOR_PALETTE[1], width=2.3, dash="longdash"),
                         customdata=seg_df["portfolio_return_pct"],
-                        hovertemplate=f"{seg_label}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                        hovertemplate="Overall Portfolio: %{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                     )
                 )
             if df["benchmark_index"].notna().any():
@@ -306,6 +330,19 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                     )
                 )
+            if "secondary_benchmark_index" in df.columns and df["secondary_benchmark_index"].notna().any():
+                sec_lbl = summary.get("secondary_benchmark_label") or sec_bench_key
+                fig.add_trace(
+                    go.Scatter(
+                        x=df["date"],
+                        y=df["secondary_benchmark_index"],
+                        mode="lines",
+                        name=sec_lbl,
+                        line=dict(color="#475569", width=1.9, dash="dash"),
+                        customdata=df["secondary_benchmark_return_pct"],
+                        hovertemplate=f"{sec_lbl}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                    )
+                )
             fig.add_hline(y=100.0, line_dash="dash", line_color="rgba(148,163,184,0.45)")
             style_plotly_fig(
                 fig,
@@ -319,9 +356,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     x=df["date"],
                     y=df["portfolio_value"],
                     mode="lines",
-                    name="Overall Combined (₹)",
+                    name=f"{scope_label} (₹)",
                     line=dict(color=COLOR_PALETTE[0], width=2.8),
-                    hovertemplate="Overall Combined: ₹%{y:,.0f}<extra></extra>",
+                    hovertemplate=f"{scope_label}: ₹" + "%{y:,.0f}<extra></extra>",
                 )
             )
             if not seg_df.empty:
@@ -330,9 +367,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         x=seg_df["date"],
                         y=seg_df["portfolio_value"],
                         mode="lines",
-                        name=f"{seg_label} (₹)",
-                        line=dict(color=COLOR_PALETTE[1], width=2.5),
-                        hovertemplate=f"{seg_label}: ₹" + "%{y:,.0f}<extra></extra>",
+                        name="Overall Portfolio (₹)",
+                        line=dict(color=COLOR_PALETTE[1], width=2.3, dash="longdash"),
+                        hovertemplate="Overall Portfolio: ₹%{y:,.0f}<extra></extra>",
                     )
                 )
             if df["benchmark_value"].notna().any():
@@ -346,16 +383,17 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         hovertemplate="Benchmark Matched: ₹%{y:,.0f}<extra></extra>",
                     )
                 )
-            fig.add_trace(
-                go.Scatter(
-                    x=df["date"],
-                    y=df["net_invested"],
-                    mode="lines",
-                    name="Net Invested (₹)",
-                    line=dict(color="#94A3B8", width=1.6, dash="dash"),
-                    hovertemplate="Net Invested: ₹%{y:,.0f}<extra></extra>",
+            if "net_invested" in df.columns and df["net_invested"].notna().any():
+                fig.add_trace(
+                    go.Scatter(
+                        x=df["date"],
+                        y=df["net_invested"],
+                        mode="lines",
+                        name="Net Invested (₹)",
+                        line=dict(color="#94A3B8", width=1.6, dash="dash"),
+                        hovertemplate="Net Invested: ₹%{y:,.0f}<extra></extra>",
+                    )
                 )
-            )
             style_plotly_fig(
                 fig,
                 title=f"Portfolio Value vs. Cashflow-Matched Benchmark (₹) · {summary.get('start_date')} to {summary.get('end_date')}",
@@ -370,31 +408,31 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             comp_rows = [
                 {
                     "Metric": "Time-Weighted Return (TWR)",
-                    "Overall Combined": format_pct(summary.get("portfolio_twr_pct")),
-                    **({seg_label: format_pct(seg_summary.get("portfolio_twr_pct"))} if not seg_df.empty else {}),
+                    scope_label: format_pct(summary.get("portfolio_twr_pct")),
+                    **({"Overall Portfolio": format_pct(seg_summary.get("portfolio_twr_pct"))} if not seg_df.empty else {}),
                     "Benchmark": format_pct(summary.get("benchmark_twr_pct")),
-                    "Overall Alpha": format_pct(summary.get("alpha_twr_pct")),
+                    "Alpha": format_pct(summary.get("alpha_twr_pct")),
                 },
                 {
                     "Metric": "Annualized XIRR",
-                    "Overall Combined": format_xirr(summary.get("portfolio_xirr")),
-                    **({seg_label: format_xirr(seg_summary.get("portfolio_xirr"))} if not seg_df.empty else {}),
+                    scope_label: format_xirr(summary.get("portfolio_xirr")),
+                    **({"Overall Portfolio": format_xirr(seg_summary.get("portfolio_xirr"))} if not seg_df.empty else {}),
                     "Benchmark": format_xirr(summary.get("benchmark_xirr")),
-                    "Overall Alpha": format_pct(summary.get("alpha_xirr_pct")),
+                    "Alpha": format_pct(summary.get("alpha_xirr_pct")),
                 },
                 {
                     "Metric": "Simple Return",
-                    "Overall Combined": format_pct(summary.get("portfolio_simple_return_pct")),
-                    **({seg_label: format_pct(seg_summary.get("portfolio_simple_return_pct"))} if not seg_df.empty else {}),
+                    scope_label: format_pct(summary.get("portfolio_simple_return_pct")),
+                    **({"Overall Portfolio": format_pct(seg_summary.get("portfolio_simple_return_pct"))} if not seg_df.empty else {}),
                     "Benchmark": format_pct(summary.get("benchmark_simple_return_pct")),
-                    "Overall Alpha": "—",
+                    "Alpha": "—",
                 },
                 {
                     "Metric": "Ending Value",
-                    "Overall Combined": format_inr(summary.get("portfolio_end_value")),
-                    **({seg_label: format_inr(seg_summary.get("portfolio_end_value"))} if not seg_df.empty else {}),
+                    scope_label: format_inr(summary.get("portfolio_end_value")),
+                    **({"Overall Portfolio": format_inr(seg_summary.get("portfolio_end_value"))} if not seg_df.empty else {}),
                     "Benchmark": format_inr(summary.get("benchmark_matched_value")),
-                    "Overall Alpha": format_inr(
+                    "Alpha": format_inr(
                         (summary.get("portfolio_end_value") or 0)
                         - (summary.get("benchmark_matched_value") or 0),
                         signed=True,
@@ -541,8 +579,8 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 st.info("No historical NAV points found for the selected mutual fund and date range.")
 
         st.divider()
-        st.subheader("All Mutual Funds vs. Nifty 50 / 500 / Midcap 150 / Smallcap 250")
-        c_win, c_note = st.columns([1.0, 2.5], vertical_alignment="center")
+        st.subheader("All Mutual Funds vs. Category Median & Nifty Indices")
+        c_win, c_mode, c_note = st.columns([0.9, 1.1, 2.0], vertical_alignment="center")
         with c_win:
             peer_win = st.segmented_control(
                 "MF Comparison Window",
@@ -551,8 +589,16 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 key="mf_peer_win",
                 label_visibility="collapsed",
             ) or "1Y"
+        with c_mode:
+            peer_chart_mode = st.segmented_control(
+                "MF Chart Style",
+                options=["Bar + Benchmarks", "NAV Curves"],
+                default="Bar + Benchmarks",
+                key="mf_peer_chart_mode",
+                label_visibility="collapsed",
+            ) or "Bar + Benchmarks"
         with c_note:
-            st.caption("Normalized to Base 100 from window start. Newer funds (<3Y) show `N/A` in 3Y CAGR and are omitted from the 3Y chart.")
+            st.caption("Default bar view avoids 12-line spaghetti; switch to `NAV Curves` to inspect specific funds over time.")
 
         with st.spinner("Loading AMFI NAVs & Nifty index series..."):
             peer_res = cached_mf_peer_comparison(
@@ -564,7 +610,107 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         peer_traces = peer_res.get("traces", [])
         peer_board = peer_res.get("scoreboard", [])
-        if peer_traces:
+
+        if peer_chart_mode == "Bar + Benchmarks" and peer_traces:
+            # Build clean horizontal bar chart from trace end-returns + Category Median diamonds + Nifty vlines
+            bar_rows: list[dict[str, Any]] = []
+            bench_vals: dict[str, float] = {}
+            board_lookup = {str(r.get("name", "")): r for r in peer_board}
+            for tr in peer_traces:
+                tname = str(tr.get("name", ""))
+                end_ret = float(tr["returns"][-1]) if tr.get("returns") else None
+                if end_ret is None:
+                    continue
+                if tr.get("is_benchmark"):
+                    bench_vals[tname] = end_ret
+                else:
+                    base_name = tname.split(" (since ")[0]
+                    b_row = board_lookup.get(base_name, {})
+                    cat_med = b_row.get("cat_median_1y_pct") if peer_win == "1Y" else (b_row.get("cat_median_3y_pct") if peer_win == "3Y" else None)
+                    bar_rows.append({"name": tname, "ret": end_ret, "cat_med": cat_med})
+
+            bar_rows.sort(key=lambda r: r["ret"])
+            if bar_rows:
+                y_names = [r["name"] for r in bar_rows]
+                x_rets = [r["ret"] for r in bar_rows]
+                colors = [GAIN_COLOR if v >= 0 else LOSS_COLOR for v in x_rets]
+                fig_bar = go.Figure()
+                fig_bar.add_trace(
+                    go.Bar(
+                        y=y_names,
+                        x=x_rets,
+                        orientation="h",
+                        name="Fund Return",
+                        marker_color=colors,
+                        text=[f" {v:+.1f}%" for v in x_rets],
+                        textposition="outside",
+                        hovertemplate="%{y}: %{x:+.2f}%<extra></extra>",
+                    )
+                )
+                med_x = [r["cat_med"] for r in bar_rows if r["cat_med"] is not None]
+                med_y = [r["name"] for r in bar_rows if r["cat_med"] is not None]
+                if med_x:
+                    fig_bar.add_trace(
+                        go.Scatter(
+                            x=med_x,
+                            y=med_y,
+                            mode="markers",
+                            name="Category Median",
+                            marker=dict(symbol="diamond", size=10, color="#F59E0B", line=dict(width=1.2, color="#78350F")),
+                            hovertemplate="%{y} Cat. Median: %{x:+.2f}%<extra></extra>",
+                        )
+                    )
+
+                vline_cfg = {
+                    "Nifty 50": ("#64748B", "dash"),
+                    "Nifty 500": ("#0EA5E9", "dash"),
+                    "Nifty Midcap 150": ("#D97706", "dot"),
+                    "Nifty Smallcap 250": ("#DC2626", "dashdot"),
+                }
+                for b_name, b_ret in bench_vals.items():
+                    b_col, b_dash = vline_cfg.get(b_name, ("#64748B", "dash"))
+                    fig_bar.add_vline(
+                        x=b_ret,
+                        line_dash=b_dash,
+                        line_width=1.8,
+                        line_color=b_col,
+                    )
+                    # Legend-only trace so vertical lines never overlap text on the chart
+                    fig_bar.add_trace(
+                        go.Scatter(
+                            x=[None],
+                            y=[None],
+                            mode="lines",
+                            name=f"{b_name} ({b_ret:+.1f}%)",
+                            line=dict(color=b_col, width=2.0, dash=b_dash),
+                            hoverinfo="skip",
+                        )
+                    )
+
+                all_x = x_rets + list(bench_vals.values()) + (med_x or [0.0])
+                x_min = min(0.0, min(all_x)) * 1.18 - 2.0
+                x_max = max(0.0, max(all_x)) * 1.22 + 3.0
+                style_plotly_fig(
+                    fig_bar,
+                    title=f"{peer_win} Return vs. Category Median (◆) & Nifty Benchmarks",
+                    height=max(320, len(y_names) * 44 + 120),
+                )
+                fig_bar.update_layout(
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                )
+                fig_bar.update_xaxes(title_text=f"{peer_win} Return (%)", range=[x_min, x_max], zeroline=True, zerolinecolor="#CBD5E1")
+                st.plotly_chart(fig_bar, width="stretch")
+
+        elif peer_traces:
+            mf_trace_names = [str(t["name"]) for t in peer_traces if not t.get("is_benchmark")]
+            bench_trace_names = [str(t["name"]) for t in peer_traces if t.get("is_benchmark")]
+            default_picks = mf_trace_names[:3] + [b for b in ("Nifty 500", "Nifty Midcap 150") if b in bench_trace_names]
+            picked = st.multiselect(
+                "Pick Funds & Indices to Plot (keep 3–5 for clarity)",
+                options=mf_trace_names + bench_trace_names,
+                default=default_picks,
+                key="mf_peer_line_picks",
+            )
             fig_peer = go.Figure()
             bench_styles = {
                 "Nifty 50": ("#475569", "dash"),
@@ -574,8 +720,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             }
             mf_idx = 0
             for tr in peer_traces:
-                is_b = bool(tr.get("is_benchmark"))
                 tname = str(tr.get("name", ""))
+                if picked and tname not in picked:
+                    continue
+                is_b = bool(tr.get("is_benchmark"))
                 if is_b:
                     color, dash = bench_styles.get(tname, ("#64748B", "dash"))
                     line_cfg = dict(color=color, width=2.0, dash=dash)
@@ -598,7 +746,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             style_plotly_fig(
                 fig_peer,
                 title=f"NAV & Index Comparison ({peer_win}, Base 100) · {peer_res.get('start_date')} to {peer_res.get('end_date')}",
-                height=440,
+                height=420,
             )
             fig_peer.update_yaxes(title_text="Normalized Value (Base = 100)")
             st.plotly_chart(fig_peer, width="stretch")

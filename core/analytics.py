@@ -1296,6 +1296,8 @@ def compare_mf_vs_benchmark(
     end_date: str | None = None,
     scheme_filter: str | None = None,
     db_path: Path | str | None = None,
+    region: str | None = None,
+    advisory_source: str | None = None,
 ) -> dict[str, Any]:
     """Compare mutual fund holdings (all combined or a single scheme) vs a benchmark index."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1315,6 +1317,12 @@ def compare_mf_vs_benchmark(
     warnings: list[str] = []
 
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
+    if region and region.strip():
+        reg_l = region.strip().lower()
+        mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
+    if advisory_source and advisory_source.strip():
+        adv_l = advisory_source.strip().lower()
+        mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
     target_filter = (scheme_filter or "").strip()
     if target_filter and target_filter.upper() != "ALL":
         mf_rows = [
@@ -1495,6 +1503,188 @@ def compare_mf_vs_benchmark(
     }
 
 
+def compare_combined_portfolio_vs_benchmark(
+    owner: str | None = None,
+    benchmark_key: str = "NIFTY_MIDCAP_150",
+    secondary_benchmark_key: str | None = "NIFTY_50",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    exclude_symbols: list[str] | None = None,
+    adjust_for_splits: bool = True,
+    region: str | None = None,
+    advisory_source: str | None = None,
+    include_mf: bool = True,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compare Equities + ETFs + Mutual Funds (or Equities-only) against primary & secondary benchmarks."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.market_data import fetch_benchmark_series, fetch_usdinr_rate
+
+    end_iso = pd.Timestamp(end_date).date().isoformat() if end_date else date.today().isoformat()
+    start_iso = (
+        pd.Timestamp(start_date).date().isoformat()
+        if start_date
+        else (pd.Timestamp(end_iso) - pd.Timedelta(days=365)).date().isoformat()
+    )
+    sec_key = secondary_benchmark_key if (secondary_benchmark_key and secondary_benchmark_key != benchmark_key) else None
+    sec_label = BENCHMARKS.get(sec_key, {}).get("label", sec_key) if sec_key else None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        eq_fut = pool.submit(
+            compare_portfolio_vs_benchmark,
+            owner=owner,
+            benchmark_key=benchmark_key,
+            start_date=start_iso,
+            end_date=end_iso,
+            exclude_symbols=exclude_symbols,
+            adjust_for_splits=adjust_for_splits,
+            db_path=db_path,
+            region=region,
+            advisory_source=advisory_source,
+        )
+        mf_fut = (
+            pool.submit(
+                compare_mf_vs_benchmark,
+                owner=owner,
+                benchmark_key=benchmark_key,
+                start_date=start_iso,
+                end_date=end_iso,
+                scheme_filter="ALL",
+                db_path=db_path,
+                region=region,
+                advisory_source=advisory_source,
+            )
+            if include_mf
+            else None
+        )
+        sec_fut = (
+            pool.submit(fetch_benchmark_series, sec_key, start_iso, end_iso)
+            if sec_key
+            else None
+        )
+
+        eq_res = eq_fut.result()
+        mf_res = mf_fut.result() if mf_fut is not None else None
+        sec_ser = sec_fut.result() if sec_fut is not None else None
+
+    # Include static non-AMFI MF value (e.g. PPFAS GIFT City USD) when include_mf=True
+    static_mf_inr = 0.0
+    if include_mf:
+        mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
+        if region and region.strip():
+            reg_l = region.strip().lower()
+            mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
+        if advisory_source and advisory_source.strip():
+            adv_l = advisory_source.strip().lower()
+            mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
+        usdinr: float | None = None
+        for m in mf_rows:
+            code = str(m.get("amfi_code") or "").strip()
+            extra = m.get("extra_data") if isinstance(m.get("extra_data"), dict) else {}
+            if extra.get("manual_ltp") is not None and (not code or not code.isdigit()):
+                raw_val = float(m.get("units") or 0.0) * float(extra.get("manual_ltp") or m.get("avg_nav") or 0.0)
+                if str(extra.get("live_currency") or extra.get("cost_currency") or "").upper() == "USD":
+                    if usdinr is None:
+                        usdinr = fetch_usdinr_rate() or 85.0
+                    raw_val *= usdinr
+                static_mf_inr += raw_val
+
+    eq_ts = eq_res.get("timeseries") or []
+    mf_ts = (mf_res.get("timeseries") or []) if mf_res else []
+
+    eq_map = {str(r["date"]): r for r in eq_ts}
+    mf_map = {str(r["date"]): r for r in mf_ts}
+
+    all_dates = sorted(set(eq_map.keys()) | set(mf_map.keys()))
+    if not all_dates:
+        out = dict(eq_res)
+        out["summary"] = dict(eq_res["summary"], secondary_benchmark_label=sec_label)
+        return out
+
+    # Forward-fill / backfill daily equity & MF values onto unified calendar
+    eq_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["portfolio_value"]) for d in eq_map}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if eq_map else pd.Series(0.0, index=pd.to_datetime(all_dates))
+    mf_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_value"]) for d in mf_map}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if mf_map else pd.Series(0.0, index=pd.to_datetime(all_dates))
+    bench_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["benchmark_index"]) for d in eq_map if eq_map[d].get("benchmark_index") is not None}).reindex(pd.to_datetime(all_dates)).ffill().bfill() if eq_map else pd.Series(dtype=float)
+    if bench_ser.empty and mf_map:
+        bench_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["benchmark_index"]) for d in mf_map if mf_map[d].get("benchmark_index") is not None}).reindex(pd.to_datetime(all_dates)).ffill().bfill()
+
+    sec_aligned = None
+    if sec_ser is not None and not sec_ser.empty:
+        sec_aligned = sec_ser.reindex(pd.to_datetime(all_dates)).ffill().bfill()
+
+    total_ser = eq_ser + mf_ser + static_mf_inr
+    v0 = float(total_ser.iloc[0]) if not total_ser.empty else 0.0
+    v_end = float(total_ser.iloc[-1]) if not total_ser.empty else 0.0
+    b0 = float(bench_ser.iloc[0]) if (not bench_ser.empty and float(bench_ser.iloc[0]) > 0) else None
+    s0 = float(sec_aligned.iloc[0]) if (sec_aligned is not None and not sec_aligned.dropna().empty and float(sec_aligned.iloc[0]) > 0) else None
+
+    # Use Equity TWR index as base when no MFs, or combined value-weighted TWR when MFs included
+    combined_ts: list[dict[str, Any]] = []
+    for dt_ts in pd.to_datetime(all_dates):
+        d_str = dt_ts.date().isoformat()
+        pv = float(total_ser.loc[dt_ts])
+        if include_mf and mf_ts:
+            p_idx = (pv / v0 * 100.0) if v0 > 0 else 100.0
+        else:
+            p_idx = float(eq_map[d_str]["portfolio_index"]) if d_str in eq_map else ((pv / v0 * 100.0) if v0 > 0 else 100.0)
+        p_ret = p_idx - 100.0
+
+        b_idx = (float(bench_ser.loc[dt_ts]) / b0 * 100.0) if (b0 and dt_ts in bench_ser.index and pd.notna(bench_ser.loc[dt_ts])) else None
+        b_ret = (b_idx - 100.0) if b_idx is not None else None
+        b_val = (v0 * (b_idx / 100.0)) if (b_idx is not None and v0 > 0) else None
+
+        s_idx = (float(sec_aligned.loc[dt_ts]) / s0 * 100.0) if (s0 and sec_aligned is not None and pd.notna(sec_aligned.loc[dt_ts])) else None
+        s_ret = (s_idx - 100.0) if s_idx is not None else None
+
+        combined_ts.append(
+            {
+                "date": d_str,
+                "portfolio_value": round(pv, 2),
+                "portfolio_index": round(p_idx, 2),
+                "portfolio_return_pct": round(p_ret, 2),
+                "benchmark_value": round(b_val, 2) if b_val is not None else None,
+                "benchmark_index": round(b_idx, 2) if b_idx is not None else None,
+                "benchmark_return_pct": round(b_ret, 2) if b_ret is not None else None,
+                "secondary_benchmark_index": round(s_idx, 2) if s_idx is not None else None,
+                "secondary_benchmark_return_pct": round(s_ret, 2) if s_ret is not None else None,
+            }
+        )
+
+    last_row = combined_ts[-1]
+    port_twr = float(last_row["portfolio_return_pct"])
+    bench_twr = last_row["benchmark_return_pct"]
+    sec_twr = last_row["secondary_benchmark_return_pct"]
+    alpha_twr = round(port_twr - float(bench_twr), 2) if bench_twr is not None else None
+
+    eq_sum = dict(eq_res.get("summary") or {})
+    warns = list(eq_res.get("warnings") or [])
+    if mf_res and mf_res.get("warnings"):
+        warns.extend(mf_res["warnings"])
+    if include_mf and mf_ts:
+        warns.append("MF sleeve is simulated using current units × historical AMFI NAVs (snapshot unit replay).")
+
+    summary = {
+        **eq_sum,
+        "portfolio_start_value": round(v0, 2),
+        "portfolio_end_value": round(v_end, 2),
+        "portfolio_twr_pct": round(port_twr, 2),
+        "benchmark_matched_value": last_row["benchmark_value"],
+        "benchmark_twr_pct": round(float(bench_twr), 2) if bench_twr is not None else None,
+        "secondary_benchmark_key": sec_key,
+        "secondary_benchmark_label": sec_label,
+        "secondary_benchmark_twr_pct": round(float(sec_twr), 2) if sec_twr is not None else None,
+        "alpha_twr_pct": alpha_twr,
+        "include_mf": include_mf,
+    }
+    return {
+        "summary": summary,
+        "timeseries": combined_ts,
+        "included_symbols": eq_res.get("included_symbols", []),
+        "excluded_symbols": eq_res.get("excluded_symbols", []),
+        "warnings": list(dict.fromkeys(warns)),
+    }
+
+
 def compute_cap_distribution(
     holdings: list[dict[str, Any]],
     cap_map: dict[str, dict[str, Any]],
@@ -1614,13 +1804,24 @@ def build_mf_peer_comparison(
     win_start = end_dt - timedelta(days=days_map[win_key])
 
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
+    if region and region.strip():
+        reg_l = region.strip().lower()
+        mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
+    if advisory_source and advisory_source.strip():
+        adv_l = advisory_source.strip().lower()
+        mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
     unique_mfs: list[dict[str, str]] = []
     seen_codes: set[str] = set()
     needed_cats: set[str] = set()
     for r in mf_rows:
         code = str(r.get("amfi_code") or "").strip()
         name = str(r.get("scheme_name") or "").strip()
+        low_n = name.lower()
+        reg = str(r.get("region") or "India").strip().lower()
         if not code.isdigit() or code in seen_codes:
+            continue
+        # Exclude foreign/global funds and passive index funds (e.g. NASDAQ 100 Index) from active Indian MF peer comparison
+        if reg == "foreign" or "nasdaq" in low_n or "index fund" in low_n:
             continue
         seen_codes.add(code)
         cat = _infer_mf_category(name)

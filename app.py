@@ -25,8 +25,10 @@ from ui.formatters import inject_custom_css
 _PERSISTENT_WIDGET_KEYS = (
     "overview_cap_segment",
     "bench_select",
+    "bench_sec_select",
     "bench_preset",
     "bench_segment_select",
+    "bench_overlay_overall",
     "bench_mf_select",
     "mf_peer_win",
     "bench_exclude_scrips",

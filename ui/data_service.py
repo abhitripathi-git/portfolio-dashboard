@@ -14,6 +14,7 @@ import streamlit as st
 
 from core.analytics import (
     build_mf_peer_comparison,
+    compare_combined_portfolio_vs_benchmark,
     compare_mf_vs_benchmark,
     compare_portfolio_vs_benchmark,
     get_portfolio_snapshot,
@@ -130,13 +131,25 @@ def default_warmup_specs(
 
 
 def trigger_background_warmup(owner: str | None, db_path: Path, version: int) -> None:
-    """Launch single-flight non-blocking warmup for default 1Y equity, MF, and MF peer comparisons."""
+    """Launch single-flight non-blocking warmup for default 1Y equity, MF, combined, and MF peer comparisons."""
     if not db_path.exists():
         return
     for bg_key, fn in default_warmup_specs(owner=owner, db_path=db_path, version=version):
         _run_or_join_single_flight(bg_key, fn, wait=False)
+    today = date.today()
+    start_1y = (today - timedelta(days=365)).isoformat()
+    end_iso = today.isoformat()
+    db_str = str(db_path)
     _run_or_join_single_flight(
-        ("mf_peer", owner, "1Y", str(db_path), version),
+        ("comb", owner, DEFAULT_WARMUP_BENCHMARK, "NIFTY_50", start_1y, end_iso, (), True, db_str, version, None, None, True),
+        lambda: compare_combined_portfolio_vs_benchmark(
+            owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK, secondary_benchmark_key="NIFTY_50",
+            start_date=start_1y, end_date=end_iso, adjust_for_splits=True, include_mf=True, db_path=db_path,
+        ),
+        wait=False,
+    )
+    _run_or_join_single_flight(
+        ("mf_peer", owner, "1Y", db_str, version),
         lambda: build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path),
         wait=False,
     )
@@ -156,6 +169,47 @@ def cached_snapshot(
         db_path=Path(db_path_str),
         include_xirr=False,
     )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_combined_benchmark_comparison(
+    owner: str | None,
+    benchmark_key: str,
+    secondary_benchmark_key: str | None,
+    start_date: str | None,
+    end_date: str | None,
+    exclude_symbols: tuple[str, ...],
+    adjust_for_splits: bool,
+    db_path_str: str,
+    version: int,
+    region: str | None = None,
+    advisory_source: str | None = None,
+    include_mf: bool = True,
+) -> dict[str, Any]:
+    _ = version
+    bg_key = (
+        "comb", owner, benchmark_key, secondary_benchmark_key, start_date, end_date,
+        exclude_symbols, adjust_for_splits, db_path_str, version, region, advisory_source, include_mf,
+    )
+    res = _run_or_join_single_flight(
+        bg_key,
+        lambda: compare_combined_portfolio_vs_benchmark(
+            owner=owner,
+            benchmark_key=benchmark_key,
+            secondary_benchmark_key=secondary_benchmark_key,
+            start_date=start_date,
+            end_date=end_date,
+            exclude_symbols=list(exclude_symbols),
+            adjust_for_splits=adjust_for_splits,
+            region=region,
+            advisory_source=advisory_source,
+            include_mf=include_mf,
+            db_path=Path(db_path_str),
+        ),
+        wait=True,
+    )
+    assert res is not None
+    return res
 
 
 @st.cache_data(ttl=300, show_spinner=False)
