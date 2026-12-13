@@ -580,7 +580,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         st.divider()
         st.subheader("All Mutual Funds vs. Category Median & Nifty Indices")
-        c_win, c_mode, c_note = st.columns([0.9, 1.1, 2.0], vertical_alignment="center")
+        c_win, c_mode, _ = st.columns([0.9, 1.15, 2.0], vertical_alignment="center")
         with c_win:
             peer_win = st.segmented_control(
                 "MF Comparison Window",
@@ -597,8 +597,6 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 key="mf_peer_chart_mode",
                 label_visibility="collapsed",
             ) or "Bar + Benchmarks"
-        with c_note:
-            st.caption("Default bar view avoids 12-line spaghetti; switch to `NAV Curves` to inspect specific funds over time.")
 
         with st.spinner("Loading AMFI NAVs & Nifty index series..."):
             peer_res = cached_mf_peer_comparison(
@@ -692,10 +690,11 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 x_max = max(0.0, max(all_x)) * 1.22 + 3.0
                 style_plotly_fig(
                     fig_bar,
-                    title=f"{peer_win} Return vs. Category Median (◆) & Nifty Benchmarks",
-                    height=max(320, len(y_names) * 44 + 120),
+                    title="",
+                    height=max(320, len(y_names) * 44 + 90),
                 )
                 fig_bar.update_layout(
+                    margin=dict(t=46, b=40, l=16, r=24),
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
                 )
                 fig_bar.update_xaxes(title_text=f"{peer_win} Return (%)", range=[x_min, x_max], zeroline=True, zerolinecolor="#CBD5E1")
