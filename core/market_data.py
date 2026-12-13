@@ -60,6 +60,16 @@ _MFTOOL_LOCK = threading.RLock()
 _MFTOOL_INSTANCE: Any = None
 _HTTP_LOCK = threading.Lock()
 _HTTP_SESSION: Any = None
+_YF_LOCK = threading.RLock()
+
+try:
+    import tempfile as _tempfile
+    if hasattr(yf, "set_tz_cache_location"):
+        _yf_cache_dir = Path(_tempfile.gettempdir()) / "portfolio_yf_tz_cache"
+        _yf_cache_dir.mkdir(parents=True, exist_ok=True)
+        yf.set_tz_cache_location(str(_yf_cache_dir))
+except Exception:
+    pass
 
 
 def _get_http_session() -> Any:
@@ -131,7 +141,8 @@ def fetch_usdinr_rate() -> float | None:
     if hit:
         return cached
     try:
-        hist = yf.Ticker("USDINR=X").history(period="5d", auto_adjust=True)
+        with _YF_LOCK:
+            hist = yf.Ticker("USDINR=X").history(period="5d", auto_adjust=True)
         if hist is not None and not hist.empty and "Close" in hist.columns:
             valid = pd.to_numeric(hist["Close"], errors="coerce").dropna()
             if not valid.empty:
@@ -262,7 +273,8 @@ def _fetch_nse_equity_directory() -> list[dict[str, str]]:
 def _verify_yahoo_candidate(candidate: str) -> bool:
     """Check whether Yahoo Finance has recent EOD pricing for candidate."""
     try:
-        hist = yf.Ticker(candidate).history(period="5d", auto_adjust=True)
+        with _YF_LOCK:
+            hist = yf.Ticker(candidate).history(period="5d", auto_adjust=True)
         if hist is not None and not hist.empty and "Close" in hist.columns:
             valid = pd.to_numeric(hist["Close"], errors="coerce").dropna()
             return not valid.empty
@@ -318,7 +330,8 @@ def _search_yahoo_ticker(raw: str) -> str | None:
         if not q:
             continue
         try:
-            res = yf.Search(q, max_results=6)
+            with _YF_LOCK:
+                res = yf.Search(q, max_results=6)
             quotes = getattr(res, "quotes", None) or []
             ns_cands = [str(item.get("symbol", "")).strip() for item in quotes if str(item.get("symbol", "")).endswith(".NS")]
             bo_cands = [str(item.get("symbol", "")).strip() for item in quotes if str(item.get("symbol", "")).endswith(".BO")]
@@ -477,13 +490,14 @@ def fetch_latest_prices(
     if unique_yahoo:
         try:
             tickers_arg = unique_yahoo[0] if len(unique_yahoo) == 1 else unique_yahoo
-            batch_df = yf.download(
-                tickers=tickers_arg,
-                period="5d",
-                auto_adjust=True,
-                progress=False,
-                threads=True,
-            )
+            with _YF_LOCK:
+                batch_df = yf.download(
+                    tickers=tickers_arg,
+                    period="5d",
+                    auto_adjust=True,
+                    progress=False,
+                    threads=False,
+                )
         except Exception as exc:
             logger.warning("Batch yf.download failed for latest prices: %s", exc)
             batch_df = None
@@ -495,7 +509,8 @@ def fetch_latest_prices(
         # Per-ticker fallback if batch missed it
         if series.empty:
             try:
-                hist = yf.Ticker(ysym).history(period="5d", auto_adjust=True)
+                with _YF_LOCK:
+                    hist = yf.Ticker(ysym).history(period="5d", auto_adjust=True)
                 if hist is not None and not hist.empty and "Close" in hist.columns:
                     clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
                     if not clean.empty:
@@ -548,14 +563,15 @@ def fetch_historical_prices(
     batch_df: pd.DataFrame | None = None
     try:
         tickers_arg = unique_yahoo[0] if len(unique_yahoo) == 1 else unique_yahoo
-        batch_df = yf.download(
-            tickers=tickers_arg,
-            start=start_iso,
-            end=yf_end_iso,
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
+        with _YF_LOCK:
+            batch_df = yf.download(
+                tickers=tickers_arg,
+                start=start_iso,
+                end=yf_end_iso,
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+            )
     except Exception as exc:
         logger.warning("Batch historical yf.download failed: %s", exc)
 
@@ -565,7 +581,8 @@ def fetch_historical_prices(
         s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
         if s.empty:
             try:
-                hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
+                with _YF_LOCK:
+                    hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
                 if hist is not None and not hist.empty and "Close" in hist.columns:
                     clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
                     if not clean.empty:
@@ -613,20 +630,22 @@ def fetch_benchmark_series(
 
     for ticker in candidates:
         try:
-            df = yf.download(
-                tickers=ticker,
-                start=start_iso,
-                end=yf_end_iso,
-                auto_adjust=True,
-                progress=False,
-            )
-            series = _extract_close_series_from_download(df, ticker, requested_count=1)
-            if series.empty:
-                hist = yf.Ticker(ticker).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
-                if hist is not None and not hist.empty and "Close" in hist.columns:
-                    clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
-                    if not clean.empty:
-                        series = _normalize_dt_index(clean)
+            with _YF_LOCK:
+                df = yf.download(
+                    tickers=ticker,
+                    start=start_iso,
+                    end=yf_end_iso,
+                    auto_adjust=True,
+                    progress=False,
+                    threads=False,
+                )
+                series = _extract_close_series_from_download(df, ticker, requested_count=1)
+                if series.empty:
+                    hist = yf.Ticker(ticker).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
+                    if hist is not None and not hist.empty and "Close" in hist.columns:
+                        clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                        if not clean.empty:
+                            series = _normalize_dt_index(clean)
             if not series.empty:
                 if end_iso:
                     series = series.loc[: pd.Timestamp(end_iso)]
@@ -859,7 +878,8 @@ def fetch_stock_splits(
         return cached.copy()
 
     try:
-        splits = yf.Ticker(ysym).splits
+        with _YF_LOCK:
+            splits = yf.Ticker(ysym).splits
         if splits is None or splits.empty:
             empty = pd.Series(dtype=float)
             _CACHE.set(cache_key, empty)

@@ -1565,7 +1565,12 @@ def compare_combined_portfolio_vs_benchmark(
 
         eq_res = eq_fut.result()
         mf_res = mf_fut.result() if mf_fut is not None else None
-        sec_ser = sec_fut.result() if sec_fut is not None else None
+        sec_ser = None
+        if sec_fut is not None:
+            try:
+                sec_ser = sec_fut.result()
+            except Exception as exc:
+                logger.warning("Secondary benchmark fetch failed (%s): %s", sec_key, exc)
 
     # Include static non-AMFI MF value (e.g. PPFAS GIFT City USD) when include_mf=True
     static_mf_inr = 0.0
