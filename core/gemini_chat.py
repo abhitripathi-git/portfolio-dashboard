@@ -691,17 +691,11 @@ def fetch_cap_allocations_via_gemini(
     )
 
     client = genai.Client(api_key=api_key.strip())
-    cfg_kwargs: dict[str, Any] = {
-        "response_mime_type": "application/json",
-        "temperature": 0.1,
-        "http_options": types.HttpOptions(timeout=25_000),
-    }
-    if hasattr(types, "ThinkingConfig"):
-        try:
-            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-        except Exception:
-            pass
-    config = types.GenerateContentConfig(**cfg_kwargs)
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0.1,
+        http_options=types.HttpOptions(timeout=25_000),
+    )
     resp, used_model = _generate_content_with_fallback(
         client=client,
         model=model,
