@@ -5,9 +5,9 @@ A portable, local-first Indian equities, ETFs, and mutual funds portfolio tracke
 - **100% Local SQLite Storage (`data/portfolio.db`)** — holdings, CDSL depository baselines, transactions, mutual fund folios, symbol aliases, and advisory/region tags stay on your Mac.
 - **On-Demand Live Market Data** — stock/ETF prices and index benchmarks come from Yahoo Finance (`yfinance`), and mutual fund NAVs come from AMFI (`mftool`), cached only in memory (never written into SQLite).
 - **Three Ways to Use & Audit:**
-  1. **Visual Streamlit Dashboard (`app.py`)** — Overview KPIs, Advisory & Region breakdowns, Benchmark & Segment Simulator (`Overall Combined` blue line + `India` / `Foreign` / `Advisory` overlay), Holdings & Movers, MF & Stock Overlap, Upload & Refresh, and hybrid M5+Gemini Chat.
+  1. **Visual Streamlit Dashboard (`app.py`)** — Overview KPIs, Advisory & Region breakdowns, Benchmark & Segment Simulator (`Overall Combined` blue line + `India` / `Foreign` / `Advisory` overlay), Holdings & Movers, Alt Assets (NPS/EPFO/PPF/Real Estate), Tax & Advance Tax (FY 2026-27 New Regime, 5paisa/AIS/HDFC scanners, Meru 30% tracker), Upload & Refresh, and hybrid Gemini Chat.
   2. **Local FastMCP Server (`mcp_server.py`)** — ask questions or add monthly trade deltas in plain English inside **Claude Desktop**, **Claude Code**, **Cursor**, or **Antigravity**.
-  3. **AI-Ready Documentation** — see [ARCHITECTURE.md](ARCHITECTURE.md) for a full module-by-module audit guide and [CLAUDE.md](CLAUDE.md) for AI assistant instructions.
+  3. **AI-Ready Documentation** — see [AGENTS.md](AGENTS.md) for the universal AI operating manual & screenshot-to-DB playbooks, [ARCHITECTURE.md](ARCHITECTURE.md) for a full module-by-module audit guide & diagrams, and [CLAUDE.md](CLAUDE.md) for quick invariants.
 
 ---
 

@@ -1,0 +1,367 @@
+"""Income Tax & Advance Tax tab: Individual New Regime (115BAC) calculator, 5paisa, AIS & HDFC scanners, and Meru tracking."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from core.db import get_tax_profile, upsert_tax_profile
+from core.tax import compute_non_5paisa_realized_cg, compute_tax_summary, default_tax_profile
+from ingestion.tax_statements import parse_ais_pdf, parse_bank_statement_income, parse_fivepaisa_tax_pnl
+from ui.formatters import format_inr
+from ui.sidebar import SidebarSelection
+
+
+def _load_or_init(owner: str, fy: str, db_path: Any) -> dict[str, Any]:
+    base = default_tax_profile(owner=owner, fy=fy)
+    stored = get_tax_profile(owner=owner, fy=fy, db_path=db_path)
+    if stored:
+        base.update(stored)
+    return base
+
+
+def render_tax_tab(selection: SidebarSelection) -> None:
+    """Render the individual Income Tax & Advance Tax tab."""
+    st.subheader("Income Tax & Quarterly Advance Tax (New Tax Regime)")
+    st.caption(
+        "Individual tax computation only (no combined tax). Uses FY 2026-27 New Regime slabs, "
+        "20% STCG, 12.5% LTCG (>₹1.25 L), 15% Surcharge cap on STCG/LTCG/Dividends, and 4% Cess."
+    )
+
+    c_own, c_fy, c_info = st.columns([1.2, 1.0, 2.8], vertical_alignment="bottom")
+    default_owner_idx = 1 if (selection.owner or "").lower() == "tanu" else 0
+    with c_own:
+        tax_owner = st.selectbox(
+            "Taxpayer (Individual)",
+            options=["Abhishek", "Tanu"],
+            index=default_owner_idx,
+            key="tax_owner_select",
+        )
+    with c_fy:
+        tax_fy = st.selectbox(
+            "Financial Year",
+            options=["2026-27", "2025-26"],
+            index=0,
+            key="tax_fy_select",
+        )
+
+    db_path = selection.db_path
+    profile = _load_or_init(tax_owner, tax_fy, db_path)
+    non_5p = compute_non_5paisa_realized_cg(tax_owner, tax_fy, db_path=db_path)
+    with c_info:
+        updated_ts = profile.get("_updated_at")
+        if updated_ts:
+            st.caption(f"Saved in SQLite for **{tax_owner} (FY {tax_fy})** · Last updated: `{updated_ts[:19]}`")
+        else:
+            st.caption(f"New profile for **{tax_owner} (FY {tax_fy})** — click **Save Tax Profile** to persist.")
+
+    calc = compute_tax_summary(profile)
+    meru = calc["meru"]
+
+    # 1. Top KPI Summary
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.metric(
+            "Total Taxable Income",
+            format_inr(calc["total_taxable_income"]),
+            delta=f"Slab: {format_inr(calc['total_slab_income'])}",
+            delta_color="off",
+        )
+    with k2:
+        sr_note = f"Surcharge {calc['uncapped_surcharge_pct']:.0f}% (CG/Div capped {calc['cg_div_surcharge_pct']:.0f}%)"
+        st.metric(
+            "Total Tax Liability",
+            format_inr(calc["total_tax_liability"]),
+            delta=sr_note if calc["surcharge"] > 0 else "4% Cess included",
+            delta_color="off",
+        )
+    with k3:
+        st.metric(
+            "Total Credits (TDS + TCS + Paid)",
+            format_inr(calc["total_tds_tcs"] + calc["advance_tax_paid"]),
+            delta=f"Sal TDS: {format_inr(calc['salary_tds'])} · Other/Paid: {format_inr(calc['non_salary_tds_tcs'] + calc['advance_tax_paid'])}",
+            delta_color="off",
+        )
+    with k4:
+        if calc["refund_due"] > 0:
+            st.metric("Net Refund / Excess Credit", format_inr(calc["refund_due"]), delta="Zero tax due", delta_color="normal")
+        else:
+            st.metric(
+                "Net Tax Remaining",
+                format_inr(calc["net_tax_payable"]),
+                delta="Post all TDS/TCS & Paid",
+                delta_color="inverse" if calc["net_tax_payable"] > 0 else "off",
+            )
+
+    # 2. Quarterly Advance Tax Schedule
+    st.markdown("#### Quarterly Advance Tax Schedule (Non-Salary Liability)")
+    q_df = pd.DataFrame(calc["quarters"])
+    st.dataframe(
+        q_df,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "quarter": "Quarter",
+            "due_date": "Due Date",
+            "cumulative_pct": st.column_config.NumberColumn("Cum. %", format="%d%%"),
+            "cumulative_required": st.column_config.NumberColumn("Cum. Required (₹)", format="₹%,.0f"),
+            "already_paid": st.column_config.NumberColumn("Paid Till Date (₹)", format="₹%,.0f"),
+            "net_due_now": st.column_config.NumberColumn("Net Due Now (₹)", format="₹%,.0f"),
+        },
+    )
+
+    st.divider()
+
+    # 3. Statement Uploads (5paisa Tax P&L, AIS PDF & HDFC Bank Statement)
+    u1, u2, u3 = st.columns(3)
+    with u1:
+        st.markdown("#### 5paisa Tax P&L")
+        fp_file = st.file_uploader(
+            "5paisa Tax P&L (.xlsx / .xls / .csv)",
+            type=["xlsx", "xls", "csv"],
+            key=f"tax_5p_up_{tax_owner}_{tax_fy}",
+        )
+        if fp_file is not None and st.button("Apply 5paisa Tax P&L", key=f"tax_5p_btn_{tax_owner}_{tax_fy}"):
+            parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name)
+            profile["stcg_equity"] = round(parsed["stcg_equity"] + non_5p["stcg"], 2)
+            profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
+            profile["fno_pnl"] = parsed["fno_pnl"]
+            profile["commodity_pnl"] = parsed["commodity_pnl"]
+            profile["intraday_pnl"] = parsed["intraday_pnl"]
+            profile["fno_comm_charges"] = parsed["fno_comm_charges"]
+            if parsed["dividend_found"] > 0 and profile.get("dividend_income", 0.0) == 0.0:
+                profile["dividend_income"] = parsed["dividend_found"]
+            profile["last_5paisa_file"] = fp_file.name
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.success(f"Applied 5paisa Tax P&L ({fp_file.name}): " + "; ".join(parsed["notes"]))
+            st.rerun()
+        if non_5p["stcg"] or non_5p["ltcg"]:
+            syms = ", ".join(non_5p["symbols"].keys())
+            st.caption(f"Auto-includes non-5paisa CG ({syms}): STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
+        elif profile.get("last_5paisa_file"):
+            st.caption(f"Last: `{profile['last_5paisa_file']}`")
+
+    with u2:
+        st.markdown("#### Income Tax AIS PDF")
+        ais_file = st.file_uploader(
+            "AIS PDF (Form 168)",
+            type=["pdf"],
+            key=f"tax_ais_up_{tax_owner}_{tax_fy}",
+        )
+        ais_pwd = st.text_input("AIS PDF Password (PAN+DOB)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
+        if ais_file is not None and st.button("Apply AIS (Div, Int, LRS TCS & Paid)", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
+            try:
+                ais = parse_ais_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
+                profile.update(ais)
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.success(
+                    f"Applied AIS: Div {format_inr(ais['dividend_income'])}, Int {format_inr(ais['bank_interest'])}, "
+                    f"LRS TCS {format_inr(ais['tds_lrs_tcs'])}, Paid {format_inr(ais['advance_tax_paid'])}"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not parse AIS PDF (check password): {exc}")
+
+    with u3:
+        st.markdown("#### HDFC Bank Statement")
+        bk_file = st.file_uploader(
+            "HDFC Statement (.csv / .xls / .xlsx)",
+            type=["csv", "xls", "xlsx"],
+            key=f"tax_bk_up_{tax_owner}_{tax_fy}",
+        )
+        if bk_file is not None:
+            scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name)
+            st.info(
+                f"Scanned **{scan['scanned_rows']}** rows → "
+                f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
+            )
+            if scan["matched_rows"]:
+                with st.expander("Preview Matched Rows", expanded=False):
+                    st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
+            if st.button("Apply Scanned Div & Int", key=f"tax_bk_btn_{tax_owner}_{tax_fy}"):
+                profile["dividend_income"] = scan["dividend_total"]
+                profile["bank_interest"] = scan["interest_total"]
+                profile["last_bank_file"] = bk_file.name
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.success(f"Saved Dividend ({format_inr(scan['dividend_total'])}) & Interest ({format_inr(scan['interest_total'])}) to DB.")
+                st.rerun()
+        elif profile.get("last_bank_file"):
+            st.caption(f"Last: `{profile['last_bank_file']}`")
+
+    st.divider()
+
+    # 4. Meru Capital Invoices (Actual vs Tentative - Zero Double Counting)
+    st.markdown("#### Meru Capital 30% Fee Tracker (Tentative vs Actual Invoices)")
+    m_status = (
+        f"Pre-Fee F&O + Comm Profit: **{format_inr(meru['net_trading_profit_pre_meru'])}** · "
+        f"Actual Invoiced Fee (`{meru['invoice_count']}` invoices): **{format_inr(meru['actual_invoiced_fee'])}** "
+        f"(covers {format_inr(meru['covered_profit'])} profit) · "
+    )
+    if meru["has_tentative"]:
+        m_status += (
+            f"**Tentative Estimate** (`{meru['effective_meru_rate_pct']:.1f}%` on remaining "
+            f"{format_inr(meru['uninvoiced_profit'])} uninvoiced profit): **{format_inr(meru['tentative_meru_fee'])}** · "
+        )
+    else:
+        m_status += "**Tentative Estimate: ₹0** (fully covered by actual invoices) · "
+    m_status += f"Net Taxable F&O/Comm: **{format_inr(meru['taxable_fno_comm'])}**"
+    st.info(m_status)
+
+    invoices: list[dict[str, Any]] = list(profile.get("meru_invoices") or [])
+    if invoices:
+        inv_df = pd.DataFrame(invoices)
+        st.dataframe(
+            inv_df,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "date": "Invoice Date",
+                "period": "Quarter / Period",
+                "profit_covered": st.column_config.NumberColumn("Profit Covered (₹)", format="₹%,.0f"),
+                "fee_amount": st.column_config.NumberColumn("Invoice Fee Deductible (₹)", format="₹%,.0f"),
+                "notes": "Notes",
+            },
+        )
+        inv_labels = [
+            f"{i + 1}. {inv.get('date', '')} · {inv.get('period', '')} · {format_inr(float(inv.get('fee_amount') or 0.0))}"
+            for i, inv in enumerate(invoices)
+        ]
+        dc1, dc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
+        del_choice = dc1.selectbox("Remove an invoice", options=inv_labels, key=f"meru_del_{tax_owner}_{tax_fy}")
+        if dc2.button("Delete Selected Invoice", key=f"meru_del_btn_{tax_owner}_{tax_fy}"):
+            invoices.pop(inv_labels.index(del_choice))
+            profile["meru_invoices"] = invoices
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.rerun()
+
+    with st.expander("Add Actual Meru Capital Invoice (overrides tentative estimate automatically)", expanded=False):
+        ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4])
+        inv_date = ic1.text_input("Invoice Date", value="2026-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
+        inv_period = ic2.text_input("Period", value="Oct-Dec 2026", key=f"inv_pd_{tax_owner}_{tax_fy}")
+        inv_profit = ic3.number_input("Profit Covered (₹, 0=auto)", min_value=0.0, value=0.0, step=10000.0, key=f"inv_pf_{tax_owner}_{tax_fy}")
+        inv_fee = ic4.number_input("Invoice Fee Paid (₹)", min_value=0.0, value=0.0, step=5000.0, key=f"inv_fe_{tax_owner}_{tax_fy}")
+        inv_notes = ic5.text_input("Notes / Ref", value="", key=f"inv_nt_{tax_owner}_{tax_fy}")
+        if st.button("Add Meru Invoice", key=f"inv_add_{tax_owner}_{tax_fy}") and inv_fee > 0:
+            invoices.append(
+                {
+                    "date": inv_date.strip(),
+                    "period": inv_period.strip(),
+                    "profit_covered": float(inv_profit),
+                    "fee_amount": float(inv_fee),
+                    "notes": inv_notes.strip(),
+                }
+            )
+            profile["meru_invoices"] = invoices
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.success(f"Added Meru invoice for {inv_period}: {format_inr(inv_fee)}")
+            st.rerun()
+
+    st.divider()
+
+    # 5. Simplified Tax Inputs Form (Core visible, rarely-changed inside expander)
+    with st.form(key=f"tax_profile_form_{tax_owner}_{tax_fy}"):
+        st.markdown("#### Income, Credits & Advance Tax Paid")
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.markdown("**Salary & Capital Gains**")
+            gross_salary = st.number_input("Gross Annual Salary (₹)", min_value=0.0, value=float(profile["gross_salary"]), step=50000.0)
+            employer_nps = st.number_input("Employer NPS 80CCD(2) (₹)", min_value=0.0, value=float(profile["employer_nps"]), step=10000.0)
+            stcg_equity = st.number_input("STCG Listed Equity/MF @ 20% (₹)", value=float(profile["stcg_equity"]), step=25000.0)
+            ltcg_equity = st.number_input("LTCG Listed Equity/MF @ 12.5% (>₹1.25L, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
+
+        with col_b:
+            st.markdown("**F&O, Commodity, Dividends & Interest**")
+            fno_pnl = st.number_input("Gross F&O P&L (₹)", value=float(profile["fno_pnl"]), step=25000.0)
+            commodity_pnl = st.number_input("Gross Commodity P&L (₹)", value=float(profile["commodity_pnl"]), step=25000.0)
+            fno_comm_charges = st.number_input("F&O + Commodity STT & Charges (₹)", min_value=0.0, value=float(profile["fno_comm_charges"]), step=5000.0)
+            dividend_income = st.number_input("Dividend Income (₹)", min_value=0.0, value=float(profile["dividend_income"]), step=5000.0)
+            bank_interest = st.number_input("Bank / EPF / FD Interest (₹)", min_value=0.0, value=float(profile["bank_interest"]), step=5000.0)
+
+        st.markdown("**TDS / TCS Credits & Advance Tax Paid**")
+        t1, t2, t3, t4 = st.columns(4)
+        tds_lrs_tcs = t1.number_input("LRS TCS (PPFAS GIFT etc., ₹)", min_value=0.0, value=float(profile["tds_lrs_tcs"]), step=5000.0)
+        tds_dividend = t2.number_input("Dividend TDS (₹)", min_value=0.0, value=float(profile["tds_dividend"]), step=2000.0)
+        tds_interest = t3.number_input("Interest TDS (₹)", min_value=0.0, value=float(profile["tds_interest"]), step=2000.0)
+        advance_tax_paid = t4.number_input("Advance Tax Paid Till Date (₹)", min_value=0.0, value=float(profile["advance_tax_paid"]), step=10000.0)
+
+        with st.expander("Advanced: Carry-Forward Losses, Salary Overrides & Meru Settings", expanded=False):
+            adv_a, adv_b = st.columns(2)
+            with adv_a:
+                standard_deduction = st.number_input("Standard Deduction (₹)", min_value=0.0, value=float(profile["standard_deduction"]), step=5000.0)
+                assume_sal = st.checkbox("Assume company deducts 100% tax on Salary", value=bool(profile["assume_salary_tds_full"]))
+                manual_sal_tds = st.number_input("Manual Salary TDS (if unchecked, ₹)", min_value=0.0, value=float(profile["manual_salary_tds"]), step=10000.0)
+                other_cg_slab = st.number_input("Other / Debt / Slab CG (₹)", value=float(profile["other_cg_slab"]), step=10000.0)
+                intraday_pnl = st.number_input("Intraday Speculative P&L (₹)", value=float(profile["intraday_pnl"]), step=10000.0)
+                other_income = st.number_input("Other Slab Income (₹)", min_value=0.0, value=float(profile["other_income"]), step=5000.0)
+            with adv_b:
+                cf_stcl = st.number_input("Prior-Year Carry-Forward STCL (₹)", min_value=0.0, value=float(profile["cf_stcl"]), step=10000.0)
+                cf_ltcl = st.number_input("Prior-Year Carry-Forward LTCL (₹)", min_value=0.0, value=float(profile["cf_ltcl"]), step=10000.0)
+                cf_fno_loss = st.number_input("Prior-Year Carry-Forward F&O Loss (₹)", min_value=0.0, value=float(profile["cf_fno_loss"]), step=10000.0)
+                tds_other = st.number_input("Other TDS (₹)", min_value=0.0, value=float(profile["tds_other"]), step=2000.0)
+                meru_enabled = st.checkbox("Apply Meru Capital 30% tentative fee on uninvoiced profit", value=bool(profile["meru_enabled"]))
+                meru_fee_pct = st.number_input("Meru Fee %", min_value=0.0, max_value=100.0, value=float(profile["meru_fee_pct"]), step=1.0)
+                meru_include_gst = st.checkbox("Add 18% GST on top of Meru fee (off = 30% is GST-inclusive)", value=bool(profile["meru_include_gst"]))
+
+        submitted = st.form_submit_button("Save Tax Profile & Recalculate", type="primary")
+        if submitted:
+            profile.update(
+                {
+                    "gross_salary": float(gross_salary),
+                    "standard_deduction": float(standard_deduction),
+                    "employer_nps": float(employer_nps),
+                    "assume_salary_tds_full": bool(assume_sal),
+                    "manual_salary_tds": float(manual_sal_tds),
+                    "stcg_equity": float(stcg_equity),
+                    "ltcg_equity": float(ltcg_equity),
+                    "other_cg_slab": float(other_cg_slab),
+                    "cf_stcl": float(cf_stcl),
+                    "cf_ltcl": float(cf_ltcl),
+                    "fno_pnl": float(fno_pnl),
+                    "commodity_pnl": float(commodity_pnl),
+                    "fno_comm_charges": float(fno_comm_charges),
+                    "intraday_pnl": float(intraday_pnl),
+                    "meru_enabled": bool(meru_enabled),
+                    "meru_fee_pct": float(meru_fee_pct),
+                    "meru_include_gst": bool(meru_include_gst),
+                    "dividend_income": float(dividend_income),
+                    "bank_interest": float(bank_interest),
+                    "other_income": float(other_income),
+                    "cf_fno_loss": float(cf_fno_loss),
+                    "tds_lrs_tcs": float(tds_lrs_tcs),
+                    "tds_dividend": float(tds_dividend),
+                    "tds_interest": float(tds_interest),
+                    "tds_other": float(tds_other),
+                    "advance_tax_paid": float(advance_tax_paid),
+                }
+            )
+            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+            st.success(f"Saved tax profile for {tax_owner} (FY {tax_fy}).")
+            st.rerun()
+
+    # 6. Tax Computation Breakdown
+    with st.expander("Detailed Tax Computation Breakdown", expanded=False):
+        b_rows = [
+            {"Component": "Taxable Salary (after Std Ded & NPS)", "Amount (₹)": calc["taxable_salary"]},
+            {"Component": "Net F&O & Commodity (after Charges & Meru)", "Amount (₹)": calc["taxable_fno_comm"]},
+            {"Component": "Intraday Speculative", "Amount (₹)": calc["taxable_intraday"]},
+            {"Component": "Dividend + Bank/FD Interest (post loss set-off)", "Amount (₹)": calc["taxable_div"] + calc["taxable_bank_other"]},
+            {"Component": "Net STCG (20%)", "Amount (₹)": calc["net_stcg"]},
+            {"Component": "Net LTCG (12.5% above ₹1.25L)", "Amount (₹)": calc["net_ltcg"]},
+            {"Component": "Basic Tax (Slab + STCG + LTCG)", "Amount (₹)": calc["total_basic_tax"]},
+            {"Component": f"Surcharge ({calc['uncapped_surcharge_pct']:.0f}% slab / {calc['cg_div_surcharge_pct']:.0f}% CG & Div cap)", "Amount (₹)": calc["surcharge"]},
+            {"Component": "Health & Education Cess (4%)", "Amount (₹)": calc["cess"]},
+            {"Component": "Total Tax Liability", "Amount (₹)": calc["total_tax_liability"]},
+            {"Component": "Less: Salary TDS (Employer)", "Amount (₹)": -calc["salary_tds"]},
+            {"Component": "Less: LRS TCS + Dividend/Interest/Other TDS", "Amount (₹)": -calc["non_salary_tds_tcs"]},
+            {"Component": "Less: Advance Tax Paid Till Date", "Amount (₹)": -calc["advance_tax_paid"]},
+            {"Component": "Net Tax Payable", "Amount (₹)": calc["net_tax_payable"]},
+        ]
+        st.dataframe(
+            pd.DataFrame(b_rows),
+            width="stretch",
+            hide_index=True,
+            column_config={"Amount (₹)": st.column_config.NumberColumn("Amount (₹)", format="₹%,.0f")},
+        )

@@ -1,8 +1,12 @@
 # AI Assistant Guide (`CLAUDE.md`)
 
-You are working inside **Personal Portfolio Dashboard (`portfolio-dashboard`)**, a local-first Indian equities, ETFs, and mutual funds analytics app + FastMCP server for multi-owner family portfolios.
+You are working inside **Personal Portfolio Dashboard (`portfolio-dashboard`)**, a local-first Indian equities, ETFs, mutual funds, alternative assets, and Income Tax analytics app + FastMCP server for multi-owner family portfolios (`Abhishek`, `Tanu`, `Combined`).
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map, schema, and financial math reference.
+**Read these two documents before acting:**
+1. [AGENTS.md](AGENTS.md) — **Full Operating Manual**: live DB verification, screenshot-to-DB update playbooks (e-Pay Tax, AIS Form 168, 5paisa Tax P&L, HDFC Bank, Meru invoices, trades/holdings), advance tax math rules, owner investment preferences, and reinstall checklist.
+2. [ARCHITECTURE.md](ARCHITECTURE.md) — **System & Audit Reference**: Mermaid architecture & ER diagrams, full 10-table SQLite schema, financial & tax math, market data cache, and security guardrails.
+
+---
 
 ## Quick Commands
 
@@ -17,22 +21,34 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map, schema, and fin
 # 3. Rebuild environment from scratch on a new Mac
 uv sync --extra dev
 
-# 4. Create a clean portable backup zip (excludes .venv & logs, keeps data/portfolio.db)
+# 4. Create a clean portable backup zip (excludes .venv, .git, .env; keeps data/portfolio.db)
 ./scripts/package_backup.sh
 ```
 
+---
+
 ## Critical Invariants (Do Not Break)
 
-1. **Depository Baseline Integrity (`holding_baselines`):**
+1. **Verify the Single Active Database First:**
+   - Before reading or editing SQLite, confirm whether `PORTFOLIO_DB_PATH` is set and which repo directory runs Streamlit (`8501`/`8502`) and `mcp_server.py`. Never edit a stale clone or run SQLite directly inside a live Google Drive / iCloud sync folder.
+   - Always verify DB mutations afterward via `personal-portfolio` MCP (`run_readonly_sql`) or a fresh `core.db` read.
+2. **Depository Baseline Integrity (`holding_baselines`):**
    - Accounts with imported depository snapshots store a reconciled baseline (`as_of_date`) in `holding_baselines` when transaction CSVs only cover recent periods.
    - Never wipe `holding_baselines` unless re-importing a newer depository statement. `rebuild_holdings_from_transactions()` relies on it to preserve pre-baseline holdings when new monthly trades are added.
-2. **Metadata Columns (`region`, `advisory_source`, `advisory_notes`):**
+3. **Metadata Columns (`region`, `advisory_source`, `advisory_notes`):**
    - Always use `update_asset_region()` or `update_advisory_source()` in `core/db.py` when updating tags so both `holdings` and `holding_baselines` stay in sync.
    - Valid `region` values: `'India'` (default) or `'Foreign'`.
-3. **Public Market Data Is Never Stored in SQLite:**
-   - All live prices, historical series, splits, and AMFI NAVs stay in memory (`core/market_data.py`).
-4. **Live DB Safety:**
-   - Never run `scripts/seed_demo.py --reset` against `data/portfolio.db` — that overwrites real personal data. Only test against `tmp_path` or `data/demo_portfolio.db`.
-   - Before making bulk changes to `data/portfolio.db`, copy a backup first.
-5. **Secrets:**
-   - `GEMINI_API_KEY` lives in `.env` (gitignored). Never print or commit secret values.
+4. **Tax Profiles & Meru Capital Invoices (`tax_profiles`, `core/tax.py`):**
+   - Tax computation is strictly **Individual** (`Abhishek` and `Tanu` separately, FY 2026-27 New Regime `115BAC`).
+   - Never overwrite full-year `gross_salary` with partial H1 AIS salary when `assume_salary_tds_full=True` unless requested.
+   - EPF taxable interest from AIS (`TDS-393(1)`) belongs in `bank_interest` + `tds_interest`.
+   - Never double-count Meru Capital's 30% fee: store actual invoices in `profile["meru_invoices"]` so `compute_meru_deduction()` applies the tentative 30% estimate only to remaining uninvoiced positive profit.
+   - Quarterly advance tax `net_due_now` is **cumulative from today** (`Cum. Required - advance_tax_paid`), computed on YTD income only.
+5. **Public Market Data Is Never Stored in SQLite:**
+   - All live prices, historical series, splits, USD/INR FX (`USDINR=X`), and AMFI NAVs stay in memory (`core/market_data.py`).
+6. **Git Tracking (`Sync Online` uses `git add -u`):**
+   - Explicitly `git add` any newly created `.py` or `.md` files before committing/syncing; `core/server_control.py:sync_code_to_github()` only stages already-tracked files.
+7. **Live DB Safety & Secrets:**
+   - Never run `scripts/seed_demo.py --reset` against `data/portfolio.db`. Only test against `tmp_path` or a temp DB.
+   - Copy a backup before bulk DB edits.
+   - `GEMINI_API_KEY` lives in `.env` (gitignored). Never print or commit secrets, PANs, Aadhaar, phone numbers, emails, addresses, or personal rupee balances into tracked files.
