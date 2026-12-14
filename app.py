@@ -18,6 +18,7 @@ from ui import (
     render_tax_tab,
     render_upload_tab,
 )
+from ui.tab_stewardship import render_stewardship_tab
 import ui.data_service as _data_service
 from ui.data_service import (
     get_data_version,
@@ -147,6 +148,7 @@ def main() -> None:
         ("overview", ":material/dashboard: Overview"),
         ("benchmarks", ":material/monitoring: Benchmarks"),
         ("holdings", ":material/account_balance_wallet: Holdings"),
+        ("stewardship", ":material/psychology: MF Intelligence"),
         ("alt_assets", ":material/account_balance: Alt Assets"),
         ("tax", ":material/receipt_long: Tax & Advance Tax"),
         ("upload", ":material/upload_file: Upload & Data"),
@@ -178,6 +180,8 @@ def main() -> None:
         render_benchmark_tab(selection)
     elif active_tab == "holdings":
         render_holdings_tab(snapshot, selection)
+    elif active_tab == "stewardship":
+        render_stewardship_tab(selection, snapshot=snapshot)
     elif active_tab == "alt_assets":
         render_alt_assets_tab(snapshot, selection)
     elif active_tab == "tax":

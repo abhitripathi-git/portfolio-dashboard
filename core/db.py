@@ -206,6 +206,16 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 UNIQUE(owner, fy)
             );
 
+            CREATE TABLE IF NOT EXISTS mf_stewardship_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_scope TEXT NOT NULL DEFAULT 'Combined',
+                model_used TEXT NOT NULL DEFAULT '',
+                headline TEXT NOT NULL DEFAULT '',
+                snapshot_json TEXT NOT NULL DEFAULT '{}',
+                brief_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_holdings_acct
                 ON holdings(account_id);
             CREATE INDEX IF NOT EXISTS idx_mf_holdings_acct
@@ -1241,3 +1251,70 @@ def upsert_tax_profile(
             (owner.strip().title(), fy.strip(), payload, now),
         )
     return now
+
+
+def save_mf_stewardship_run(
+    owner_scope: str,
+    model_used: str,
+    headline: str,
+    snapshot_data: dict[str, Any],
+    brief_data: dict[str, Any],
+    db_path: Path | str | None = None,
+) -> int:
+    """Persist an MF stewardship brief & deterministic holdings snapshot for future diffing."""
+    now = _utc_now()
+    snap_json = json.dumps(snapshot_data, ensure_ascii=False)
+    brief_json = json.dumps(brief_data, ensure_ascii=False)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO mf_stewardship_runs (
+                owner_scope, model_used, headline, snapshot_json, brief_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (owner_scope.strip(), model_used.strip(), headline.strip(), snap_json, brief_json, now),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def list_mf_stewardship_runs(
+    owner_scope: str | None = None,
+    limit: int = 12,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return saved MF stewardship runs ordered newest-first."""
+    with get_connection(db_path) as conn:
+        if owner_scope:
+            rows = conn.execute(
+                """
+                SELECT * FROM mf_stewardship_runs
+                WHERE LOWER(owner_scope) = LOWER(?)
+                ORDER BY id DESC LIMIT ?
+                """,
+                (owner_scope.strip(), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM mf_stewardship_runs ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        for key in ("snapshot_json", "brief_json"):
+            try:
+                d[key[:-5]] = json.loads(d.pop(key) or "{}")
+            except Exception:
+                d[key[:-5]] = {}
+        out.append(d)
+    return out
+
+
+def get_latest_mf_stewardship_run(
+    owner_scope: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return the most recent MF stewardship run for an owner scope, if any."""
+    runs = list_mf_stewardship_runs(owner_scope=owner_scope, limit=1, db_path=db_path)
+    return runs[0] if runs else None
