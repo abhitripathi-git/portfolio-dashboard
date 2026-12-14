@@ -216,6 +216,32 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS mf_theses (
+                scheme_key TEXT PRIMARY KEY,
+                scheme_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                expected_alpha TEXT NOT NULL DEFAULT '',
+                accepted_risks TEXT NOT NULL DEFAULT '',
+                invalidation_triggers TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'proposed',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mf_source_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scheme_key TEXT NOT NULL,
+                scheme_name TEXT NOT NULL,
+                source_url TEXT NOT NULL DEFAULT '',
+                doc_date TEXT NOT NULL DEFAULT '',
+                portfolio_as_of_date TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                retrieved_at TEXT NOT NULL,
+                metrics_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mf_src_snap_key
+                ON mf_source_snapshots(scheme_key, id DESC);
+
             CREATE INDEX IF NOT EXISTS idx_holdings_acct
                 ON holdings(account_id);
             CREATE INDEX IF NOT EXISTS idx_mf_holdings_acct
@@ -1261,11 +1287,16 @@ def save_mf_stewardship_run(
     brief_data: dict[str, Any],
     db_path: Path | str | None = None,
 ) -> int:
-    """Persist an MF stewardship brief & deterministic holdings snapshot for future diffing."""
+    """Replace the latest MF stewardship brief for this owner scope (keeps only the latest brief)."""
     now = _utc_now()
+    scope_clean = owner_scope.strip()
     snap_json = json.dumps(snapshot_data, ensure_ascii=False)
     brief_json = json.dumps(brief_data, ensure_ascii=False)
     with get_connection(db_path) as conn:
+        conn.execute(
+            "DELETE FROM mf_stewardship_runs WHERE LOWER(owner_scope) = LOWER(?)",
+            (scope_clean,),
+        )
         cur = conn.execute(
             """
             INSERT INTO mf_stewardship_runs (
@@ -1273,7 +1304,7 @@ def save_mf_stewardship_run(
             )
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (owner_scope.strip(), model_used.strip(), headline.strip(), snap_json, brief_json, now),
+            (scope_clean, model_used.strip(), headline.strip(), snap_json, brief_json, now),
         )
         return int(cur.lastrowid or 0)
 
@@ -1318,3 +1349,132 @@ def get_latest_mf_stewardship_run(
     """Return the most recent MF stewardship run for an owner scope, if any."""
     runs = list_mf_stewardship_runs(owner_scope=owner_scope, limit=1, db_path=db_path)
     return runs[0] if runs else None
+
+
+def get_mf_theses(db_path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    """Return all stored MF thesis baselines keyed by uppercase scheme_key."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM mf_theses ORDER BY scheme_name ASC").fetchall()
+    return {str(r["scheme_key"]).upper(): dict(r) for r in rows}
+
+
+def upsert_mf_thesis(
+    scheme_name: str,
+    role: str = "",
+    expected_alpha: str = "",
+    accepted_risks: str = "",
+    invalidation_triggers: str = "",
+    status: str = "proposed",
+    only_if_unapproved: bool = False,
+    db_path: Path | str | None = None,
+) -> str:
+    """Create or update an MF thesis baseline without overwriting approved theses unless forced."""
+    skey = scheme_name.strip().upper()
+    if not skey:
+        raise ValueError("scheme_name is required")
+    now = _utc_now()
+    clean_status = "approved" if str(status).strip().lower() == "approved" else "proposed"
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT status FROM mf_theses WHERE scheme_key = ?", (skey,)
+        ).fetchone()
+        if existing and only_if_unapproved and str(existing["status"]).lower() == "approved":
+            return str(existing["status"])
+        conn.execute(
+            """
+            INSERT INTO mf_theses (
+                scheme_key, scheme_name, role, expected_alpha, accepted_risks,
+                invalidation_triggers, status, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scheme_key) DO UPDATE SET
+                scheme_name = excluded.scheme_name,
+                role = excluded.role,
+                expected_alpha = excluded.expected_alpha,
+                accepted_risks = excluded.accepted_risks,
+                invalidation_triggers = excluded.invalidation_triggers,
+                status = excluded.status,
+                updated_at = excluded.updated_at
+            """,
+            (
+                skey,
+                scheme_name.strip(),
+                role.strip(),
+                expected_alpha.strip(),
+                accepted_risks.strip(),
+                invalidation_triggers.strip(),
+                clean_status,
+                now,
+            ),
+        )
+    return clean_status
+
+
+def save_mf_source_snapshot(
+    scheme_name: str,
+    source_url: str,
+    doc_date: str,
+    portfolio_as_of_date: str,
+    content_hash: str,
+    metrics: dict[str, Any],
+    db_path: Path | str | None = None,
+) -> tuple[int, bool]:
+    """Store a versioned source snapshot per scheme when content_hash is new; returns (id, is_new)."""
+    skey = scheme_name.strip().upper()
+    now = _utc_now()
+    with get_connection(db_path) as conn:
+        latest = conn.execute(
+            """
+            SELECT id, content_hash FROM mf_source_snapshots
+            WHERE scheme_key = ? ORDER BY id DESC LIMIT 1
+            """,
+            (skey,),
+        ).fetchone()
+        if latest and str(latest["content_hash"]) == content_hash:
+            return int(latest["id"]), False
+        cur = conn.execute(
+            """
+            INSERT INTO mf_source_snapshots (
+                scheme_key, scheme_name, source_url, doc_date,
+                portfolio_as_of_date, content_hash, retrieved_at, metrics_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                skey,
+                scheme_name.strip(),
+                source_url.strip(),
+                doc_date.strip(),
+                portfolio_as_of_date.strip(),
+                content_hash.strip(),
+                now,
+                json.dumps(metrics, ensure_ascii=False),
+            ),
+        )
+        return int(cur.lastrowid or 0), True
+
+
+def get_latest_mf_source_snapshots(
+    db_path: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return latest stored source snapshot per scheme_key."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT s.* FROM mf_source_snapshots s
+            INNER JOIN (
+                SELECT scheme_key, MAX(id) AS max_id
+                FROM mf_source_snapshots
+                GROUP BY scheme_key
+            ) m ON s.id = m.max_id
+            """
+        ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        d = dict(r)
+        try:
+            d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+        except Exception:
+            d["metrics"] = {}
+        out[str(d["scheme_key"]).upper()] = d
+    return out
