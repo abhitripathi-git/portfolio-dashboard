@@ -756,7 +756,6 @@ def build_mf_intelligence_prompt_packet(
     mf_holdings: list[dict[str, Any]],
     owner_scope: str,
     direct_holdings: list[dict[str, Any]] | None = None,
-    pending_moves: str = "",
     exclude_noise: bool = True,
     save_snapshots: bool = True,
     db_path: Path | str = DB_PATH,
@@ -850,9 +849,6 @@ def build_mf_intelligence_prompt_packet(
             else "None >=15% (or constituent data incomplete where `stock_count == 0`)"
         ),
     ]
-
-    if pending_moves and pending_moves.strip():
-        lines.append(f"- **Planned / Pending Portfolio Moves:** {pending_moves.strip()}")
 
     if major_stock_outliers:
         lines.append(
