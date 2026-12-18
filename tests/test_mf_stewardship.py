@@ -14,10 +14,7 @@ from core.db import (
     upsert_mf_thesis,
 )
 from core.mf_stewardship import (
-    ALLOWED_PEER_STANDINGS,
-    ALLOWED_STATUSES,
     _aggregate_user_mf_positions,
-    _validate_and_normalize_brief,
     compute_portfolio_xray,
     compute_snapshot_diff,
 )
@@ -148,7 +145,7 @@ def test_single_latest_brief_replacement_and_thesis_approval(tmp_path: Path) -> 
     assert theses["HELIOS MID CAP FUND"]["role"] == "Core Mid Cap Alpha"
 
 
-def test_versioned_source_snapshot_diff_and_status_normalization(tmp_path: Path) -> None:
+def test_versioned_source_snapshot_diff_and_hyperchurn_exclusion(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
     init_db(db_path=db_path, seed_default_owners=False)
 
@@ -180,17 +177,28 @@ def test_versioned_source_snapshot_diff_and_status_normalization(tmp_path: Path)
     )
     assert diff_same["any_new_documents"] is False
 
-    norm = _validate_and_normalize_brief(
-        {
-            "meta_verdict": {"status": "ACTION_NEEDED"},
-            "fund_verdicts": [{"scheme_name": "Unifi Flexi Cap Fund", "status": "TRIM", "peer_standing": "Doing pathetic vs category"}],
-        },
-        expected_schemes=["Unifi Flexi Cap Fund"],
+    # Hyperchurn (>=100% turnover) fund like TRUSTMF should be excluded from pairwise overlap
+    xray = compute_portfolio_xray(
+        [
+            {
+                "scheme_name": "Helios Mid Cap Fund",
+                "current_value": 5_000_000,
+                "portfolio_turnover": 43.0,
+                "cap_split": {"large": 20.0, "mid": 55.0, "small": 25.0, "cash": 0.0},
+                "all_holdings": [{"company_name": "MCX", "sector": "Financial", "weight_pct": 4.0, "cap_bucket": "mid"}],
+            },
+            {
+                "scheme_name": "TRUSTMF Small Cap Fund",
+                "current_value": 5_000_000,
+                "portfolio_turnover": 207.0,
+                "cap_split": {"large": 10.0, "mid": 35.0, "small": 55.0, "cash": 0.0},
+                "all_holdings": [{"company_name": "MCX", "sector": "Financial", "weight_pct": 4.0, "cap_bucket": "mid"}],
+            },
+        ]
     )
-    assert norm["meta_verdict"]["status"] in ALLOWED_STATUSES
-    assert norm["fund_verdicts"][0]["status"] in ALLOWED_STATUSES
-    assert norm["fund_verdicts"][0]["peer_standing"] == "Lagging Category"
-    assert norm["fund_verdicts"][0]["peer_standing"] in ALLOWED_PEER_STANDINGS
+    assert xray["excluded_from_stock_overlap"] == ["TRUSTMF Small Cap Fund"]
+    assert xray["pairwise_overlap"] == []
+    assert xray["look_through_cap"]["small"] == 40.0
 
 
 def test_build_mf_intelligence_prompt_packet(tmp_path: Path, monkeypatch) -> None:

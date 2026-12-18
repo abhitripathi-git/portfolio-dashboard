@@ -81,6 +81,12 @@ def render_stewardship_tab(
             key="steward_build_packet_btn",
         )
 
+    pending_moves = st.text_input(
+        "Planned / Pending Moves (optional — embedded in prompt)",
+        placeholder="e.g., Exiting WhiteOak ₹1.1 Cr; deploying ₹50L Invesco L&M + ₹20L each Old Bridge / Unifi / TRUSTMF",
+        key="steward_pending_moves",
+    )
+
     _render_thesis_baseline_editor(preview_active, selection.db_path)
 
     packet_key = f"steward_packet::{selection.owner_label}"
@@ -91,6 +97,7 @@ def render_stewardship_tab(
                     mf_holdings=mf_holdings,
                     owner_scope=selection.owner_label,
                     direct_holdings=direct_holdings,
+                    pending_moves=pending_moves,
                     exclude_noise=exclude_noise,
                     save_snapshots=save_snapshots,
                     db_path=selection.db_path,

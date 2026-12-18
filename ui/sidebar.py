@@ -153,7 +153,24 @@ def render_sidebar() -> SidebarSelection:
                 invalidate_all_caches(clear_live_market=False)
                 st.session_state["sidebar_backup_msg"] = str(pull_res.get("message", ""))
                 if pull_res.get("ok"):
-                    st.toast("Pulled latest code & DB" + (" — click Restart if UI changed" if pull_res.get("code_updated") else ""))
+                    if pull_res.get("code_updated"):
+                        host_hdr = ""
+                        try:
+                            host_hdr = str(st.context.headers.get("Host", "") or "")
+                        except Exception:
+                            host_hdr = ""
+                        port_val: int | None = None
+                        if ":" in host_hdr:
+                            try:
+                                port_val = int(host_hdr.rsplit(":", 1)[1])
+                            except ValueError:
+                                port_val = None
+                        port = port_val or int(st.get_option("server.port") or 8501)
+                        schedule_server_restart(port=port, delay_seconds=0.35)
+                        st.toast("Pulled latest code & DB — restarting server automatically...")
+                        st.html("<script>setTimeout(()=>window.location.reload(), 1400);</script>", unsafe_allow_javascript=True)
+                        st.stop()
+                    st.toast("Pulled latest DB snapshot")
                     st.rerun()
                 else:
                     st.toast("Pull check needed (see note below)", icon="⚠️")
