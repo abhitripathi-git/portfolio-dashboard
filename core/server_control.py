@@ -393,3 +393,132 @@ def sync_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, obje
         "data_repo": data_git_res,
         "message": f"{drive_res['mode']} synced at {ts} · GitHub: {git_res.get('message', 'push skipped')}{data_note}",
     }
+
+
+def pull_code_from_github(repo_dir: Path | None = None) -> dict[str, object]:
+    """Fast-forward pull latest code from GitHub (`origin/main`), never overwriting uncommitted edits."""
+    root = Path(repo_dir or BASE_DIR)
+    env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
+
+    if not (root / ".git").exists():
+        return {"ok": False, "updated": False, "message": "Git repository not initialized."}
+
+    before_sha = (
+        subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), env=env, capture_output=True, text=True).stdout or ""
+    ).strip()
+
+    try:
+        pull_res = subprocess.run(
+            ["git", "pull", "--ff-only", "origin", "main"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "updated": False, "message": "git pull timed out after 45s."}
+
+    if pull_res.returncode != 0:
+        err = (pull_res.stderr or pull_res.stdout or "").strip()
+        return {"ok": False, "updated": False, "message": f"git pull failed: {err}"}
+
+    after_sha = (
+        subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), env=env, capture_output=True, text=True).stdout or ""
+    ).strip()
+    updated = bool(before_sha and after_sha and before_sha != after_sha)
+    note = "Updated code to latest" if updated else "Code already up-to-date"
+    return {"ok": True, "updated": updated, "message": note}
+
+
+def pull_data_from_cloud(
+    db_path: Path,
+    repo_url: str | None = None,
+    stage_dir: Path | None = None,
+    backup_dir: Path | None = None,
+) -> dict[str, object]:
+    """Restore latest portfolio.db from private GitHub data repo (preferred) or Google Drive fallback."""
+    import sqlite3
+    from datetime import datetime
+
+    target_url = (repo_url or _resolve_data_repo_url()).strip()
+    work_dir = Path(stage_dir or (BASE_DIR / "data" / ".data_repo_sync"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
+
+    source_db: Path | None = None
+    source_label = ""
+
+    if target_url:
+        if not (work_dir / ".git").exists():
+            subprocess.run(["git", "init"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        subprocess.run(["git", "remote", "remove", "origin"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        subprocess.run(["git", "remote", "add", "origin", target_url], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        try:
+            fetch_res = subprocess.run(
+                ["git", "fetch", "--depth=1", "origin", "main"],
+                cwd=str(work_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            if fetch_res.returncode == 0:
+                subprocess.run(["git", "checkout", "-B", "main", "FETCH_HEAD"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+                cand = work_dir / "portfolio.db"
+                if cand.exists() and cand.stat().st_size > 0:
+                    source_db = cand
+                    source_label = "Private GitHub Data Repo"
+        except subprocess.TimeoutExpired:
+            pass
+
+    if source_db is None:
+        drive_dir = backup_dir or _find_google_drive_backup_dir()
+        if drive_dir and (drive_dir / "portfolio.db").exists():
+            source_db = drive_dir / "portfolio.db"
+            source_label = "Google Drive"
+
+    if source_db is None:
+        return {"ok": False, "message": "No remote DB found in Private Data Repo or Google Drive."}
+
+    # Safety local backup before overwriting active DB
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if db_path.exists():
+        pre_bak = db_path.with_suffix(".db.pre_pull_bak")
+        s_old = sqlite3.connect(str(db_path))
+        d_old = sqlite3.connect(str(pre_bak))
+        try:
+            s_old.backup(d_old)
+        finally:
+            d_old.close()
+            s_old.close()
+
+    src_conn = sqlite3.connect(str(source_db))
+    dst_conn = sqlite3.connect(str(db_path))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    ts = datetime.now().strftime("%H:%M")
+    return {"ok": True, "source": source_label, "message": f"Restored DB from {source_label} at {ts}"}
+
+
+def pull_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
+    """Single-click pull: fast-forward code from GitHub and restore latest DB from Data Repo / Drive."""
+    from datetime import datetime
+
+    code_res = pull_code_from_github()
+    data_res = pull_data_from_cloud(db_path, backup_dir=backup_dir)
+    ts = datetime.now().strftime("%H:%M")
+    ok = bool(code_res.get("ok")) and bool(data_res.get("ok"))
+    msg = f"{code_res.get('message', '')} · {data_res.get('message', '')} ({ts})".strip(" ·")
+    return {
+        "ok": ok,
+        "code": code_res,
+        "data": data_res,
+        "code_updated": bool(code_res.get("updated")),
+        "message": msg,
+    }

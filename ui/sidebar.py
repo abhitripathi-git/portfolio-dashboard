@@ -10,7 +10,7 @@ import streamlit as st
 
 from config import DB_PATH, DEFAULT_OWNERS
 from core.db import init_db, list_accounts
-from core.server_control import schedule_server_restart, sync_online
+from core.server_control import pull_online, schedule_server_restart, sync_online
 from ui.data_service import invalidate_all_caches, load_db_status
 
 
@@ -123,20 +123,40 @@ def render_sidebar() -> SidebarSelection:
                 )
                 st.stop()
 
-        if st.button(
-            "Sync Online",
-            icon=":material/cloud_sync:",
-            width="stretch",
-            key="sidebar_sync_online_btn",
-            help="Snapshots portfolio.db to Google Drive + private GitHub data repo, and pushes code to GitHub.",
-        ):
-            with st.spinner("Syncing DB (Drive + Data Repo) & code to GitHub..."):
-                sync_res = sync_online(active_db)
-            if sync_res.get("ok"):
-                st.toast("Synced DB to Drive & code to GitHub")
-            else:
-                st.toast("Drive DB synced (check GitHub note)", icon="⚠️")
-            st.session_state["sidebar_backup_msg"] = str(sync_res.get("message", ""))
+        c_sync, c_pull = st.columns(2)
+        with c_sync:
+            if st.button(
+                "Sync Online",
+                icon=":material/cloud_sync:",
+                width="stretch",
+                key="sidebar_sync_online_btn",
+                help="Push portfolio.db to Google Drive + private GitHub data repo, and push code to GitHub.",
+            ):
+                with st.spinner("Syncing DB & code..."):
+                    sync_res = sync_online(active_db)
+                if sync_res.get("ok"):
+                    st.toast("Synced DB & code online")
+                else:
+                    st.toast("Partial sync (check note below)", icon="⚠️")
+                st.session_state["sidebar_backup_msg"] = str(sync_res.get("message", ""))
+
+        with c_pull:
+            if st.button(
+                "Pull Latest",
+                icon=":material/cloud_download:",
+                width="stretch",
+                key="sidebar_pull_latest_btn",
+                help="Pull latest code from GitHub and restore latest portfolio.db from Data Repo / Google Drive.",
+            ):
+                with st.spinner("Pulling latest code & DB..."):
+                    pull_res = pull_online(active_db)
+                invalidate_all_caches(clear_live_market=False)
+                st.session_state["sidebar_backup_msg"] = str(pull_res.get("message", ""))
+                if pull_res.get("ok"):
+                    st.toast("Pulled latest code & DB" + (" — click Restart if UI changed" if pull_res.get("code_updated") else ""))
+                    st.rerun()
+                else:
+                    st.toast("Pull check needed (see note below)", icon="⚠️")
 
         if st.session_state.get("sidebar_backup_msg"):
             st.caption(st.session_state["sidebar_backup_msg"])

@@ -272,3 +272,15 @@ def test_sync_data_to_github_private_repo_single_commit(tmp_path: Path) -> None:
         text=True,
     )
     assert int(cnt.stdout.strip()) == 1
+
+    # Verify pull_data_from_cloud restores DB cleanly onto a second Mac path
+    from core.server_control import pull_data_from_cloud
+
+    target_db = tmp_path / "other_mac" / "portfolio.db"
+    pull_res = pull_data_from_cloud(
+        target_db,
+        repo_url=str(bare_remote),
+        stage_dir=tmp_path / "other_stage",
+    )
+    assert pull_res["ok"] is True
+    assert target_db.exists() and target_db.stat().st_size > 0
