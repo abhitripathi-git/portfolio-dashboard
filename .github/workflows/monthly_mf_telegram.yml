@@ -2,8 +2,8 @@ name: Monthly MF Intelligence to Telegram
 
 on:
   schedule:
-    # 03:30 UTC = 09:00 IST on the 15th of every month
-    - cron: "30 3 15 * *"
+    # 15:30 UTC = 21:00 (9:00 PM) IST on the 15th of every month
+    - cron: "30 15 15 * *"
   workflow_dispatch:
 
 jobs:
