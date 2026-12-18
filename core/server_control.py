@@ -173,7 +173,7 @@ def sync_backup_to_cloud(db_path: Path, backup_dir: Path | None = None) -> dict[
         dst_conn.close()
         src_conn.close()
 
-    # 2. Run package_backup.sh if available and copy the latest zip
+    # 2. Run package_backup.sh if available and overwrite a single latest zip (prune old timestamped zips)
     pkg_script = BASE_DIR / "scripts" / "package_backup.sh"
     zip_dest: Path | None = None
     if pkg_script.exists():
@@ -184,8 +184,13 @@ def sync_backup_to_cloud(db_path: Path, backup_dir: Path | None = None) -> dict[
         zips = sorted(BASE_DIR.parent.glob("portfolio-dashboard-backup-*.zip"))
         if zips:
             latest_zip = zips[-1]
-            zip_dest = dest_dir / latest_zip.name
+            zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip"
             shutil.copy2(latest_zip, zip_dest)
+            for old_zip in zips:
+                old_zip.unlink(missing_ok=True)
+            for old_drive_zip in dest_dir.glob("portfolio-dashboard-backup-*.zip"):
+                if old_drive_zip.name != zip_dest.name:
+                    old_drive_zip.unlink(missing_ok=True)
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     return {
