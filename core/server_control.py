@@ -253,24 +253,143 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
     return {"ok": True, "committed": committed, "message": f"{note} to GitHub at {ts}"}
 
 
+DEFAULT_DATA_REPO_URL = "https://github.com/abhitripathi-git/portfolio-data.git"
+
+
+def _resolve_data_repo_url(repo_dir: Path | None = None) -> str:
+    """Resolve private GitHub data repo URL from env or sibling of origin remote."""
+    env_url = (os.environ.get("PORTFOLIO_DATA_REPO_URL") or "").strip()
+    if env_url:
+        return env_url
+    root = Path(repo_dir or BASE_DIR)
+    try:
+        res = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(root),
+            env={**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        origin = (res.stdout or "").strip()
+        if origin and "/" in origin:
+            base = origin.rsplit("/", 1)[0]
+            return f"{base}/portfolio-data.git"
+    except Exception:
+        pass
+    return DEFAULT_DATA_REPO_URL
+
+
+def sync_data_to_github_private_repo(
+    db_path: Path,
+    repo_url: str | None = None,
+    stage_dir: Path | None = None,
+) -> dict[str, object]:
+    """Push an atomic portfolio.db snapshot to a private GitHub repo using a single orphan commit (no history bloat)."""
+    import sqlite3
+    from datetime import datetime
+
+    target_url = (repo_url or _resolve_data_repo_url()).strip()
+    if not target_url:
+        return {"ok": False, "skipped": True, "message": "No private data repo URL configured."}
+
+    work_dir = Path(stage_dir or (BASE_DIR / "data" / ".data_repo_sync"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    # Initialize clean local git repo & orphan branch so remote keeps only 1 latest commit
+    if not (work_dir / ".git").exists():
+        init_res = subprocess.run(["git", "init"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        if init_res.returncode != 0:
+            return {"ok": False, "message": f"git init failed: {init_res.stderr.strip()}"}
+
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    subprocess.run(["git", "remote", "add", "origin", target_url], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+
+    # Atomic SQLite backup copy + concise README
+    db_dest = work_dir / "portfolio.db"
+    src_conn = sqlite3.connect(str(db_path))
+    dst_conn = sqlite3.connect(str(db_dest))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    (work_dir / "README.md").write_text(
+        f"# Portfolio Dashboard Private DB Backup\n\nLatest atomic `portfolio.db` snapshot synced at `{ts}`.\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(["git", "add", "portfolio.db", "README.md"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    cmt_res = subprocess.run(
+        ["git", "commit", "-m", f"Latest DB snapshot ({ts})"],
+        cwd=str(work_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if cmt_res.returncode != 0:
+        return {"ok": False, "message": f"data repo commit failed: {(cmt_res.stderr or cmt_res.stdout).strip()}"}
+
+    # Replace main branch cleanly with the single latest commit (zero old copy bloat)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    try:
+        push_res = subprocess.run(
+            ["git", "push", "-f", "-u", "origin", "main"],
+            cwd=str(work_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": "Private data repo push timed out after 45s."}
+
+    if push_res.returncode != 0:
+        err = (push_res.stderr or push_res.stdout or "").strip()
+        if "not found" in err.lower() or "does not appear to be a git repository" in err.lower():
+            return {
+                "ok": False,
+                "skipped": True,
+                "message": "Create private GitHub repo 'portfolio-data' once to enable DB backup.",
+            }
+        return {"ok": False, "message": f"Private data repo push failed: {err}"}
+
+    return {"ok": True, "repo_url": target_url, "message": f"Pushed latest DB to private GitHub repo at {ts}"}
+
+
 def sync_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
-    """Single-click online sync: DB + zip to Google Drive, and code changes to GitHub."""
+    """Single-click online sync: DB + zip to Google Drive, code to GitHub, and DB to private GitHub data repo."""
     from datetime import datetime
 
     drive_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir)
     git_res = sync_code_to_github()
+    data_git_res = sync_data_to_github_private_repo(db_path)
     ts = datetime.now().strftime("%H:%M")
+
+    data_note = ""
+    if data_git_res.get("ok"):
+        data_note = " + Data Repo"
+    elif data_git_res.get("skipped"):
+        data_note = f" (Data Repo: {data_git_res.get('message')})"
+    else:
+        data_note = f" (Data Repo failed: {data_git_res.get('message')})"
 
     if git_res.get("ok"):
         return {
             "ok": True,
             "drive": drive_res,
             "github": git_res,
-            "message": f"Synced {drive_res['mode']} + GitHub at {ts}",
+            "data_repo": data_git_res,
+            "message": f"Synced {drive_res['mode']} + GitHub{data_note} at {ts}",
         }
     return {
         "ok": False,
         "drive": drive_res,
         "github": git_res,
-        "message": f"{drive_res['mode']} synced at {ts} · GitHub: {git_res.get('message', 'push skipped')}",
+        "data_repo": data_git_res,
+        "message": f"{drive_res['mode']} synced at {ts} · GitHub: {git_res.get('message', 'push skipped')}{data_note}",
     }

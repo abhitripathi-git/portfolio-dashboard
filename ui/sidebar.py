@@ -128,9 +128,9 @@ def render_sidebar() -> SidebarSelection:
             icon=":material/cloud_sync:",
             width="stretch",
             key="sidebar_sync_online_btn",
-            help="Snapshots portfolio.db to Google Drive and pushes code changes to GitHub.",
+            help="Snapshots portfolio.db to Google Drive + private GitHub data repo, and pushes code to GitHub.",
         ):
-            with st.spinner("Syncing DB to Drive & code to GitHub..."):
+            with st.spinner("Syncing DB (Drive + Data Repo) & code to GitHub..."):
                 sync_res = sync_online(active_db)
             if sync_res.get("ok"):
                 st.toast("Synced DB to Drive & code to GitHub")
