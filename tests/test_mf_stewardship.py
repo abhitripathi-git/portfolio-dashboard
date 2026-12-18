@@ -292,3 +292,33 @@ def test_sync_data_to_github_private_repo_single_commit(tmp_path: Path) -> None:
     )
     assert pull_res["ok"] is True
     assert target_db.exists() and target_db.stat().st_size > 0
+
+
+def test_send_mf_prompt_to_telegram(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from scripts import send_mf_prompt_telegram as tg
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake_post(url: str, **kwargs):
+        calls.append((url, kwargs))
+        return SimpleNamespace(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(tg.requests, "post", fake_post)
+    monkeypatch.setattr(tg, "get_portfolio_snapshot", lambda **kw: {"mf_holdings": [{"scheme_name": "X"}], "holdings": []})
+    monkeypatch.setattr(
+        tg,
+        "build_mf_intelligence_prompt_packet",
+        lambda **kw: {
+            "schemes": [{"scheme_name": "X"}],
+            "approx_tokens": 1200,
+            "prompt_text": "# Prompt Body",
+            "xray": {"look_through_cap": {"large": 30.0, "mid": 35.0, "small": 35.0}},
+        },
+    )
+
+    res = tg.send_mf_prompt_to_telegram(bot_token="123:ABC", chat_id="999")
+    assert res["ok"] is True
+    assert len(calls) == 2
+    assert calls[0][0].endswith("/sendMessage")
+    assert calls[1][0].endswith("/sendDocument")
