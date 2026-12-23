@@ -536,27 +536,46 @@ def _summarize_smart_report(rep: dict[str, Any]) -> str:
         return f"{s.get('holdings_count', 0)} stocks · Inv ₹{s.get('invested_value', 0):,.0f}"
     if kind == "mf_portfolio":
         return f"{s.get('scheme_count', 0)} schemes · Inv ₹{s.get('invested_value', 0):,.0f}"
-    if kind in {"equity_transactions", "mf_transactions"}:
+    if kind == "equity_transactions":
+        extra = []
+        if s.get("bonus_count"):
+            extra.append(f"{s['bonus_count']} Bonus")
+        if s.get("split_count"):
+            extra.append(f"{s['split_count']} Split")
+        if s.get("off_market_count"):
+            extra.append(f"{s['off_market_count']} Off-Mkt")
+        tail = f" · {', '.join(extra)}" if extra else ""
+        return f"{s.get('row_count', 0)} rows ({s.get('buy_count', 0)}B/{s.get('sell_count', 0)}S{tail})"
+    if kind == "mf_transactions":
         return f"{s.get('row_count', 0)} rows ({s.get('buy_count', 0)}B/{s.get('sell_count', 0)}S)"
     if kind == "dividend_report":
-        return f"{s.get('row_count', 0)} payouts · ₹{s.get('total_dividend', 0):,.2f}"
+        fys = ", ".join((s.get("by_fy") or {}).keys())
+        return f"{s.get('row_count', 0)} payouts · ₹{s.get('total_dividend', 0):,.2f}" + (f" ({fys})" if fys else "")
     if kind == "tax_report":
         p = s.get("tax_profile_patch") or {}
+        mf_note = f" · MF ₹{p.get('mf_realized_gain_loss', 0):,.0f}" if p.get("mf_realized_gain_loss") else ""
         return (
             f"FY {s.get('fy', '?')} · STCG ₹{p.get('stcg_equity', 0):,.0f} · "
-            f"LTCG ₹{p.get('ltcg_equity', 0):,.0f} · F&O ₹{p.get('fno_pnl', 0):,.0f}"
+            f"LTCG ₹{p.get('ltcg_equity', 0):,.0f} · F&O ₹{p.get('fno_pnl', 0):,.0f}{mf_note}"
         )
     if kind == "booked_pnl":
         segs = s.get("segments") or {}
         return ", ".join(f"{k}: {v.get('row_count', 0)}" for k, v in segs.items() if v.get("row_count", 0) > 0)
     if kind in {"derivatives_tx", "commodity_tx"}:
-        return f"{s.get('row_count', 0):,} rows · {s.get('unique_contracts', 0)} contracts · Tax ₹{s.get('total_tax_charges', 0):,.0f}"
+        sett = f" ({s.get('settled_count', 0)} settled)" if s.get("settled_count") else ""
+        return f"{s.get('row_count', 0):,} rows{sett} · {s.get('unique_contracts', 0)} contracts · Tax ₹{s.get('total_tax_charges', 0):,.0f}"
     if kind == "fno_portfolio":
-        return f"{s.get('open_positions', 0)} open · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+        return (
+            f"{s.get('open_positions', 0)} open ({s.get('long_positions', 0)}L/{s.get('short_positions', 0)}S) · "
+            f"Gross Exp ₹{s.get('gross_buy_exposure', 0) + s.get('gross_sell_exposure', 0):,.0f} · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+        )
     if kind == "commodity_portfolio_pdf":
-        return f"{s.get('open_positions', 0)} open · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+        return (
+            f"{s.get('open_positions', 0)} open ({s.get('long_positions', 0)}L/{s.get('short_positions', 0)}S) · "
+            f"Gross Exp ₹{s.get('gross_investment', 0):,.0f} · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+        )
     if kind == "charges_report":
-        return f"{s.get('row_count', 0)} rows · Net ₹{s.get('net_charges', 0):,.2f}"
+        return f"{s.get('row_count', 0)} rows · Net ₹{s.get('net_charges', 0):,.2f} (reconciled, not double-counted)"
     if kind == "ledger_report":
         return f"{s.get('row_count', 0)} rows · Close ₹{s.get('closing_balance', 0):,.2f}"
     if kind == "cams_cas":
@@ -669,6 +688,11 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
 
     preview = st.session_state.get("smart_upload_preview")
     if preview is not None:
+        if len(preview.get("client_codes") or []) > 1:
+            st.error(
+                f"Multiple client codes detected ({', '.join(preview['client_codes'])}). "
+                "Upload one account's files at a time before importing."
+            )
         render_kpi_grid(
             [
                 {"label": "Files Uploaded", "value": str(preview["files_scanned"]), "sub": "Batch size", "tone": "neu"},

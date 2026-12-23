@@ -82,20 +82,153 @@ def _num(val: Any, default: float = 0.0) -> float:
     return float(parsed if parsed is not None else default)
 
 
-def _iso_date(val: Any) -> str:
+def _iso_date(val: Any, us_date_first: bool = False) -> str:
     if isinstance(val, datetime):
         return val.strftime("%Y-%m-%d")
     s = _cell_str(val)
     if not s:
         return ""
-    # Handle "Dec 23 2026" and "22/12/2026"
-    for fmt in ("%b %d %Y", "%d/%m/%Y", "%m/%d/%Y %I:%M:%S %p", "%Y-%m-%d %H:%M:%S"):
+    # AM/PM timestamps from 5paisa exports (e.g. "1/5/2027 12:00:00 AM") are US M/D/Y
+    fmts = (
+        ("%m/%d/%Y %I:%M:%S %p", "%Y-%m-%d %H:%M:%S", "%b %d %Y", "%m/%d/%Y", "%d/%m/%Y")
+        if us_date_first
+        else ("%m/%d/%Y %I:%M:%S %p", "%Y-%m-%d %H:%M:%S", "%b %d %Y", "%d/%m/%Y")
+    )
+    for fmt in fmts:
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
         except ValueError:
             pass
     norm = normalize_date(s)
     return norm or s[:10]
+
+
+def _indian_fy_for_iso_date(iso_dt: str) -> str:
+    if len(iso_dt) >= 7 and iso_dt[4] == "-":
+        try:
+            yr, mo = int(iso_dt[:4]), int(iso_dt[5:7])
+            fy_start = yr if mo >= 4 else yr - 1
+            return f"{fy_start}-{str(fy_start + 1)[-2:]}"
+        except ValueError:
+            return ""
+    return ""
+
+
+_COMPANY_ABBREV_MAP: dict[str, str] = {
+    "hldg": "holdings",
+    "hldgs": "holdings",
+    "inv": "investment",
+    "invst": "investment",
+    "fin": "finance",
+    "tech": "technologies",
+    "techno": "technologies",
+    "intl": "international",
+    "chem": "chemicals",
+    "auto": "automotive",
+    "ind": "industries",
+    "inds": "industries",
+    "indus": "industries",
+    "mfg": "manufacturing",
+    "solut": "solutions",
+    "sol": "solutions",
+    "corp": "corporation",
+    "infra": "infrastructure",
+    "pharm": "pharma",
+    "lab": "labs",
+    "eng": "engineering",
+    "engg": "engineering",
+    "mgt": "management",
+    "mgmt": "management",
+    "mkt": "market",
+    "nat": "national",
+    "natl": "national",
+}
+_COMPANY_DROP_TOKENS = frozenset({
+    "ltd", "limited", "pvt", "private", "india", "the", "co", "company", "and",
+})
+
+
+def _normalize_company_tokens(name: str) -> list[str]:
+    clean = re.sub(r"[^a-z0-9\s]", " ", (name or "").lower())
+    out: list[str] = []
+    for tok in clean.split():
+        if tok in _COMPANY_DROP_TOKENS:
+            continue
+        out.append(_COMPANY_ABBREV_MAP.get(tok, tok))
+    return out
+
+
+def _normalize_company_key(name: str) -> str:
+    return " ".join(_normalize_company_tokens(name))
+
+
+def _default_canonical_equity_symbol(name: str) -> str:
+    """Short uppercase symbol without trailing legal suffix (matches existing DB style)."""
+    s = re.sub(r"\s+", " ", (name or "").strip())
+    s = re.sub(r"\b(limited|ltd\.?|pvt\.?|private)\s*$", "", s, flags=re.IGNORECASE).strip(" ,.-")
+    return (s or name).strip().upper()
+
+
+def _normalize_mf_key(name: str) -> str:
+    s = (name or "").lower()
+    s = re.sub(r"\bdirect\s*plan\b", "direct", s)
+    s = re.sub(r"\bregular\s*plan\b", "regular", s)
+    s = re.sub(r"\bgrowth\s*option\b", "growth", s)
+    s = re.sub(r"\(\s*g\s*\)", "growth", s)
+    s = re.sub(r"\bdp\b", "direct", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return " ".join(s.split())
+
+
+def _match_canonical_equity_symbol(
+    raw_name: str,
+    exact_map: dict[str, str],
+    token_entries: list[tuple[list[str], str]],
+) -> str:
+    key = _normalize_company_key(raw_name)
+    if not key:
+        return _default_canonical_equity_symbol(raw_name)
+    if key in exact_map:
+        return exact_map[key]
+
+    in_toks = _normalize_company_tokens(raw_name)
+    if not in_toks:
+        return _default_canonical_equity_symbol(raw_name)
+
+    # Prefix/truncated token match (e.g. "capillary technologi" -> "capillary technologies")
+    candidates: list[str] = []
+    for cand_toks, sym in token_entries:
+        if not cand_toks or cand_toks[0] != in_toks[0]:
+            continue
+        shorter, longer = (in_toks, cand_toks) if len(in_toks) <= len(cand_toks) else (cand_toks, in_toks)
+        if all(
+            lt == st or (len(st) >= 3 and lt.startswith(st)) or (len(lt) >= 3 and st.startswith(lt))
+            for st, lt in zip(shorter, longer)
+        ):
+            candidates.append(sym)
+    unique_cands = sorted(set(candidates))
+    if len(unique_cands) == 1:
+        return unique_cands[0]
+    return _default_canonical_equity_symbol(raw_name)
+
+
+def _match_existing_mf(raw_name: str, mf_exact_map: dict[str, dict[str, str]]) -> dict[str, str] | None:
+    key = _normalize_mf_key(raw_name)
+    if not key:
+        return None
+    if key in mf_exact_map:
+        return mf_exact_map[key]
+    # Unique prefix match when transaction truncates "Growth"
+    hits = [val for k, val in mf_exact_map.items() if k.startswith(key) or key.startswith(k)]
+    unique_names = {h["scheme_name"] for h in hits}
+    if len(unique_names) == 1:
+        return hits[0]
+    return None
+
+
+def _is_total_or_subheader(first_cell: str) -> bool:
+    low = (first_cell or "").strip().lower()
+    return low in {"", "total", "grand total", "sub total", "subtotal", "short term", "long term", "intraday"}
 
 
 def _extract_client_code(rows: list[tuple[Any, ...]]) -> str:
@@ -211,6 +344,9 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
     client_code = _extract_client_code(rows)
     hdr_idx = _find_header_row(rows, ("transaction date", "company name", "exchange"))
     records: list[dict[str, Any]] = []
+    bonus_count = 0
+    split_count = 0
+    off_market_count = 0
     if hdr_idx is not None:
         headers = [_cell_str(c).lower() for c in rows[hdr_idx]]
         col = {h: i for i, h in enumerate(headers) if h}
@@ -219,13 +355,38 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
                 continue
             dt = _iso_date(r[col["transaction date"]])
             company = _cell_str(r[col["company name"]])
-            if not dt or not company:
+            if not dt or not company or _is_total_or_subheader(company):
                 continue
-            side = normalize_side(r[col["type"]]) or _cell_str(r[col["type"]]).upper()
+            remarks = _cell_str(r[col["remarks"]]) if "remarks" in col and col["remarks"] < len(r) else ""
+            rem_low = remarks.lower()
+            raw_side = normalize_side(r[col["type"]]) or _cell_str(r[col["type"]]).upper()
             qty = _num(r[col["quantity"]])
             price = _num(r[col["price"]])
             taxes = _num(r[col["tax/charges"]]) if "tax/charges" in col else 0.0
             brok = _num(r[col["brokerage"]]) if "brokerage" in col else 0.0
+            extra_data: dict[str, Any] = {}
+            if remarks:
+                extra_data["remarks"] = remarks
+
+            if "bonus" in rem_low:
+                side = "BONUS"
+                price = 0.0
+                amount = 0.0
+                extra_data["corp_action"] = "BONUS"
+                bonus_count += 1
+            elif "split" in rem_low:
+                side = "SPLIT"
+                price = 0.0
+                amount = 0.0
+                extra_data["corp_action"] = "SPLIT"
+                split_count += 1
+            else:
+                side = raw_side if raw_side in {"BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT"} else "BUY"
+                amount = round(qty * price, 2)
+                if "offmarket" in rem_low or "off-market" in rem_low or "off market" in rem_low:
+                    extra_data["transfer_type"] = "OFF_MARKET"
+                    off_market_count += 1
+
             records.append(
                 {
                     "trade_date": dt,
@@ -235,9 +396,10 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
                     "side": side,
                     "quantity": qty,
                     "price": round(price, 4),
-                    "amount": round(qty * price, 2),
+                    "amount": amount,
                     "fees": round(taxes + brok, 2),
-                    "remarks": _cell_str(r[col["remarks"]]) if "remarks" in col else "",
+                    "remarks": remarks,
+                    "extra_data": extra_data,
                 }
             )
     dates = sorted(r["trade_date"] for r in records if r["trade_date"])
@@ -250,6 +412,9 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
             "date_to": dates[-1] if dates else "",
             "buy_count": sum(1 for r in records if r["side"] == "BUY"),
             "sell_count": sum(1 for r in records if r["side"] == "SELL"),
+            "bonus_count": bonus_count,
+            "split_count": split_count,
+            "off_market_count": off_market_count,
             "total_fees": round(sum(r["fees"] for r in records), 2),
         },
         "records": records,
@@ -381,6 +546,11 @@ def _parse_dividend_report(ws: Any) -> dict[str, Any]:
                 }
             )
     dates = sorted(r["trade_date"] for r in records if r["trade_date"])
+    by_fy: dict[str, float] = defaultdict(float)
+    for r in records:
+        fy = _indian_fy_for_iso_date(r["trade_date"])
+        if fy:
+            by_fy[fy] += r["amount"]
     return {
         "kind": "dividend_report",
         "client_code": client_code,
@@ -390,6 +560,7 @@ def _parse_dividend_report(ws: Any) -> dict[str, Any]:
             "date_to": dates[-1] if dates else "",
             "total_dividend": round(sum(r["amount"] for r in records), 2),
             "report_summary_dividend": round(summary.get("Dividend", 0.0), 2),
+            "by_fy": {k: round(v, 2) for k, v in sorted(by_fy.items())},
         },
         "records": records,
     }
@@ -403,6 +574,7 @@ def _parse_derivative_or_commodity_tx_summary(ws: Any, kind: str) -> dict[str, A
     count = 0
     buy_count = 0
     sell_count = 0
+    settled_count = 0
     buy_value = 0.0
     sell_value = 0.0
     total_charges = 0.0
@@ -433,7 +605,12 @@ def _parse_derivative_or_commodity_tx_summary(ws: Any, kind: str) -> dict[str, A
         if not dt or not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
             continue
         contract = _cell_str(r[col["contract"]]) if "contract" in col and col["contract"] < len(r) else ""
-        side = (normalize_side(r[col["type"]]) if "type" in col and col["type"] < len(r) else "") or ""
+        raw_side_s = _cell_str(r[col["type"]]).lower() if "type" in col and col["type"] < len(r) else ""
+        if "settled" in raw_side_s:
+            settled_count += 1
+            side = "SELL" if "sell" in raw_side_s else "BUY"
+        else:
+            side = (normalize_side(raw_side_s) if raw_side_s else "") or ""
         qty = _num(r[col["quantity"]]) if "quantity" in col and col["quantity"] < len(r) else 0.0
         price = _num(r[col["price"]]) if "price" in col and col["price"] < len(r) else 0.0
         tax = _num(r[col["tax/charges"]]) if "tax/charges" in col and col["tax/charges"] < len(r) else 0.0
@@ -466,10 +643,12 @@ def _parse_derivative_or_commodity_tx_summary(ws: Any, kind: str) -> dict[str, A
             "date_to": max_date,
             "buy_count": buy_count,
             "sell_count": sell_count,
+            "settled_count": settled_count,
             "buy_value": round(buy_value, 2),
             "sell_value": round(sell_value, 2),
             "total_tax_charges": round(total_charges, 2),
             "total_brokerage": round(total_brokerage, 2),
+            "turnover_note": "Gross contract volume (NOT Sec 44AB tax-audit turnover).",
         },
         "records": [],  # Option 1: intentionally empty
     }
@@ -481,18 +660,33 @@ def _parse_fno_portfolio_summary(ws: Any) -> dict[str, Any]:
     hdr_idx = _find_header_row(rows, ("company name", "quantity", "avg price"))
     summary = _read_kv_pairs_before(rows, hdr_idx or 15)
     pos_count = 0
+    long_pos = 0
+    short_pos = 0
     if hdr_idx is not None:
+        headers = [_cell_str(c).lower() for c in rows[hdr_idx]]
+        col = {h: i for i, h in enumerate(headers) if h}
+        qty_i = col.get("quantity", 1)
         for r in rows[hdr_idx + 1 :]:
             if _is_footer_row(list(r)):
                 continue
-            name = _cell_str(r[0])
-            if name and name.lower() not in {"total", "grand total"}:
-                pos_count += 1
+            name = _cell_str(r[0]) if r else ""
+            if not name or _is_total_or_subheader(name):
+                continue
+            pos_count += 1
+            q = _num(r[qty_i]) if qty_i < len(r) else 0.0
+            if q < 0:
+                short_pos += 1
+            else:
+                long_pos += 1
     return {
         "kind": "fno_portfolio",
         "client_code": client_code,
         "summary": {
             "open_positions": pos_count,
+            "long_positions": long_pos,
+            "short_positions": short_pos,
+            "gross_buy_exposure": round(summary.get("Buy value", 0.0), 2),
+            "gross_sell_exposure": round(summary.get("Sell value", 0.0), 2),
             "buy_value": round(summary.get("Buy value", 0.0), 2),
             "sell_value": round(summary.get("Sell value", 0.0), 2),
             "unrealized_pnl": round(summary.get("Unrealized Gain/Loss", 0.0), 2),
@@ -637,11 +831,33 @@ def _parse_booked_pnl_summary(wb: Any) -> dict[str, Any]:
 
 
 def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str, dict[str, Any]]:
-    """Stream a single TaxReport sheet, extracting official summary/charges + row count."""
+    """Stream a single TaxReport sheet, extracting official summary/charges + exact row count."""
     head_rows: list[tuple[Any, ...]] = []
     hdr_idx: int | None = None
     no_data = False
     data_rows = 0
+    mf_stcg = 0.0
+    mf_ltcg = 0.0
+    is_mf_sheet = sheet_name.strip().lower() == "mutualfund"
+
+    def _is_data_row(r: tuple[Any, ...]) -> bool:
+        if not r or _is_footer_row(list(r)):
+            return False
+        first = _cell_str(r[0])
+        if _is_total_or_subheader(first):
+            return False
+        # Skip sub-row header labels like "Short Term | Long Term" shifted into col 6/7
+        non_empty = [_cell_str(c).lower() for c in r if c is not None and _cell_str(c) != ""]
+        if non_empty and all(x in {"short term", "long term", "intraday"} for x in non_empty):
+            return False
+        return True
+
+    def _accum_mf_row(r: tuple[Any, ...]) -> None:
+        nonlocal mf_stcg, mf_ltcg
+        if is_mf_sheet and len(r) >= 8:
+            mf_stcg += _num(r[6])
+            mf_ltcg += _num(r[7])
+
     for i, r in enumerate(ws.iter_rows(values_only=True)):
         if i < 32:
             head_rows.append(r)
@@ -654,16 +870,14 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
                 if any(k in joined for k in ("buy value", "market price", "debit")):
                     hdr_idx = i
         elif hdr_idx is not None:
-            if not _is_footer_row(list(r)):
+            if _is_data_row(r):
                 data_rows += 1
+                _accum_mf_row(r)
     if hdr_idx is not None:
-        # Count remaining rows between hdr_idx+1 and row 31
         for r in head_rows[hdr_idx + 1 :]:
-            first = _cell_str(r[0]).lower() if r else ""
-            if first in {"short term", "long term", "intraday", "total", "grand total"}:
-                continue
-            if not _is_footer_row(list(r)):
+            if _is_data_row(r):
                 data_rows += 1
+                _accum_mf_row(r)
 
     client_code = _extract_client_code(head_rows)
     head_text = " ".join(_cell_str(c) for r in head_rows[:12] for c in r if c is not None)
@@ -671,7 +885,7 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
     if no_data or hdr_idx is None:
         return client_code, fy, {"row_count": 0, "no_data": no_data}
 
-    # Split top block into Summary vs Charges & Taxes
+    # Split top block into Turnover / Summary / Charges & Taxes
     section = "summary"
     turnover: dict[str, float] = {}
     summary: dict[str, float] = {}
@@ -703,13 +917,44 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
                 else:
                     summary[lbl] = round(float(val), 2)
 
-    return client_code, fy, {
+    total_charges = round(sum(charges.values()), 2)
+    stt_ctt = round(
+        sum(v for k, v in charges.items() if any(tok in k.lower() for tok in ("stt", "ctt"))),
+        2,
+    )
+    other_charges = round(
+        sum(v for k, v in charges.items() if "other" in k.lower()),
+        2,
+    )
+
+    realized_key = next((k for k in summary if "realized gain" in k.lower()), None)
+    net_key = next((k for k in summary if "net gain" in k.lower()), None)
+    reconciliation_ok: bool | None = None
+    reconciliation_diff = 0.0
+    if realized_key is not None and net_key is not None:
+        reconciliation_diff = round((summary[realized_key] - total_charges) - summary[net_key], 2)
+        reconciliation_ok = abs(reconciliation_diff) <= 2.0
+
+    info: dict[str, Any] = {
         "row_count": data_rows,
         "turnover": turnover,
         "summary": summary,
         "charges": charges,
-        "total_charges": round(sum(charges.values()), 2),
+        "total_charges": total_charges,
+        "stt_ctt_total": stt_ctt,
+        "other_charges": other_charges,
+        "reconciliation_ok": reconciliation_ok,
+        "reconciliation_diff": reconciliation_diff,
     }
+    if is_mf_sheet:
+        info["mf_stcg"] = round(mf_stcg, 2)
+        info["mf_ltcg"] = round(mf_ltcg, 2)
+    if sheet_name.strip().lower() == "commodity" and net_key and "without stt" in net_key.lower() and stt_ctt > 0:
+        info["label_note"] = (
+            "5paisa labels Commodity net P&L '(Without STT)' even though CTT/STT "
+            f"(₹{stt_ctt:,.2f}) IS deducted; valid business expense u/s 36(1)(xv)."
+        )
+    return client_code, fy, info
 
 
 def _parse_tax_report_summary(wb: Any) -> dict[str, Any]:
@@ -727,7 +972,8 @@ def _parse_tax_report_summary(wb: Any) -> dict[str, Any]:
     eq_s = sheets_out.get("Equity", {}).get("summary", {})
     der_s = sheets_out.get("Derivatives", {}).get("summary", {})
     com_s = sheets_out.get("Commodity", {}).get("summary", {})
-    mf_s = sheets_out.get("MutualFund", {}).get("summary", {})
+    mf_info = sheets_out.get("MutualFund", {})
+    mf_s = mf_info.get("summary", {})
     der_chg = sheets_out.get("Derivatives", {}).get("total_charges", 0.0)
     com_chg = sheets_out.get("Commodity", {}).get("total_charges", 0.0)
 
@@ -736,6 +982,8 @@ def _parse_tax_report_summary(wb: Any) -> dict[str, Any]:
         "fy": fy or "unknown",
         "stcg_equity": round(eq_s.get("Short Term Gain/Loss", 0.0), 2),
         "ltcg_equity": round(eq_s.get("Long Term Gain/Loss", 0.0), 2),
+        "mf_stcg": round(float(mf_info.get("mf_stcg", 0.0)), 2),
+        "mf_ltcg": round(float(mf_info.get("mf_ltcg", 0.0)), 2),
         "intraday_pnl": round(eq_s.get("Intraday Gain/Loss", 0.0), 2),
         "fno_pnl": round(der_s.get("Realized Gain/Loss", 0.0), 2),
         "commodity_pnl": round(com_s.get("Realized Gain/Loss", 0.0), 2),
@@ -764,6 +1012,8 @@ def _parse_commodity_portfolio_pdf(path: Path, password: str | None = None) -> d
             client_code = m_cc.group(1).strip() if m_cc else ""
             tables = pg.extract_tables() or []
             pos_count = 0
+            long_pos = 0
+            short_pos = 0
             tot_inv = 0.0
             cur_val = 0.0
             unrel_pnl = 0.0
@@ -777,6 +1027,11 @@ def _parse_commodity_portfolio_pdf(path: Path, password: str | None = None) -> d
                         continue
                     if len(row) >= 9:
                         pos_count += 1
+                        qty = _num(row[1])
+                        if qty < 0:
+                            short_pos += 1
+                        else:
+                            long_pos += 1
                         tot_inv += _num(row[3])
                         cur_val += _num(row[5])
                         unrel_pnl += _num(row[6])
@@ -787,6 +1042,10 @@ def _parse_commodity_portfolio_pdf(path: Path, password: str | None = None) -> d
             "client_code": client_code,
             "summary": {
                 "open_positions": pos_count,
+                "long_positions": long_pos,
+                "short_positions": short_pos,
+                "gross_investment": round(tot_inv, 2),
+                "gross_current_value": round(cur_val, 2),
                 "total_investment": round(tot_inv, 2),
                 "current_value": round(cur_val, 2),
                 "unrealized_pnl": round(unrel_pnl, 2),
@@ -962,31 +1221,110 @@ def _finalize_batch_result(
     warnings: list[str],
     client_code_filter: str = "",
 ) -> dict[str, Any]:
-    """Assemble FY-keyed tax_profiles patches across deduplicated reports."""
+    """Assemble FY-keyed tax_profiles patches, reconciliations, and domain warnings."""
     tax_patches_by_fy: dict[str, dict[str, Any]] = {}
-    for rep in parsed_reports:
-        if rep["kind"] == "tax_report":
-            fy = rep.get("fy") or "unknown"
-            tax_patches_by_fy[fy] = dict(rep["summary"]["tax_profile_patch"])
+    client_codes: set[str] = set()
+    charges_rep: dict[str, Any] | None = None
+    charges_reconciliation: dict[str, Any] | None = None
 
     for rep in parsed_reports:
+        cc = str(rep.get("client_code") or "").strip()
+        if cc:
+            client_codes.add(cc)
+        kind = rep["kind"]
+        if kind == "tax_report":
+            fy = rep.get("fy") or "unknown"
+            tax_patches_by_fy[fy] = dict(rep["summary"]["tax_profile_patch"])
+            for sn, info in (rep["summary"].get("sheets") or {}).items():
+                if info.get("reconciliation_ok") is False:
+                    warnings.append(
+                        f"{rep['filename']} [{sn}]: Realized - Charges vs Net differs by "
+                        f"₹{info.get('reconciliation_diff', 0.0):,.2f}."
+                    )
+                if info.get("label_note"):
+                    warnings.append(f"{rep['filename']} [{sn}]: {info['label_note']}")
+            mf_info = (rep["summary"].get("sheets") or {}).get("MutualFund") or {}
+            if float(mf_info.get("mf_stcg") or 0.0) != 0.0 or float(mf_info.get("mf_ltcg") or 0.0) != 0.0:
+                warnings.append(
+                    f"FY {fy} MF realized gain (ST ₹{mf_info.get('mf_stcg', 0):,.2f} / "
+                    f"LT ₹{mf_info.get('mf_ltcg', 0):,.2f}) maps to mf_stcg/mf_ltcg; "
+                    "move any post-Apr 2023 debt/international MF gains to other_cg_slab."
+                )
+        elif kind == "charges_report":
+            charges_rep = rep
+        elif kind == "equity_transactions":
+            s = rep.get("summary") or {}
+            extras = []
+            if s.get("bonus_count"):
+                extras.append(f"{s['bonus_count']} BONUS")
+            if s.get("split_count"):
+                extras.append(f"{s['split_count']} SPLIT")
+            if s.get("off_market_count"):
+                extras.append(f"{s['off_market_count']} off-market transfer(s)")
+            if extras:
+                warnings.append(
+                    f"{rep['filename']}: Classified {', '.join(extras)} cleanly (not regular BUY/SELL)."
+                )
+
+    # Group DividendReport payouts per Indian FY (Apr-Mar), never dump multi-FY into date_to
+    for rep in parsed_reports:
         if rep["kind"] == "dividend_report":
-            d_to = rep["summary"].get("date_to", "")
-            if d_to and len(d_to) >= 4:
-                yr, mo = int(d_to[:4]), int(d_to[5:7])
-                fy_start = yr if mo >= 4 else yr - 1
-                div_fy = f"{fy_start}-{str(fy_start + 1)[-2:]}"
+            by_fy = rep["summary"].get("by_fy") or {}
+            for div_fy, div_amt in by_fy.items():
                 if div_fy not in tax_patches_by_fy:
                     tax_patches_by_fy[div_fy] = {"fy": div_fy}
-                tax_patches_by_fy[div_fy]["dividend_income"] = rep["summary"]["total_dividend"]
+                tax_patches_by_fy[div_fy]["dividend_income"] = round(float(div_amt), 2)
+
+    # Reconcile Charges_Report against matching FY TaxReport Other Charges (double-count guard)
+    if charges_rep is not None:
+        c_fy = _indian_fy_for_iso_date(str(charges_rep["summary"].get("date_to") or ""))
+        matching_tax = next(
+            (r for r in parsed_reports if r["kind"] == "tax_report" and r.get("fy") == c_fy),
+            None,
+        )
+        if matching_tax is not None:
+            sheets = matching_tax["summary"].get("sheets") or {}
+            tax_other = round(
+                float(sheets.get("Equity", {}).get("other_charges", 0.0))
+                + float(sheets.get("Derivatives", {}).get("other_charges", 0.0)),
+                2,
+            )
+            chg_net = round(float(charges_rep["summary"].get("net_charges", 0.0)), 2)
+            diff = round(chg_net - tax_other, 2)
+            charges_reconciliation = {
+                "fy": c_fy,
+                "charges_report_net": chg_net,
+                "tax_report_other_charges": tax_other,
+                "diff": diff,
+                "ok": abs(diff) <= 1.0,
+            }
+            if abs(diff) <= 1.0:
+                warnings.append(
+                    f"Charges_Report (₹{chg_net:,.2f}) reconciles with FY {c_fy} TaxReport "
+                    "'Other Charges' (already included — not double-counted)."
+                )
+            else:
+                warnings.append(
+                    f"Charges_Report (₹{chg_net:,.2f}) vs FY {c_fy} TaxReport Other Charges "
+                    f"(₹{tax_other:,.2f}) diff=₹{diff:,.2f}."
+                )
+
+    sorted_codes = sorted(client_codes)
+    if len(sorted_codes) > 1:
+        warnings.append(
+            f"Multiple client codes detected in one batch ({', '.join(sorted_codes)}). "
+            "Upload one owner/client code at a time."
+        )
 
     return {
         "folder": source_label,
         "client_code_filter": client_code_filter,
+        "client_codes": sorted_codes,
         "files_scanned": files_scanned,
         "unique_reports": len(parsed_reports),
         "duplicates_skipped": duplicates_skipped,
         "warnings": warnings,
+        "charges_reconciliation": charges_reconciliation,
         "tax_patches_by_fy": tax_patches_by_fy,
         "reports": parsed_reports,
     }
@@ -1179,6 +1517,52 @@ def parse_smart_upload_batch(
     )
 
 
+def _resolve_target_account(
+    owner: str,
+    broker: str,
+    client_code: str,
+    db_path: Path,
+) -> dict[str, Any]:
+    """Reuse an existing owner+broker account instead of spawning a duplicate like '5paisa (1234)'."""
+    from core.db import get_connection, get_or_create_account, list_accounts
+
+    owner_l = owner.strip().lower()
+    broker_l = (broker or "5paisa").strip().lower()
+    code_clean = client_code.strip()
+
+    existing = [
+        a for a in list_accounts(db_path=db_path)
+        if str(a.get("owner") or "").strip().lower() == owner_l
+        and str(a.get("broker") or "").strip().lower() == broker_l
+    ]
+    if code_clean:
+        exact = [a for a in existing if str(a.get("account_code") or "").strip() == code_clean]
+        if exact:
+            return exact[0]
+        # Single existing account with blank account_code (e.g. 'Abhishek - 5paisa') -> reuse & backfill
+        blank = [a for a in existing if not str(a.get("account_code") or "").strip()]
+        if len(existing) == 1 and len(blank) == 1:
+            acct = blank[0]
+            with get_connection(db_path) as conn:
+                conn.execute(
+                    "UPDATE accounts SET account_code = ? WHERE id = ?",
+                    (code_clean, int(acct["id"])),
+                )
+            acct["account_code"] = code_clean
+            return acct
+    elif len(existing) == 1:
+        return existing[0]
+
+    # Default naming matches DB convention: "{Owner} - {Broker}"
+    return get_or_create_account(
+        owner=owner,
+        broker=broker or "5paisa",
+        account_name=None,
+        account_code=code_clean,
+        db_path=db_path,
+    )
+
+
 def apply_smart_upload_batch(
     result: dict[str, Any],
     owner: str,
@@ -1195,10 +1579,12 @@ def apply_smart_upload_batch(
     Never writes raw F&O/Commodity/Charges/Ledger rows into `transactions`.
     """
     from core.db import (
-        get_or_create_account,
+        get_symbol_aliases,
         get_tax_profile,
         init_db,
         insert_transactions,
+        query_holdings,
+        query_mf_holdings,
         rebuild_holdings_from_transactions,
         upsert_holdings,
         upsert_mf_holdings,
@@ -1209,23 +1595,66 @@ def apply_smart_upload_batch(
     from ingestion.fivepaisa import import_fivepaisa_file
 
     init_db(db_path)
-    # Infer client code from parsed reports if not explicitly passed
-    detected_code = client_code.strip()
-    if not detected_code:
-        for rep in result.get("reports") or []:
-            if rep.get("client_code"):
-                detected_code = str(rep["client_code"]).strip()
-                break
 
-    account = get_or_create_account(
-        owner=owner,
-        broker=broker or "5paisa",
-        account_name=f"{broker} ({detected_code})" if detected_code else None,
-        account_code=detected_code,
-        db_path=db_path,
+    # Guard against mixing two different client codes / owners in one batch
+    batch_codes = sorted(
+        {str(r.get("client_code") or "").strip() for r in (result.get("reports") or []) if str(r.get("client_code") or "").strip()}
     )
+    if len(batch_codes) > 1 and not client_code.strip():
+        raise ValueError(
+            f"Multiple client codes found in batch ({', '.join(batch_codes)}). "
+            "Upload one account's files at a time."
+        )
+
+    detected_code = client_code.strip() or (batch_codes[0] if batch_codes else "")
+    account = _resolve_target_account(owner=owner, broker=broker or "5paisa", client_code=detected_code, db_path=db_path)
     acct_id = int(account["id"])
     today_iso = datetime.now().strftime("%Y-%m-%d")
+
+    # Build canonical equity symbol map from existing DB holdings + aliases + current batch portfolio
+    eq_exact_map: dict[str, str] = {}
+    eq_token_entries: list[tuple[list[str], str]] = []
+
+    def _register_eq(name: str, canonical: str) -> None:
+        key = _normalize_company_key(name)
+        toks = _normalize_company_tokens(name)
+        if key and key not in eq_exact_map:
+            eq_exact_map[key] = canonical
+        if toks:
+            eq_token_entries.append((toks, canonical))
+
+    for h in query_holdings(account_id=acct_id, db_path=db_path):
+        sym = str(h.get("symbol") or "").strip().upper()
+        if sym:
+            _register_eq(sym, sym)
+            if h.get("company_name"):
+                _register_eq(str(h["company_name"]), sym)
+    for alias in get_symbol_aliases(db_path=db_path).values():
+        raw_sym = str(alias.get("raw_symbol") or "").strip().upper()
+        if raw_sym and alias.get("company_name"):
+            _register_eq(str(alias["company_name"]), raw_sym)
+    for rep in result.get("reports") or []:
+        if rep["kind"] == "equity_portfolio":
+            for r in rep.get("records") or []:
+                canon = _match_canonical_equity_symbol(r["company_name"], eq_exact_map, eq_token_entries)
+                _register_eq(r["company_name"], canon)
+
+    # Build canonical MF map from existing DB mf_holdings + current batch mf_portfolio
+    mf_exact_map: dict[str, dict[str, str]] = {}
+    default_folio = f"{(broker or '5paisa').lower()}-{detected_code}" if detected_code else f"{(broker or '5paisa').lower()}"
+    for mf in query_mf_holdings(account_id=acct_id, db_path=db_path):
+        s_name = str(mf.get("scheme_name") or "").strip()
+        folio = str(mf.get("folio_number") or "").strip()
+        k = _normalize_mf_key(s_name)
+        if k and k not in mf_exact_map:
+            mf_exact_map[k] = {"folio_number": folio, "scheme_name": s_name}
+    for rep in result.get("reports") or []:
+        if rep["kind"] == "mf_portfolio":
+            for r in rep.get("records") or []:
+                s_name = str(r["scheme_name"]).strip()
+                k = _normalize_mf_key(s_name)
+                if k and k not in mf_exact_map:
+                    mf_exact_map[k] = {"folio_number": default_folio, "scheme_name": s_name}
 
     actions: list[str] = []
     touched_equity_tx = False
@@ -1238,7 +1667,7 @@ def apply_smart_upload_batch(
         if kind == "equity_portfolio" and recs:
             rows = [
                 {
-                    "symbol": r["symbol"],
+                    "symbol": _match_canonical_equity_symbol(r["company_name"], eq_exact_map, eq_token_entries),
                     "company_name": r["company_name"],
                     "exchange": r["exchange"],
                     "asset_type": "EQUITY",
@@ -1260,17 +1689,19 @@ def apply_smart_upload_batch(
             actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} equity holdings")
 
         elif kind == "mf_portfolio" and recs:
-            rows = [
-                {
-                    "folio_number": "",
-                    "scheme_name": r["scheme_name"],
-                    "units": r["units"],
-                    "avg_nav": r["avg_nav"],
-                    "invested_value": r["invested_value"],
-                    "as_of_date": today_iso,
-                }
-                for r in recs
-            ]
+            rows = []
+            for r in recs:
+                matched = _match_existing_mf(r["scheme_name"], mf_exact_map)
+                rows.append(
+                    {
+                        "folio_number": matched["folio_number"] if matched else default_folio,
+                        "scheme_name": matched["scheme_name"] if matched else r["scheme_name"],
+                        "units": r["units"],
+                        "avg_nav": r["avg_nav"],
+                        "invested_value": r["invested_value"],
+                        "as_of_date": today_iso,
+                    }
+                )
             out = upsert_mf_holdings(
                 acct_id,
                 rows,
@@ -1282,20 +1713,27 @@ def apply_smart_upload_batch(
             actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} MF holdings")
 
         elif kind in {"equity_transactions", "mf_transactions", "dividend_report"} and recs:
-            rows = [
-                {
-                    "trade_date": r["trade_date"],
-                    "symbol": r["symbol"],
-                    "exchange": r["exchange"],
-                    "asset_type": r["asset_type"],
-                    "side": r["side"],
-                    "quantity": r["quantity"],
-                    "price": r["price"],
-                    "amount": r["amount"],
-                    "fees": r["fees"],
-                }
-                for r in recs
-            ]
+            rows = []
+            for r in recs:
+                if kind == "mf_transactions":
+                    matched_mf = _match_existing_mf(r["symbol"], mf_exact_map)
+                    canon_sym = matched_mf["scheme_name"] if matched_mf else r["symbol"]
+                else:
+                    canon_sym = _match_canonical_equity_symbol(r["symbol"], eq_exact_map, eq_token_entries)
+                rows.append(
+                    {
+                        "trade_date": r["trade_date"],
+                        "symbol": canon_sym,
+                        "exchange": r["exchange"],
+                        "asset_type": r["asset_type"],
+                        "side": r["side"],
+                        "quantity": r["quantity"],
+                        "price": r["price"],
+                        "amount": r["amount"],
+                        "fees": r["fees"],
+                        "extra_data": r.get("extra_data") or {},
+                    }
+                )
             out = insert_transactions(
                 acct_id,
                 rows,
@@ -1351,8 +1789,8 @@ def apply_smart_upload_batch(
 
     # Merge summary-only tax profiles (preserving manual salary, challans, Meru invoices, etc.)
     tax_keys = (
-        "stcg_equity", "ltcg_equity", "intraday_pnl", "fno_pnl",
-        "commodity_pnl", "fno_comm_charges", "dividend_income", "mf_realized_gain_loss",
+        "stcg_equity", "ltcg_equity", "mf_stcg", "mf_ltcg", "intraday_pnl",
+        "fno_pnl", "commodity_pnl", "fno_comm_charges", "dividend_income", "mf_realized_gain_loss",
     )
     tax_updated_fys: list[str] = []
     for fy, patch in sorted((result.get("tax_patches_by_fy") or {}).items()):

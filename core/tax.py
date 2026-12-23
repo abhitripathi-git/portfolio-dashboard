@@ -38,6 +38,8 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         # 2. Capital Gains (5paisa / MF)
         "stcg_equity": 0.0,
         "ltcg_equity": 0.0,
+        "mf_stcg": 0.0,
+        "mf_ltcg": 0.0,
         "other_cg_slab": 0.0,
         # 3. F&O & Commodity (Meru Capital managed)
         "fno_pnl": 0.0,
@@ -216,8 +218,16 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     other_cg_slab = float(profile.get("other_cg_slab") or 0.0)
 
     # 5. Capital Gains + Loss Set-Off Waterfall
-    stcg_raw = float(profile.get("stcg_equity") or 0.0) - max(0.0, float(profile.get("cf_stcl") or 0.0))
-    ltcg_raw = float(profile.get("ltcg_equity") or 0.0) - max(0.0, float(profile.get("cf_ltcl") or 0.0))
+    stcg_raw = (
+        float(profile.get("stcg_equity") or 0.0)
+        + float(profile.get("mf_stcg") or 0.0)
+        - max(0.0, float(profile.get("cf_stcl") or 0.0))
+    )
+    ltcg_raw = (
+        float(profile.get("ltcg_equity") or 0.0)
+        + float(profile.get("mf_ltcg") or 0.0)
+        - max(0.0, float(profile.get("cf_ltcl") or 0.0))
+    )
 
     # STCL offsets STCG first, then LTCG
     net_stcg = stcg_raw

@@ -60,7 +60,17 @@ def _print_compact_summary(result: dict[str, Any], owner: str) -> None:
             print(f"    Holdings: {s['holdings_count']} | Invested: {_fmt_inr(s['invested_value'])} | Current: {_fmt_inr(s['current_value'])}")
         elif rep["kind"] == "mf_portfolio":
             print(f"    Schemes: {s['scheme_count']} | Invested: {_fmt_inr(s['invested_value'])} | Current: {_fmt_inr(s['current_value'])}")
-        elif rep["kind"] in {"equity_transactions", "mf_transactions"}:
+        elif rep["kind"] == "equity_transactions":
+            extras = []
+            if s.get("bonus_count"):
+                extras.append(f"{s['bonus_count']} BONUS")
+            if s.get("split_count"):
+                extras.append(f"{s['split_count']} SPLIT")
+            if s.get("off_market_count"):
+                extras.append(f"{s['off_market_count']} off-market")
+            tail = f" | {', '.join(extras)}" if extras else ""
+            print(f"    Rows: {s['row_count']} ({s['buy_count']} BUY / {s['sell_count']} SELL{tail}) | {s['date_from']} -> {s['date_to']}")
+        elif rep["kind"] == "mf_transactions":
             print(f"    Rows: {s['row_count']} ({s['buy_count']} BUY / {s['sell_count']} SELL) | {s['date_from']} -> {s['date_to']}")
         elif rep["kind"] == "dividend_report":
             print(
@@ -93,19 +103,20 @@ def _print_compact_summary(result: dict[str, Any], owner: str) -> None:
                     parts.append(f"{seg}({vals['row_count']} rows, Total={_fmt_inr(vals.get('total', 0.0))})")
             print(f"    FY {rep.get('fy', '?')} | " + " | ".join(parts))
         elif rep["kind"] in {"derivatives_tx", "commodity_tx"}:
+            sett = f" ({s.get('settled_count', 0)} settled)" if s.get("settled_count") else ""
             print(
-                f"    Rows: {s['row_count']} | Contracts: {s['unique_contracts']} | {s['date_from']} -> {s['date_to']} | "
-                f"BuyVal: {_fmt_inr(s['buy_value'])} | SellVal: {_fmt_inr(s['sell_value'])} | Tax/Chg: {_fmt_inr(s['total_tax_charges'])}"
+                f"    Rows: {s['row_count']}{sett} | Contracts: {s['unique_contracts']} | {s['date_from']} -> {s['date_to']} | "
+                f"GrossBuyVol: {_fmt_inr(s['buy_value'])} | GrossSellVol: {_fmt_inr(s['sell_value'])} | Tax/Chg: {_fmt_inr(s['total_tax_charges'])}"
             )
         elif rep["kind"] == "fno_portfolio":
             print(
-                f"    Open pos: {s['open_positions']} | Buy: {_fmt_inr(s['buy_value'])} | "
-                f"Sell: {_fmt_inr(s['sell_value'])} | Unrealized: {_fmt_inr(s['unrealized_pnl'])}"
+                f"    Open pos: {s['open_positions']} ({s.get('long_positions', 0)}L/{s.get('short_positions', 0)}S) | "
+                f"GrossBuyExp: {_fmt_inr(s['gross_buy_exposure'])} | GrossSellExp: {_fmt_inr(s['gross_sell_exposure'])} | Unrealized: {_fmt_inr(s['unrealized_pnl'])}"
             )
         elif rep["kind"] == "commodity_portfolio_pdf":
             print(
-                f"    Open pos: {s['open_positions']} | Inv: {_fmt_inr(s['total_investment'])} | "
-                f"Cur: {_fmt_inr(s['current_value'])} | Unrealized: {_fmt_inr(s['unrealized_pnl'])}"
+                f"    Open pos: {s['open_positions']} ({s.get('long_positions', 0)}L/{s.get('short_positions', 0)}S) | "
+                f"GrossExp: {_fmt_inr(s['gross_investment'])} | GrossCur: {_fmt_inr(s['gross_current_value'])} | Unrealized: {_fmt_inr(s['unrealized_pnl'])}"
             )
         elif rep["kind"] == "charges_report":
             cats = ", ".join(f"{k}={_fmt_inr(v)}" for k, v in s["by_category"].items())
