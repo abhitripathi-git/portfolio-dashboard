@@ -146,14 +146,33 @@ html, body, [class*="css"] {
 @media (max-width: 640px) {
     .kpi-grid, .kpi-grid.kpi-cols-4, .kpi-grid.kpi-cols-3, .kpi-grid.kpi-cols-2 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
 }
+/* Symmetrical 50/50 paired card grid — pixel-identical heights & straight vertical seam */
+.card-row-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.85rem;
+    align-items: stretch;
+    margin-bottom: 0.85rem;
+}
+.card-row-2 > .ui-card {
+    margin-bottom: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+}
+@media (max-width: 820px) {
+    .card-row-2 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+}
 /* Unified modern data-first cards, segmented proportion bars & attention strip */
 .ui-card {
     padding: 0.95rem 1.1rem;
     margin-bottom: 0.85rem;
-    border-radius: 14px;
+    border-radius: 12px;
     background: linear-gradient(180deg, rgba(148, 163, 184, 0.075) 0%, rgba(148, 163, 184, 0.025) 100%);
     border: 1px solid rgba(148, 163, 184, 0.22);
-    height: 100%;
+    min-width: 0;
+    overflow: hidden;
 }
 .ui-card-head {
     display: flex;
@@ -161,7 +180,7 @@ html, body, [class*="css"] {
     align-items: baseline;
     justify-content: space-between;
     gap: 0.4rem;
-    margin-bottom: 0.7rem;
+    margin-bottom: 0.72rem;
 }
 .ui-card-title {
     font-size: 0.86rem;
@@ -169,8 +188,8 @@ html, body, [class*="css"] {
     letter-spacing: -0.01em;
 }
 .ui-card-sub {
-    font-size: 0.76rem;
-    opacity: 0.68;
+    font-size: 0.75rem;
+    opacity: 0.66;
 }
 .seg-track {
     display: flex;
@@ -180,9 +199,9 @@ html, body, [class*="css"] {
     overflow: hidden;
     gap: 2px;
     background: rgba(148, 163, 184, 0.14);
-    margin-bottom: 0.75rem;
+    margin-bottom: 0.8rem;
 }
-.seg-fill { height: 100%; border-radius: 3px; }
+.seg-fill { height: 100%; border-radius: 0; }
 .seg-legend {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
@@ -192,14 +211,15 @@ html, body, [class*="css"] {
 .seg-dot { width: 9px; height: 9px; border-radius: 999px; margin-top: 0.28rem; flex-shrink: 0; }
 .seg-leg-lbl { font-size: 0.74rem; font-weight: 620; opacity: 0.78; line-height: 1.25; }
 .seg-leg-val { font-size: 0.80rem; font-weight: 680; font-variant-numeric: tabular-nums; line-height: 1.3; }
-.bd-row { margin-bottom: 0.62rem; }
+.bd-row { margin-bottom: 0.65rem; }
 .bd-row:last-child { margin-bottom: 0.05rem; }
-.bd-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.28rem; flex-wrap: wrap; }
-.bd-name { font-size: 0.83rem; font-weight: 620; }
+.bd-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.28rem; flex-wrap: nowrap; }
+.bd-name { font-size: 0.83rem; font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .bd-cnt { opacity: 0.55; font-size: 0.75rem; font-weight: 500; }
-.bd-nums { display: flex; align-items: center; gap: 0.45rem; font-variant-numeric: tabular-nums; }
-.bd-wt { font-size: 0.75rem; opacity: 0.68; }
-.bd-val { font-size: 0.83rem; font-weight: 680; }
+.bd-nums { display: flex; align-items: center; gap: 0.48rem; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.bd-wt { font-size: 0.75rem; opacity: 0.68; min-width: 38px; text-align: right; }
+.bd-val { font-size: 0.83rem; font-weight: 680; min-width: 68px; text-align: right; }
+.bd-nums .kpi-pill { min-width: 62px; justify-content: center; }
 .bd-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); overflow: hidden; }
 .bd-fill { height: 100%; border-radius: 999px; }
 .attn-strip {

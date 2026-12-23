@@ -14,8 +14,10 @@ from core.analytics import compute_cap_distribution
 from core.db import query_transactions, upsert_cap_allocations
 from core.gemini_chat import load_env_api_key
 from ui.components import (
+    build_breakdown_card_html,
+    build_segmented_bar_html,
     render_attention_strip,
-    render_breakdown_card,
+    render_card_row,
     render_kpi_grid,
     render_segmented_bar,
 )
@@ -106,13 +108,13 @@ def _asset_class_segments(
             else:
                 buckets["Direct Equity & ETFs"] += val
     segs = [
-        {"label": "Direct Equity & ETFs", "value": buckets["Direct Equity & ETFs"], "color": COLOR_PALETTE[0]},
-        {"label": "Mutual Funds", "value": buckets["Mutual Funds"], "color": COLOR_PALETTE[1]},
-        {"label": "SIF (Specialized)", "value": buckets["SIF"], "color": COLOR_PALETTE[2]},
-        {"label": "SGB (Gold)", "value": buckets["SGB (Gold)"], "color": COLOR_PALETTE[3]},
+        {"label": "Direct Equity & ETFs", "value": buckets["Direct Equity & ETFs"], "color": "#3B6FD8"},
+        {"label": "Mutual Funds", "value": buckets["Mutual Funds"], "color": "#2B8A78"},
+        {"label": "SIF (Specialized)", "value": buckets["SIF"], "color": "#6C63AC"},
+        {"label": "SGB (Gold)", "value": buckets["SGB (Gold)"], "color": "#B8860B"},
     ]
     if alt_current > 0:
-        segs.append({"label": "Alt & Fixed Assets", "value": alt_current, "color": COLOR_PALETTE[4]})
+        segs.append({"label": "Alt & Fixed Assets", "value": alt_current, "color": "#C4843D"})
     return segs
 
 
@@ -270,66 +272,66 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
     # 3. Calm Attention / Action Strip
     render_attention_strip(_build_attention_items(holdings, other_rows, cur_total))
 
-    # 4. Modern Proportion Bar for True Asset Allocation + Owner / Top Positions Breakdown
-    col_alloc, col_side = st.columns([1.25, 1.0])
-    with col_alloc:
-        render_segmented_bar(
-            title="Asset Allocation",
-            subtitle="SIF & SGB separated from direct equity",
-            segments=_asset_class_segments(holdings, alt_current=alt_current),
+    # 4. Symmetrical 50/50 Row 1: Asset Allocation + Family Split / Top 5
+    nw_total_val = cur_total + alt_current
+    alloc_html = build_segmented_bar_html(
+        title="Asset Allocation",
+        subtitle=f"Total net worth · {format_inr_compact(nw_total_val)}" if alt_current > 0 else f"Market portfolio · {format_inr_compact(cur_total)}",
+        segments=_asset_class_segments(holdings, alt_current=alt_current),
+    )
+    if selection.owner is None and selection.account_id is None and holdings:
+        side_html = build_breakdown_card_html(
+            title="Family Split by Owner",
+            subtitle=f"Market portfolio · {format_inr_compact(cur_total)}",
+            rows=_group_breakdown_rows(holdings, "owner", "Unknown"),
+            bar_color=COLOR_PALETTE[0],
         )
-    with col_side:
-        if selection.owner is None and selection.account_id is None and holdings:
-            owner_rows = _group_breakdown_rows(holdings, "owner", "Unknown")
-            render_breakdown_card(
-                title="Family Split by Owner",
-                subtitle="Market portfolio",
-                rows=owner_rows,
-                bar_color=COLOR_PALETTE[0],
-            )
-        else:
-            top_rows = [
-                {
-                    "label": str(h.get("symbol")) if h.get("asset_class") == "EQUITY" else str(h.get("scheme_name", ""))[:30],
-                    "current": float(h.get("current_value", 0.0)),
-                    "invested": float(h.get("invested_value", 0.0)),
-                    "weight_pct": float(h.get("weight_pct", 0.0)),
-                    "pnl_pct": float(h.get("unrealized_pnl_pct", 0.0)),
-                }
-                for h in holdings[:5]
-            ]
-            render_breakdown_card(
-                title="Top 5 Positions",
-                subtitle="By current value",
-                rows=top_rows,
-                bar_color=COLOR_PALETTE[0],
-            )
+    else:
+        top_rows = [
+            {
+                "label": str(h.get("symbol")) if h.get("asset_class") == "EQUITY" else str(h.get("scheme_name", ""))[:30],
+                "current": float(h.get("current_value", 0.0)),
+                "invested": float(h.get("invested_value", 0.0)),
+                "weight_pct": float(h.get("weight_pct", 0.0)),
+                "pnl_pct": float(h.get("unrealized_pnl_pct", 0.0)),
+            }
+            for h in holdings[:5]
+        ]
+        side_html = build_breakdown_card_html(
+            title="Top 5 Positions",
+            subtitle=f"Market portfolio · {format_inr_compact(cur_total)}",
+            rows=top_rows,
+            bar_color=COLOR_PALETTE[0],
+        )
+    render_card_row(alloc_html, side_html)
 
-    # 5. Symmetrical Advisory & Geography Breakdown Cards (inline bars replace duplicate chart+table pairs)
+    # 5. Symmetrical 50/50 Row 2: Advisory & Geography Breakdown Cards (aligned vertical seam & heights)
     if holdings:
-        col_adv, col_reg = st.columns(2)
-        with col_adv:
-            render_breakdown_card(
-                title="Advisory Breakdown",
-                subtitle="Invested P&L% & weight",
-                rows=_group_breakdown_rows(holdings, "advisory_source", "Self"),
-                bar_color=COLOR_PALETTE[0],
-            )
-        with col_reg:
-            render_breakdown_card(
-                title="Domestic vs. Foreign",
-                subtitle="Geographic exposure",
-                rows=_group_breakdown_rows(holdings, "region", "India"),
-                bar_color=COLOR_PALETTE[1],
-            )
+        adv_html = build_breakdown_card_html(
+            title="Advisory Breakdown",
+            subtitle="Weight · Value · P&L%",
+            rows=_group_breakdown_rows(holdings, "advisory_source", "Self"),
+            bar_color=COLOR_PALETTE[0],
+        )
+        reg_html = build_breakdown_card_html(
+            title="Domestic vs. Foreign",
+            subtitle="Geographic exposure",
+            rows=_group_breakdown_rows(holdings, "region", "India"),
+            bar_color=COLOR_PALETTE[1],
+        )
+        render_card_row(adv_html, reg_html)
 
     # 6. Unified Responsive Market-Cap Distribution Bar
     if holdings:
         @st.fragment
         def _render_cap_distribution_fragment() -> None:
-            c_cap_hdr, c_cap_seg, c_cap_btn = st.columns([2.2, 1.4, 1.1], vertical_alignment="bottom")
+            c_cap_hdr, c_cap_seg, c_cap_btn = st.columns([2.2, 1.4, 1.1], vertical_alignment="center")
             with c_cap_hdr:
-                st.markdown("##### Market-Cap Distribution")
+                st.markdown(
+                    '<div style="font-size:1.06rem;font-weight:720;letter-spacing:-0.015em;margin:0;padding:0;">'
+                    'Market-Cap Distribution</div>',
+                    unsafe_allow_html=True,
+                )
             with c_cap_seg:
                 adv_choices = sorted({str(h.get("advisory_source") or "Self").strip() for h in holdings})
                 seg_options = ["All Combined", "India Equities", "Equities Only", "Mutual Funds Only"] + adv_choices

@@ -10,7 +10,13 @@ import pandas as pd
 import streamlit as st
 
 from core.db import save_other_assets
-from ui.components import render_attention_strip, render_breakdown_card, render_kpi_grid, render_segmented_bar
+from ui.components import (
+    build_breakdown_card_html,
+    build_segmented_bar_html,
+    render_attention_strip,
+    render_card_row,
+    render_kpi_grid,
+)
 from ui.data_service import get_cached_tab_metadata, get_data_version, invalidate_all_caches
 from ui.formatters import (
     COLOR_PALETTE,
@@ -108,46 +114,44 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
             [{"tone": "warn", "text": f"Stale valuations (>6m): {', '.join(stale_names[:3])}" + (f" +{len(stale_names) - 3} more" if len(stale_names) > 3 else "")}]
         )
 
-    # Clean Net Worth Composition Bar + Category Breakdown Card (replaces cramped donut)
+    # Clean symmetrical 50/50 Net Worth Composition Bar + Category Breakdown Card
     if alt_current > 0 and total_net_worth > 0:
-        c_chart, c_cat = st.columns([1.2, 1.0])
-        with c_chart:
-            render_segmented_bar(
-                title="Total Net Worth Composition",
-                subtitle=f"{format_inr_compact(total_net_worth)} combined",
-                segments=[
-                    {"label": "Direct Equity & ETFs", "value": eq_val, "color": COLOR_PALETTE[0]},
-                    {"label": "Mutual Funds", "value": mf_val, "color": COLOR_PALETTE[1]},
-                    {"label": "Retirement & PPF", "value": ret_val, "color": COLOR_PALETTE[2]},
-                    {"label": "Real Estate & Land", "value": re_val, "color": COLOR_PALETTE[3]},
-                    {"label": "Fixed / Other", "value": other_cat_val, "color": COLOR_PALETTE[4]},
-                ],
-            )
-        with c_cat:
-            cat_groups: dict[str, dict[str, float]] = {}
-            for r in other_rows:
-                cat = str(r.get("category") or "Other")
-                grp = cat_groups.setdefault(cat, {"count": 0.0, "invested": 0.0, "current": 0.0})
-                grp["count"] += 1
-                grp["invested"] += float(r.get("invested_value") or 0.0)
-                grp["current"] += float(r.get("current_value") or 0.0)
-            cat_rows = [
-                {
-                    "label": k,
-                    "count": int(v["count"]),
-                    "invested": v["invested"],
-                    "current": v["current"],
-                    "weight_pct": (v["current"] / alt_current * 100.0) if alt_current > 0 else 0.0,
-                    "pnl_pct": ((v["current"] - v["invested"]) / v["invested"] * 100.0) if v["invested"] > 0 else None,
-                }
-                for k, v in sorted(cat_groups.items(), key=lambda x: x[1]["current"], reverse=True)
-            ]
-            render_breakdown_card(
-                title="Alt Asset Categories",
-                subtitle="Share of alt bucket",
-                rows=cat_rows,
-                bar_color=COLOR_PALETTE[2],
-            )
+        nw_html = build_segmented_bar_html(
+            title="Total Net Worth Composition",
+            subtitle=f"{format_inr_compact(total_net_worth)} combined",
+            segments=[
+                {"label": "Direct Equity & ETFs", "value": eq_val, "color": "#3B6FD8"},
+                {"label": "Mutual Funds", "value": mf_val, "color": "#2B8A78"},
+                {"label": "Retirement & PPF", "value": ret_val, "color": "#C4843D"},
+                {"label": "Real Estate & Land", "value": re_val, "color": "#6C63AC"},
+                {"label": "Fixed / Other", "value": other_cat_val, "color": "#94A3B8"},
+            ],
+        )
+        cat_groups: dict[str, dict[str, float]] = {}
+        for r in other_rows:
+            cat = str(r.get("category") or "Other")
+            grp = cat_groups.setdefault(cat, {"count": 0.0, "invested": 0.0, "current": 0.0})
+            grp["count"] += 1
+            grp["invested"] += float(r.get("invested_value") or 0.0)
+            grp["current"] += float(r.get("current_value") or 0.0)
+        cat_rows = [
+            {
+                "label": k,
+                "count": int(v["count"]),
+                "invested": v["invested"],
+                "current": v["current"],
+                "weight_pct": (v["current"] / alt_current * 100.0) if alt_current > 0 else 0.0,
+                "pnl_pct": ((v["current"] - v["invested"]) / v["invested"] * 100.0) if v["invested"] > 0 else None,
+            }
+            for k, v in sorted(cat_groups.items(), key=lambda x: x[1]["current"], reverse=True)
+        ]
+        cat_html = build_breakdown_card_html(
+            title="Alt Asset Categories",
+            subtitle=f"Share of alt bucket · {format_inr_compact(alt_current)}",
+            rows=cat_rows,
+            bar_color="#C4843D",
+        )
+        render_card_row(nw_html, cat_html)
 
     @st.fragment
     def _render_alt_assets_editor() -> None:

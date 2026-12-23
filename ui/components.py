@@ -7,14 +7,11 @@ from typing import Any, Sequence
 
 import streamlit as st
 
-from ui.formatters import COLOR_PALETTE, format_inr, format_inr_compact
+from ui.formatters import COLOR_PALETTE, format_inr_compact
 
 
 def render_kpi_grid(cards: Sequence[dict[str, Any]], cols: int = 5) -> None:
-    """Render a symmetrical, responsive KPI card grid with uniform heights & Privacy Mode support.
-
-    Each card dict accepts: `label`, `value`, `sub` (optional), `tone` ('pos'|'neg'|'neu'|'warn').
-    """
+    """Render a symmetrical, responsive KPI card grid with uniform heights & Privacy Mode support."""
     if not cards:
         return
     cls_cols = f"kpi-grid kpi-cols-{max(2, min(5, int(cols)))}"
@@ -40,27 +37,21 @@ def render_kpi_grid(cards: Sequence[dict[str, Any]], cols: int = 5) -> None:
     st.markdown("".join(parts), unsafe_allow_html=True)
 
 
-def render_segmented_bar(
+def build_segmented_bar_html(
     title: str,
     segments: Sequence[dict[str, Any]],
     subtitle: str = "",
     empty_text: str = "No positive values to display.",
-) -> None:
-    """Render a crisp horizontal proportional bar with aligned legend & ₹ values beneath.
-
-    Each segment dict accepts: `label`, `value` (numeric), `color` (optional hex).
-    Replaces cramped donut charts and duplicate bar+table pairs.
-    """
+) -> str:
+    """Build HTML for a crisp horizontal proportional bar with flat internal joins & aligned legend."""
     positive = [s for s in segments if float(s.get("value") or 0.0) > 0]
     total = sum(float(s["value"]) for s in positive)
     hdr_sub = f'<span class="ui-card-sub">{html.escape(subtitle)}</span>' if subtitle else ""
     if not positive or total <= 0:
-        st.markdown(
+        return (
             f'<div class="ui-card"><div class="ui-card-head"><span class="ui-card-title">{html.escape(title)}</span>{hdr_sub}</div>'
-            f'<div class="ui-card-sub">{html.escape(empty_text)}</div></div>',
-            unsafe_allow_html=True,
+            f'<div class="ui-card-sub">{html.escape(empty_text)}</div></div>'
         )
-        return
 
     bar_parts = []
     leg_parts = []
@@ -83,34 +74,41 @@ def render_segmented_bar(
             "</div>"
         )
 
-    st.markdown(
+    return (
         '<div class="ui-card">'
         f'<div class="ui-card-head"><span class="ui-card-title">{html.escape(title)}</span>{hdr_sub}</div>'
         f'<div class="seg-track">{"".join(bar_parts)}</div>'
         f'<div class="seg-legend">{"".join(leg_parts)}</div>'
-        "</div>",
+        "</div>"
+    )
+
+
+def render_segmented_bar(
+    title: str,
+    segments: Sequence[dict[str, Any]],
+    subtitle: str = "",
+    empty_text: str = "No positive values to display.",
+) -> None:
+    """Render a standalone horizontal proportional bar card."""
+    st.markdown(
+        build_segmented_bar_html(title=title, segments=segments, subtitle=subtitle, empty_text=empty_text),
         unsafe_allow_html=True,
     )
 
 
-def render_breakdown_card(
+def build_breakdown_card_html(
     title: str,
     rows: Sequence[dict[str, Any]],
     subtitle: str = "",
     bar_color: str = "#3B6FD8",
-) -> None:
-    """Render compact aligned rows with inline proportional fill bars + P&L (replaces bar+table duplication).
-
-    Each row dict accepts: `label`, `count` (optional int), `current`, `invested` (optional), `weight_pct`, `pnl_pct` (optional).
-    """
+) -> str:
+    """Build HTML for compact aligned rows with inline fill bars & locked vertical P&L columns."""
     hdr_sub = f'<span class="ui-card-sub">{html.escape(subtitle)}</span>' if subtitle else ""
     if not rows:
-        st.markdown(
+        return (
             f'<div class="ui-card"><div class="ui-card-head"><span class="ui-card-title">{html.escape(title)}</span>{hdr_sub}</div>'
-            '<div class="ui-card-sub">No data in current scope.</div></div>',
-            unsafe_allow_html=True,
+            '<div class="ui-card-sub">No data in current scope.</div></div>'
         )
-        return
 
     body_parts = []
     for r in rows:
@@ -126,6 +124,7 @@ def render_breakdown_card(
             pnl_html = f'<span class="kpi-pill {tone} privacy-blur">{float(pnl_pct):+.1f}%</span>'
         else:
             pnl_html = ""
+        fill_style = f"width:{wt:.2f}%;background:{bar_color};" + ("min-width:6px;" if wt > 0 else "")
         body_parts.append(
             '<div class="bd-row">'
             '<div class="bd-top">'
@@ -133,24 +132,38 @@ def render_breakdown_card(
             f'<div class="bd-nums"><span class="bd-wt">{wt:.1f}%</span>'
             f'<span class="bd-val privacy-blur">{cur_txt}</span>{pnl_html}</div>'
             "</div>"
-            f'<div class="bd-track"><div class="bd-fill" style="width:{wt:.2f}%;background:{bar_color};"></div></div>'
+            f'<div class="bd-track"><div class="bd-fill" style="{fill_style}"></div></div>'
             "</div>"
         )
 
-    st.markdown(
+    return (
         '<div class="ui-card">'
         f'<div class="ui-card-head"><span class="ui-card-title">{html.escape(title)}</span>{hdr_sub}</div>'
         f'{"".join(body_parts)}'
-        "</div>",
+        "</div>"
+    )
+
+
+def render_breakdown_card(
+    title: str,
+    rows: Sequence[dict[str, Any]],
+    subtitle: str = "",
+    bar_color: str = "#3B6FD8",
+) -> None:
+    """Render a standalone breakdown card."""
+    st.markdown(
+        build_breakdown_card_html(title=title, rows=rows, subtitle=subtitle, bar_color=bar_color),
         unsafe_allow_html=True,
     )
 
 
-def render_attention_strip(items: Sequence[dict[str, str]]) -> None:
-    """Render a calm, scannable action strip highlighting only items requiring attention.
+def render_card_row(left_html: str, right_html: str) -> None:
+    """Render two cards inside one shared CSS Grid so heights & 50/50 center seam stay pixel-exact."""
+    st.markdown(f'<div class="card-row-2">{left_html}{right_html}</div>', unsafe_allow_html=True)
 
-    Each item dict accepts: `tone` ('warn'|'info'|'ok'), `text`.
-    """
+
+def render_attention_strip(items: Sequence[dict[str, str]]) -> None:
+    """Render a calm, scannable action strip highlighting only items requiring attention."""
     if not items:
         return
     pills = []

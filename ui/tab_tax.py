@@ -156,79 +156,82 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     # 3. Statement Uploads (5paisa Tax P&L, AIS PDF & HDFC Bank Statement)
     u1, u2, u3 = st.columns(3)
     with u1:
-        st.markdown("#### 5paisa Tax P&L")
-        fp_file = st.file_uploader(
-            "5paisa Tax P&L (.xlsx / .xls / .csv)",
-            type=["xlsx", "xls", "csv"],
-            key=f"tax_5p_up_{tax_owner}_{tax_fy}",
-        )
-        if fp_file is not None and st.button("Apply 5paisa Tax P&L", key=f"tax_5p_btn_{tax_owner}_{tax_fy}"):
-            parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name)
-            det_fy = parsed.get("detected_fy") or ""
-            if det_fy and det_fy != tax_fy:
-                st.warning(f"Heads up: file looks like FY `{det_fy}` while `{tax_fy}` is selected — verify before relying on numbers.")
-            profile["stcg_equity"] = round(parsed["stcg_equity"] + non_5p["stcg"], 2)
-            profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
-            profile["fno_pnl"] = parsed["fno_pnl"]
-            profile["commodity_pnl"] = parsed["commodity_pnl"]
-            profile["intraday_pnl"] = parsed["intraday_pnl"]
-            profile["fno_comm_charges"] = parsed["fno_comm_charges"]
-            if parsed["dividend_found"] > 0 and profile.get("dividend_income", 0.0) == 0.0:
-                profile["dividend_income"] = parsed["dividend_found"]
-            profile["last_5paisa_file"] = fp_file.name
-            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-            st.success(f"Applied 5paisa Tax P&L ({fp_file.name}): " + "; ".join(parsed["notes"]))
-            st.rerun()
-        if non_5p["stcg"] or non_5p["ltcg"]:
-            syms = ", ".join(non_5p["symbols"].keys())
-            st.caption(f"Auto-includes non-5paisa CG ({syms}): STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
-        elif profile.get("last_5paisa_file"):
-            st.caption(f"Last: `{profile['last_5paisa_file']}`")
+        with st.container(border=True):
+            st.markdown("##### 5paisa Tax P&L")
+            fp_file = st.file_uploader(
+                "5paisa Tax P&L (.xlsx / .xls / .csv)",
+                type=["xlsx", "xls", "csv"],
+                key=f"tax_5p_up_{tax_owner}_{tax_fy}",
+            )
+            if fp_file is not None and st.button("Apply 5paisa Tax P&L", key=f"tax_5p_btn_{tax_owner}_{tax_fy}", width="stretch"):
+                parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name)
+                det_fy = parsed.get("detected_fy") or ""
+                if det_fy and det_fy != tax_fy:
+                    st.warning(f"Heads up: file looks like FY `{det_fy}` while `{tax_fy}` is selected — verify before relying on numbers.")
+                profile["stcg_equity"] = round(parsed["stcg_equity"] + non_5p["stcg"], 2)
+                profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
+                profile["fno_pnl"] = parsed["fno_pnl"]
+                profile["commodity_pnl"] = parsed["commodity_pnl"]
+                profile["intraday_pnl"] = parsed["intraday_pnl"]
+                profile["fno_comm_charges"] = parsed["fno_comm_charges"]
+                if parsed["dividend_found"] > 0 and profile.get("dividend_income", 0.0) == 0.0:
+                    profile["dividend_income"] = parsed["dividend_found"]
+                profile["last_5paisa_file"] = fp_file.name
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.success(f"Applied 5paisa Tax P&L ({fp_file.name}): " + "; ".join(parsed["notes"]))
+                st.rerun()
+            if non_5p["stcg"] or non_5p["ltcg"]:
+                syms = ", ".join(non_5p["symbols"].keys())
+                st.caption(f"Auto-includes non-5paisa CG ({syms}): STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
+            elif profile.get("last_5paisa_file"):
+                st.caption(f"Last: `{profile['last_5paisa_file']}`")
 
     with u2:
-        st.markdown("#### Income Tax AIS / Form 26AS PDF")
-        ais_file = st.file_uploader(
-            "AIS (Form 168) or Form 26AS PDF",
-            type=["pdf"],
-            key=f"tax_ais_up_{tax_owner}_{tax_fy}",
-        )
-        ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
-        if ais_file is not None:
-            if st.button("Scan & Preview AIS / 26AS", key=f"tax_ais_scan_{tax_owner}_{tax_fy}"):
-                try:
-                    ais = parse_ais_or_26as_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
-                    st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
-                except Exception as exc:
-                    st.error(f"Could not parse PDF (check password): {exc}")
-            if isinstance(st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}"), dict):
-                st.caption("Preview ready below — review & confirm safe-merge.")
+        with st.container(border=True):
+            st.markdown("##### AIS / Form 26AS PDF")
+            ais_file = st.file_uploader(
+                "AIS (Form 168) or Form 26AS PDF",
+                type=["pdf"],
+                key=f"tax_ais_up_{tax_owner}_{tax_fy}",
+            )
+            ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
+            if ais_file is not None:
+                if st.button("Scan & Preview AIS / 26AS", key=f"tax_ais_scan_{tax_owner}_{tax_fy}", width="stretch"):
+                    try:
+                        ais = parse_ais_or_26as_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
+                        st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
+                    except Exception as exc:
+                        st.error(f"Could not parse PDF (check password): {exc}")
+                if isinstance(st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}"), dict):
+                    st.caption("Preview ready below — review & confirm safe-merge.")
 
     with u3:
-        st.markdown("#### HDFC Bank Statement")
-        bk_file = st.file_uploader(
-            "HDFC Statement (.csv / .xls / .xlsx)",
-            type=["csv", "xls", "xlsx"],
-            key=f"tax_bk_up_{tax_owner}_{tax_fy}",
-        )
-        if bk_file is not None:
-            scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name)
-            st.info(
-                f"Scanned **{scan['scanned_rows']}** rows → "
-                f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
+        with st.container(border=True):
+            st.markdown("##### HDFC Bank Statement")
+            bk_file = st.file_uploader(
+                "HDFC Statement (.csv / .xls / .xlsx)",
+                type=["csv", "xls", "xlsx"],
+                key=f"tax_bk_up_{tax_owner}_{tax_fy}",
             )
-            if scan["matched_rows"]:
-                with st.expander("Preview Matched Rows", expanded=False):
-                    st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
-            if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}"):
-                if scan["dividend_total"] > 0.0:
-                    profile["dividend_income"] = max(float(profile.get("dividend_income") or 0.0), scan["dividend_total"])
-                profile["bank_interest"] = scan["interest_total"]
-                profile["last_bank_file"] = bk_file.name
-                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
-                st.rerun()
-        elif profile.get("last_bank_file"):
-            st.caption(f"Last: `{profile['last_bank_file']}`")
+            if bk_file is not None:
+                scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name)
+                st.info(
+                    f"Scanned **{scan['scanned_rows']}** rows → "
+                    f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
+                )
+                if scan["matched_rows"]:
+                    with st.expander("Preview Matched Rows", expanded=False):
+                        st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
+                if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}", width="stretch"):
+                    if scan["dividend_total"] > 0.0:
+                        profile["dividend_income"] = max(float(profile.get("dividend_income") or 0.0), scan["dividend_total"])
+                    profile["bank_interest"] = scan["interest_total"]
+                    profile["last_bank_file"] = bk_file.name
+                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                    st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
+                    st.rerun()
+            elif profile.get("last_bank_file"):
+                st.caption(f"Last: `{profile['last_bank_file']}`")
 
     # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
     ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
