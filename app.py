@@ -148,11 +148,11 @@ def main() -> None:
         ("overview", ":material/dashboard: Overview"),
         ("benchmarks", ":material/monitoring: Benchmarks"),
         ("holdings", ":material/account_balance_wallet: Holdings"),
-        ("stewardship", ":material/psychology: MF Intelligence"),
+        ("stewardship", ":material/psychology: MF Intel"),
         ("alt_assets", ":material/account_balance: Alt Assets"),
-        ("tax", ":material/receipt_long: Tax & Advance Tax"),
-        ("upload", ":material/upload_file: Upload & Data"),
-        ("gemini", ":material/auto_awesome: Ask Gemini"),
+        ("tax", ":material/receipt_long: Tax"),
+        ("upload", ":material/upload_file: Data"),
+        ("gemini", ":material/auto_awesome: Gemini"),
     ]
     nav_labels = dict(nav_items)
     nav_keys = [k for k, _ in nav_items]
@@ -172,7 +172,7 @@ def main() -> None:
     active_tab = st.session_state["active_nav_tab"]
 
     if not is_live_refreshing or active_tab == "benchmarks":
-        trigger_background_warmup(selection.owner, selection.db_path, get_data_version())
+        trigger_background_warmup(selection.owner, selection.db_path, get_data_version(selection.db_path))
 
     if active_tab == "overview":
         render_overview_tab(snapshot, selection)
@@ -196,7 +196,7 @@ def main() -> None:
         if _ready_fn is not None:
             @st.fragment(run_every="0.5s")
             def _poll_live_snapshot() -> None:
-                if _ready_fn(selection.owner, selection.db_path, get_data_version()):
+                if _ready_fn(selection.owner, selection.db_path, get_data_version(selection.db_path)):
                     st.rerun(scope="app")
 
             _poll_live_snapshot()

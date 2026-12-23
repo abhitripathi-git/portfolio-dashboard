@@ -71,11 +71,13 @@ html, body, [class*="css"] {
     opacity: 0.72;
 }
 [data-testid="stMetricValue"] {
-    font-size: clamp(1.12rem, 1.45vw, 1.44rem);
+    font-size: clamp(1.06rem, 1.38vw, 1.38rem);
     font-weight: 750;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.18;
 }
 /* Hero header bar */
 .hero-header {
@@ -127,19 +129,109 @@ html, body, [class*="css"] {
     color: #16805C;
     border: 1px solid rgba(22, 128, 92, 0.24);
 }
-/* Symmetrical 5-card KPI Grid on Overview */
+/* Symmetrical responsive KPI Grid */
 .kpi-grid {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 0.85rem;
-    margin-bottom: 1.25rem;
+    gap: 0.78rem;
+    margin-bottom: 0.95rem;
     align-items: stretch;
 }
+.kpi-grid.kpi-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpi-grid.kpi-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kpi-grid.kpi-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 1180px) {
-    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .kpi-grid, .kpi-grid.kpi-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 720px) {
-    .kpi-grid { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+@media (max-width: 640px) {
+    .kpi-grid, .kpi-grid.kpi-cols-4, .kpi-grid.kpi-cols-3, .kpi-grid.kpi-cols-2 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+}
+/* Unified modern data-first cards, segmented proportion bars & attention strip */
+.ui-card {
+    padding: 0.95rem 1.1rem;
+    margin-bottom: 0.85rem;
+    border-radius: 14px;
+    background: linear-gradient(180deg, rgba(148, 163, 184, 0.075) 0%, rgba(148, 163, 184, 0.025) 100%);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    height: 100%;
+}
+.ui-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.4rem;
+    margin-bottom: 0.7rem;
+}
+.ui-card-title {
+    font-size: 0.86rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+}
+.ui-card-sub {
+    font-size: 0.76rem;
+    opacity: 0.68;
+}
+.seg-track {
+    display: flex;
+    width: 100%;
+    height: 13px;
+    border-radius: 999px;
+    overflow: hidden;
+    gap: 2px;
+    background: rgba(148, 163, 184, 0.14);
+    margin-bottom: 0.75rem;
+}
+.seg-fill { height: 100%; border-radius: 3px; }
+.seg-legend {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+    gap: 0.55rem 0.85rem;
+}
+.seg-leg-item { display: flex; align-items: flex-start; gap: 0.45rem; }
+.seg-dot { width: 9px; height: 9px; border-radius: 999px; margin-top: 0.28rem; flex-shrink: 0; }
+.seg-leg-lbl { font-size: 0.74rem; font-weight: 620; opacity: 0.78; line-height: 1.25; }
+.seg-leg-val { font-size: 0.80rem; font-weight: 680; font-variant-numeric: tabular-nums; line-height: 1.3; }
+.bd-row { margin-bottom: 0.62rem; }
+.bd-row:last-child { margin-bottom: 0.05rem; }
+.bd-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.28rem; flex-wrap: wrap; }
+.bd-name { font-size: 0.83rem; font-weight: 620; }
+.bd-cnt { opacity: 0.55; font-size: 0.75rem; font-weight: 500; }
+.bd-nums { display: flex; align-items: center; gap: 0.45rem; font-variant-numeric: tabular-nums; }
+.bd-wt { font-size: 0.75rem; opacity: 0.68; }
+.bd-val { font-size: 0.83rem; font-weight: 680; }
+.bd-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); overflow: hidden; }
+.bd-fill { height: 100%; border-radius: 999px; }
+.attn-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin: 0 0 0.9rem 0;
+}
+.attn-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.3rem 0.72rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
+.attn-pill.warn { background: rgba(196, 132, 61, 0.14); color: #B0722C; border: 1px solid rgba(196, 132, 61, 0.30); }
+.attn-pill.info { background: rgba(59, 111, 216, 0.11); color: #3B6FD8; border: 1px solid rgba(59, 111, 216, 0.25); }
+.attn-pill.ok { background: rgba(22, 128, 92, 0.11); color: #16805C; border: 1px solid rgba(22, 128, 92, 0.25); }
+.nw-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    padding: 0.62rem 1.05rem;
+    margin: 0 0 0.9rem 0;
+    border-radius: 12px;
+    background: rgba(148, 163, 184, 0.065);
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    font-size: 0.84rem;
 }
 .kpi-card {
     display: flex;
@@ -281,21 +373,23 @@ html, body, [class*="css"] {
 [data-testid="stSegmentedControl"] > div {
     width: 100%;
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-    padding: 0.32rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 0.28rem;
+    padding: 0.28rem;
     background: rgba(148, 163, 184, 0.07);
     border: 1px solid rgba(148, 163, 184, 0.18);
-    border-radius: 13px;
+    border-radius: 12px;
 }
 [data-testid="stSegmentedControl"] button {
     flex: 1 1 0;
     min-width: max-content;
     justify-content: center;
-    border-radius: 9px !important;
+    border-radius: 8px !important;
     font-weight: 600 !important;
-    font-size: 0.87rem !important;
-    padding: 0.5rem 0.95rem !important;
+    font-size: 0.83rem !important;
+    padding: 0.44rem 0.68rem !important;
+    white-space: nowrap !important;
 }
 /* Rounded DataFrames, Expanders, Inputs, Buttons, ChatInput & Sidebar */
 [data-testid="stDataFrame"] {
@@ -367,7 +461,7 @@ html, body, [class*="css"] {
 
 
 def inject_privacy_mask_css(enabled: bool) -> None:
-    """When enabled, blur monetary metrics, hero figures, and table cells for safe screenshots."""
+    """When enabled, blur ALL monetary figures (native metrics, custom KPI cards, bars & tables)."""
     if not enabled:
         return
     st.markdown(
@@ -375,15 +469,29 @@ def inject_privacy_mask_css(enabled: bool) -> None:
 [data-testid="stMetricValue"],
 [data-testid="stMetricDelta"],
 [data-testid="stDataFrame"],
+.privacy-blur,
+.kpi-value,
+.kpi-pill,
+.seg-leg-val,
+.bd-val,
+.nw-value,
 .hero-sub,
-.tech-tile-val {
+.tech-tile-val,
+.tech-tile-sub {
     filter: blur(8px);
     user-select: none;
     transition: filter 0.18s ease;
 }
 [data-testid="stMetricValue"]:hover,
 [data-testid="stMetricDelta"]:hover,
-[data-testid="stDataFrame"]:hover {
+[data-testid="stDataFrame"]:hover,
+.privacy-blur:hover,
+.kpi-value:hover,
+.kpi-pill:hover,
+.seg-leg-val:hover,
+.bd-val:hover,
+.nw-value:hover,
+.tech-tile-val:hover {
     filter: blur(0px);
 }
 </style>""",

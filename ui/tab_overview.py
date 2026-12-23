@@ -1,19 +1,24 @@
-"""Overview tab: symmetrical KPI grid, allocation visuals, advisory & geography breakdowns, and tech status."""
+"""Overview tab: clean, modern data-first wealth summary with minimal chart clutter."""
 
 from __future__ import annotations
 
+from datetime import date
 import html
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 from core.analytics import compute_cap_distribution
 from core.db import query_transactions, upsert_cap_allocations
 from core.gemini_chat import load_env_api_key
+from ui.components import (
+    render_attention_strip,
+    render_breakdown_card,
+    render_kpi_grid,
+    render_segmented_bar,
+)
 from ui.data_service import (
     get_cached_tab_metadata,
     get_cap_split_status,
@@ -25,7 +30,6 @@ from ui.formatters import (
     format_inr,
     format_inr_compact,
     format_pct,
-    style_plotly_fig,
 )
 from ui.sidebar import SidebarSelection
 
@@ -39,14 +43,14 @@ def render_empty_onboarding(selection: SidebarSelection) -> None:
     with col1:
         st.markdown(
             "#### 1. Upload Broker & CAS Files\n"
-            "Go to **Upload & Refresh** to import:\n"
+            "Go to **Data** to import:\n"
             "- **5paisa** tradebook or holdings (`.csv`, `.xlsx`, `.pdf`)\n"
             "- **CAMS / KFintech CAS** statement (`.pdf`, `.xlsx`, `.csv`)"
         )
     with col2:
         st.markdown(
             "#### 2. Quick Monthly Delta\n"
-            "Paste one-line trades in **Upload & Refresh**:\n"
+            "Paste one-line trades in **Data**:\n"
             "```text\n"
             "2026-11-20 BUY RELIANCE 10 @ 2950\n"
             "2026-11-21 SELL TCS 5 @ 4100\n"
@@ -54,52 +58,124 @@ def render_empty_onboarding(selection: SidebarSelection) -> None:
         )
 
 
-def _kpi_card_html(label: str, value: str, sub_text: str, tone: str = "neu") -> str:
-    return (
-        '<div class="kpi-card">'
-        f'<div class="kpi-label">{html.escape(label)}</div>'
-        f'<div class="kpi-value">{html.escape(value)}</div>'
-        f'<div class="kpi-sub"><span class="kpi-pill {tone}">{html.escape(sub_text)}</span></div>'
-        '</div>'
-    )
-
-
-def _build_group_summary_df(
+def _group_breakdown_rows(
     holdings: list[dict[str, Any]],
     field: str,
     default_val: str,
-) -> pd.DataFrame:
+) -> list[dict[str, Any]]:
     groups: dict[str, dict[str, float]] = {}
     total_curr = sum(float(h.get("current_value", 0.0)) for h in holdings)
     for h in holdings:
         key_val = str(h.get(field) or default_val).strip() or default_val
-        grp = groups.setdefault(key_val, {"Positions": 0, "Invested": 0.0, "Current Value": 0.0})
-        grp["Positions"] += 1
-        grp["Invested"] += float(h.get("invested_value", 0.0))
-        grp["Current Value"] += float(h.get("current_value", 0.0))
-    rows = []
-    for label, vals in sorted(groups.items(), key=lambda x: x[1]["Current Value"], reverse=True):
-        inv, cur = vals["Invested"], vals["Current Value"]
-        pnl = cur - inv
+        grp = groups.setdefault(key_val, {"count": 0.0, "invested": 0.0, "current": 0.0})
+        grp["count"] += 1
+        grp["invested"] += float(h.get("invested_value", 0.0))
+        grp["current"] += float(h.get("current_value", 0.0))
+    rows: list[dict[str, Any]] = []
+    for label, vals in sorted(groups.items(), key=lambda x: x[1]["current"], reverse=True):
+        inv, cur = vals["invested"], vals["current"]
         rows.append(
             {
-                field: label,
-                "positions": int(vals["Positions"]),
-                "invested_value": round(inv, 2),
-                "current_value": round(cur, 2),
-                "unrealized_pnl": round(pnl, 2),
-                "unrealized_pnl_pct": round((pnl / inv * 100.0) if inv > 0 else 0.0, 2),
-                "weight_pct": round((cur / total_curr * 100.0) if total_curr > 0 else 0.0, 2),
+                "label": label,
+                "count": int(vals["count"]),
+                "invested": inv,
+                "current": cur,
+                "weight_pct": (cur / total_curr * 100.0) if total_curr > 0 else 0.0,
+                "pnl_pct": ((cur - inv) / inv * 100.0) if inv > 0 else None,
             }
         )
-    return pd.DataFrame(rows)
+    return rows
+
+
+def _asset_class_segments(
+    holdings: list[dict[str, Any]],
+    alt_current: float,
+) -> list[dict[str, Any]]:
+    """Split SIF and SGB out from pure Direct Equity so reported equity beta stays accurate."""
+    buckets = {"Direct Equity & ETFs": 0.0, "Mutual Funds": 0.0, "SIF": 0.0, "SGB (Gold)": 0.0}
+    for h in holdings:
+        val = max(0.0, float(h.get("current_value", 0.0)))
+        if h.get("asset_class") == "MF":
+            buckets["Mutual Funds"] += val
+        else:
+            atype = str(h.get("asset_type") or "EQUITY").upper()
+            if atype == "SIF":
+                buckets["SIF"] += val
+            elif atype == "SGB":
+                buckets["SGB (Gold)"] += val
+            else:
+                buckets["Direct Equity & ETFs"] += val
+    segs = [
+        {"label": "Direct Equity & ETFs", "value": buckets["Direct Equity & ETFs"], "color": COLOR_PALETTE[0]},
+        {"label": "Mutual Funds", "value": buckets["Mutual Funds"], "color": COLOR_PALETTE[1]},
+        {"label": "SIF (Specialized)", "value": buckets["SIF"], "color": COLOR_PALETTE[2]},
+        {"label": "SGB (Gold)", "value": buckets["SGB (Gold)"], "color": COLOR_PALETTE[3]},
+    ]
+    if alt_current > 0:
+        segs.append({"label": "Alt & Fixed Assets", "value": alt_current, "color": COLOR_PALETTE[4]})
+    return segs
+
+
+def _build_attention_items(
+    holdings: list[dict[str, Any]],
+    other_rows: list[dict[str, Any]],
+    cur_total: float,
+) -> list[dict[str, str]]:
+    """Produce a calm, high-signal action strip without clutter."""
+    items: list[dict[str, str]] = []
+    # 1. Concentration alert (single equity > 10% of market portfolio)
+    if cur_total > 0:
+        concentrated = [
+            (str(h.get("symbol") or h.get("scheme_name") or "?"), float(h.get("current_value", 0.0)) / cur_total * 100.0)
+            for h in holdings
+            if h.get("asset_class") != "MF"
+            and (float(h.get("current_value", 0.0)) / cur_total * 100.0) > 10.0
+        ]
+        if concentrated:
+            top_sym, top_wt = max(concentrated, key=lambda x: x[1])
+            items.append({"tone": "warn", "text": f"Concentration: {top_sym} is {top_wt:.1f}% of market portfolio"})
+
+    # 2. Stale Alt Assets (>180 days since valuation)
+    today = date.today()
+    stale_cnt = 0
+    for r in other_rows:
+        if float(r.get("current_value") or 0.0) <= 0:
+            continue
+        dt_str = str(r.get("as_of_date") or "")[:10]
+        try:
+            if (today - date.fromisoformat(dt_str)).days > 180:
+                stale_cnt += 1
+        except ValueError:
+            stale_cnt += 1
+    if stale_cnt:
+        items.append({"tone": "info", "text": f"{stale_cnt} Alt Asset valuation(s) >6 months old"})
+
+    # 3. Upcoming Advance Tax reminder near statutory deadlines
+    mmdd = (today.month, today.day)
+    if (5, 25) <= mmdd <= (6, 15):
+        items.append({"tone": "warn", "text": "Advance Tax Q1 (15%) due 15 Jun — check Tax tab"})
+    elif (8, 25) <= mmdd <= (9, 15):
+        items.append({"tone": "warn", "text": "Advance Tax Q2 (45%) due 15 Sep — check Tax tab"})
+    elif (11, 25) <= mmdd <= (12, 15):
+        items.append({"tone": "warn", "text": "Advance Tax Q3 (75%) due 15 Dec — check Tax tab"})
+    elif (2, 20) <= mmdd <= (3, 15):
+        items.append({"tone": "warn", "text": "Advance Tax Q4 (100%) due 15 Mar — check Tax tab"})
+    elif (3, 16) <= mmdd <= (3, 31):
+        items.append({"tone": "info", "text": "FY ending 31 Mar — review ₹1.25L LTCG harvesting in Tax tab"})
+
+    # 4. Unpriced fallback positions
+    cost_fallback = sum(1 for h in holdings if h.get("current_price") is None and h.get("asset_class") != "MF")
+    if cost_fallback:
+        items.append({"tone": "info", "text": f"{cost_fallback} holding(s) valued at cost — check Data Health"})
+    return items[:4]
 
 
 def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -> None:
-    """Render the Overview tab."""
+    """Render the decluttered, modern data-first Overview tab."""
     totals = snapshot.get("totals", {})
     holdings = snapshot.get("holdings", [])
     db_path: Path = selection.db_path
+    data_ver = get_data_version(db_path)
 
     if not holdings:
         recent_txs = query_transactions(
@@ -118,11 +194,9 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         owner=selection.owner,
         account_id=selection.account_id,
         db_path_str=str(db_path),
-        version=get_data_version(),
+        version=data_ver,
     )
-    # 1. Uniform Equal-Height 5-Card KPI Grid (Market Portfolio: Equity + ETFs + SIF + MFs)
     other_rows = meta["other_rows"]
-    alt_invested = sum(float(r.get("invested_value") or 0.0) for r in other_rows)
     alt_current = sum(float(r.get("current_value") or 0.0) for r in other_rows)
 
     inv_total = float(totals.get("invested", 0.0))
@@ -135,294 +209,127 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
     mf_cur = float(totals.get("mf_current_value", 0.0))
     eq_share = (eq_cur / cur_total * 100.0) if cur_total > 0 else 0.0
 
-    pnl_tone = "pos" if pnl_val > 0 else ("neg" if pnl_val < 0 else "neu")
-    day_tone = "pos" if day_val > 0 else ("neg" if day_val < 0 else "neu")
-
-    kpi_html = (
-        '<div class="kpi-grid">'
-        + _kpi_card_html(
-            "Invested Capital",
-            format_inr(inv_total),
-            f"{format_inr_compact(inv_total)} cost basis",
-            "neu",
-        )
-        + _kpi_card_html(
-            "Current Value",
-            format_inr(cur_total),
-            f"{totals.get('holdings_count', 0)} Eq · {totals.get('mf_count', 0)} MF",
-            "neu",
-        )
-        + _kpi_card_html(
-            "Overall P&L",
-            format_inr(pnl_val, signed=True),
-            f"{format_pct(pnl_pct)} · {format_inr_compact(pnl_val)}",
-            pnl_tone,
-        )
-        + _kpi_card_html(
-            "Day Change (Eq)",
-            format_inr(day_val, signed=True),
-            f"{format_pct(day_pct)} today",
-            day_tone,
-        )
-        + _kpi_card_html(
-            "Equity vs MFs",
-            f"{eq_share:.1f}% Eq",
-            f"Eq {format_inr_compact(eq_cur)} · MF {format_inr_compact(mf_cur)}",
-            "neu",
-        )
-        + "</div>"
+    # 1. Symmetrical 5-Card KPI Grid (100% Privacy-Mode-aware)
+    render_kpi_grid(
+        [
+            {
+                "label": "Invested Capital",
+                "value": format_inr(inv_total),
+                "sub": f"{format_inr_compact(inv_total)} cost basis",
+                "tone": "neu",
+            },
+            {
+                "label": "Current Value",
+                "value": format_inr(cur_total),
+                "sub": f"{totals.get('holdings_count', 0)} Eq · {totals.get('mf_count', 0)} MF",
+                "tone": "neu",
+            },
+            {
+                "label": "Unrealized Gain",
+                "value": format_inr(pnl_val, signed=True),
+                "sub": f"{format_pct(pnl_pct)} abs · check Benchmarks for XIRR",
+                "tone": "pos" if pnl_val > 0 else ("neg" if pnl_val < 0 else "neu"),
+            },
+            {
+                "label": "Day Change (Eq only)",
+                "value": format_inr(day_val, signed=True),
+                "sub": f"{format_pct(day_pct)} · MFs update T-1",
+                "tone": "pos" if day_val > 0 else ("neg" if day_val < 0 else "neu"),
+            },
+            {
+                "label": "Market Split",
+                "value": f"{eq_share:.1f}% Eq/SIF",
+                "sub": f"Eq {format_inr_compact(eq_cur)} · MF {format_inr_compact(mf_cur)}",
+                "tone": "neu",
+            },
+        ],
+        cols=5,
     )
-    st.markdown(kpi_html, unsafe_allow_html=True)
 
-    # Subtle Net Worth Roll-Up Strip (full editor lives in the 'Alt Assets' tab)
+    # 2. Clean Total Net Worth Strip (no negative margin hacks)
     if other_rows:
         total_net_worth = cur_total + alt_current
         alt_status = (
             f"Alt & Fixed: {html.escape(format_inr_compact(alt_current))} ({len(other_rows)} items)"
             if alt_current > 0
-            else f"Alt & Fixed: ₹0 ({len(other_rows)} tracked · update in Alt Assets tab)"
+            else f"Alt & Fixed: ₹0 ({len(other_rows)} tracked · update in Alt Assets)"
         )
-        nw_html = (
-            '<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;'
-            'gap:0.6rem;padding:0.55rem 0.95rem;margin:-0.45rem 0 1.05rem 0;border-radius:10px;'
-            'background:rgba(148,163,184,0.07);border:1px solid rgba(148,163,184,0.20);font-size:0.84rem;">'
-            f'<div><span style="opacity:0.75;font-weight:600;text-transform:uppercase;font-size:0.74rem;'
-            f'letter-spacing:0.04em;">Total Net Worth</span> &nbsp; '
-            f'<strong style="font-size:0.98rem;font-variant-numeric:tabular-nums;">'
+        st.markdown(
+            '<div class="nw-strip">'
+            '<div><span style="opacity:0.72;font-weight:650;text-transform:uppercase;font-size:0.73rem;'
+            'letter-spacing:0.04em;">Total Net Worth</span> &nbsp; '
+            f'<strong class="nw-value" style="font-size:1.0rem;font-variant-numeric:tabular-nums;">'
             f'{html.escape(format_inr(total_net_worth))}</strong></div>'
-            f'<div style="opacity:0.80;font-variant-numeric:tabular-nums;">'
+            f'<div class="nw-value" style="opacity:0.78;font-variant-numeric:tabular-nums;">'
             f'Market: {html.escape(format_inr_compact(cur_total))} &nbsp;+&nbsp; {alt_status}'
             '</div>'
-            '</div>'
+            '</div>',
+            unsafe_allow_html=True,
         )
-        st.markdown(nw_html, unsafe_allow_html=True)
 
-    # 2. Asset Allocation & Top Positions / Owner Comparison
-    eq_val = float(totals.get("equity_current_value", 0.0))
-    mf_val = float(totals.get("mf_current_value", 0.0))
+    # 3. Calm Attention / Action Strip
+    render_attention_strip(_build_attention_items(holdings, other_rows, cur_total))
 
-    if selection.owner is None and selection.account_id is None and holdings:
-        col_left, col_mid, col_right = st.columns([1.0, 1.15, 1.0])
-    else:
-        col_left, col_right = st.columns([1.0, 1.25])
-        col_mid = None
-
-    with col_left:
-        alloc_rows = [
-            {"Asset Class": "Direct Equity & ETFs", "Value": eq_val},
-            {"Asset Class": "Mutual Funds", "Value": mf_val},
-        ]
-        alloc_df = pd.DataFrame([r for r in alloc_rows if r["Value"] > 0])
-        if not alloc_df.empty:
-            fig_alloc = px.pie(
-                alloc_df,
-                names="Asset Class",
-                values="Value",
-                hole=0.60,
-                color="Asset Class",
-                color_discrete_map={
-                    "Direct Equity & ETFs": COLOR_PALETTE[0],
-                    "Mutual Funds": COLOR_PALETTE[1],
-                },
-            )
-            fig_alloc.update_traces(
-                textposition="inside",
-                textinfo="percent+label",
-                hovertemplate="%{label}<br>₹%{value:,.0f} (%{percent})<extra></extra>",
-            )
-            style_plotly_fig(fig_alloc, title="Asset Allocation", height=340)
-            fig_alloc.update_layout(showlegend=False, hovermode="closest")
-            st.plotly_chart(fig_alloc, width="stretch")
-        else:
-            st.info("No positive valuations to plot allocation.")
-
-    if col_mid is not None:
-        with col_mid:
-            by_owner: dict[str, dict[str, float]] = {}
-            for h in holdings:
-                ow = str(h.get("owner") or "Unknown")
-                grp = by_owner.setdefault(ow, {"Invested": 0.0, "Current Value": 0.0})
-                grp["Invested"] += float(h.get("invested_value", 0.0))
-                grp["Current Value"] += float(h.get("current_value", 0.0))
-            owner_df = pd.DataFrame(
-                [
-                    {
-                        "Owner": ow,
-                        "Invested": round(vals["Invested"], 2),
-                        "Current Value": round(vals["Current Value"], 2),
-                    }
-                    for ow, vals in sorted(by_owner.items())
-                ]
-            )
-            if not owner_df.empty:
-                fig_owner = go.Figure()
-                fig_owner.add_bar(
-                    name="Invested",
-                    x=owner_df["Owner"],
-                    y=owner_df["Invested"],
-                    marker_color="#94A3B8",
-                    hovertemplate="%{x} Invested: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_owner.add_bar(
-                    name="Current Value",
-                    x=owner_df["Owner"],
-                    y=owner_df["Current Value"],
-                    marker_color=COLOR_PALETTE[0],
-                    hovertemplate="%{x} Current: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_owner.update_layout(barmode="group")
-                style_plotly_fig(fig_owner, title="Owner Comparison (₹)", height=340)
-                st.plotly_chart(fig_owner, width="stretch")
-
-    with col_right:
+    # 4. Modern Proportion Bar for True Asset Allocation + Owner / Top Positions Breakdown
+    col_alloc, col_side = st.columns([1.25, 1.0])
+    with col_alloc:
+        render_segmented_bar(
+            title="Asset Allocation",
+            subtitle="SIF & SGB separated from direct equity",
+            segments=_asset_class_segments(holdings, alt_current=alt_current),
+        )
+    with col_side:
         if selection.owner is None and selection.account_id is None and holdings:
-            by_owner_share: dict[str, float] = {}
-            for h in holdings:
-                ow = str(h.get("owner") or "Unknown")
-                by_owner_share[ow] = by_owner_share.get(ow, 0.0) + float(h.get("current_value", 0.0))
-            share_df = pd.DataFrame(
-                [{"Owner": k, "Value": v} for k, v in by_owner_share.items() if v > 0]
+            owner_rows = _group_breakdown_rows(holdings, "owner", "Unknown")
+            render_breakdown_card(
+                title="Family Split by Owner",
+                subtitle="Market portfolio",
+                rows=owner_rows,
+                bar_color=COLOR_PALETTE[0],
             )
-            if not share_df.empty:
-                fig_share = px.pie(
-                    share_df,
-                    names="Owner",
-                    values="Value",
-                    hole=0.60,
-                    color_discrete_sequence=COLOR_PALETTE,
-                )
-                fig_share.update_traces(
-                    textposition="inside",
-                    textinfo="percent+label",
-                    hovertemplate="%{label}<br>₹%{value:,.0f} (%{percent})<extra></extra>",
-                )
-                style_plotly_fig(fig_share, title="Family Share by Owner", height=340)
-                fig_share.update_layout(showlegend=False, hovermode="closest")
-                st.plotly_chart(fig_share, width="stretch")
         else:
-            top_items = holdings[:8]
-            if top_items:
-                top_df = pd.DataFrame(
-                    [
-                        {
-                            "Name": (
-                                str(x.get("symbol"))
-                                if x.get("asset_class") == "EQUITY"
-                                else str(x.get("scheme_name", ""))[:26]
-                            ),
-                            "Value": float(x.get("current_value", 0.0)),
-                            "Weight": float(x.get("weight_pct", 0.0)),
-                        }
-                        for x in top_items
-                    ]
-                ).iloc[::-1]
-                fig_top = px.bar(
-                    top_df,
-                    x="Value",
-                    y="Name",
-                    orientation="h",
-                    text=top_df["Weight"].map(lambda w: f"{w:.1f}%"),
-                    color_discrete_sequence=[COLOR_PALETTE[0]],
-                )
-                fig_top.update_traces(
-                    textposition="outside",
-                    hovertemplate="%{y}<br>₹%{x:,.0f}<extra></extra>",
-                )
-                style_plotly_fig(fig_top, title="Top 8 Positions by Value", height=340)
-                fig_top.update_layout(hovermode="closest", yaxis_title="", xaxis_title="Current Value (₹)")
-                st.plotly_chart(fig_top, width="stretch")
+            top_rows = [
+                {
+                    "label": str(h.get("symbol")) if h.get("asset_class") == "EQUITY" else str(h.get("scheme_name", ""))[:30],
+                    "current": float(h.get("current_value", 0.0)),
+                    "invested": float(h.get("invested_value", 0.0)),
+                    "weight_pct": float(h.get("weight_pct", 0.0)),
+                    "pnl_pct": float(h.get("unrealized_pnl_pct", 0.0)),
+                }
+                for h in holdings[:5]
+            ]
+            render_breakdown_card(
+                title="Top 5 Positions",
+                subtitle="By current value",
+                rows=top_rows,
+                bar_color=COLOR_PALETTE[0],
+            )
 
-    st.divider()
-
-    # 3. Symmetrical 2-Column Strategy & Geography Section
+    # 5. Symmetrical Advisory & Geography Breakdown Cards (inline bars replace duplicate chart+table pairs)
     if holdings:
-        adv_df = _build_group_summary_df(holdings, "advisory_source", "Self")
-        reg_df = _build_group_summary_df(holdings, "region", "India")
-
         col_adv, col_reg = st.columns(2)
         with col_adv:
-            st.subheader("Advisory Breakdown")
-            if not adv_df.empty:
-                fig_adv = go.Figure()
-                fig_adv.add_bar(
-                    name="Invested",
-                    x=adv_df["advisory_source"],
-                    y=adv_df["invested_value"],
-                    marker_color="#94A3B8",
-                    hovertemplate="%{x} Invested: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_adv.add_bar(
-                    name="Current",
-                    x=adv_df["advisory_source"],
-                    y=adv_df["current_value"],
-                    marker_color=COLOR_PALETTE[0],
-                    hovertemplate="%{x} Current: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_adv.update_layout(barmode="group")
-                style_plotly_fig(fig_adv, title="Invested vs Current by Advisory (₹)", height=270)
-                st.plotly_chart(fig_adv, width="stretch")
-
-                st.dataframe(
-                    adv_df,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "advisory_source": "Advisory",
-                        "positions": st.column_config.NumberColumn("Count", format="%d"),
-                        "invested_value": st.column_config.NumberColumn("Invested (₹)", format="₹%,.0f"),
-                        "current_value": st.column_config.NumberColumn("Current (₹)", format="₹%,.0f"),
-                        "unrealized_pnl": st.column_config.NumberColumn("P&L (₹)", format="₹%,.0f"),
-                        "unrealized_pnl_pct": st.column_config.NumberColumn("P&L %", format="%.2f%%"),
-                        "weight_pct": st.column_config.NumberColumn("Wt %", format="%.2f%%"),
-                    },
-                )
-
+            render_breakdown_card(
+                title="Advisory Breakdown",
+                subtitle="Invested P&L% & weight",
+                rows=_group_breakdown_rows(holdings, "advisory_source", "Self"),
+                bar_color=COLOR_PALETTE[0],
+            )
         with col_reg:
-            st.subheader("Domestic vs. Foreign")
-            if not reg_df.empty:
-                fig_reg = go.Figure()
-                fig_reg.add_bar(
-                    name="Invested",
-                    x=reg_df["region"],
-                    y=reg_df["invested_value"],
-                    marker_color="#94A3B8",
-                    hovertemplate="%{x} Invested: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_reg.add_bar(
-                    name="Current",
-                    x=reg_df["region"],
-                    y=reg_df["current_value"],
-                    marker_color=COLOR_PALETTE[1],
-                    hovertemplate="%{x} Current: ₹%{y:,.0f}<extra></extra>",
-                )
-                fig_reg.update_layout(barmode="group")
-                style_plotly_fig(fig_reg, title="Invested vs Current by Region (₹)", height=270)
-                st.plotly_chart(fig_reg, width="stretch")
+            render_breakdown_card(
+                title="Domestic vs. Foreign",
+                subtitle="Geographic exposure",
+                rows=_group_breakdown_rows(holdings, "region", "India"),
+                bar_color=COLOR_PALETTE[1],
+            )
 
-                st.dataframe(
-                    reg_df,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "region": "Region",
-                        "positions": st.column_config.NumberColumn("Count", format="%d"),
-                        "invested_value": st.column_config.NumberColumn("Invested (₹)", format="₹%,.0f"),
-                        "current_value": st.column_config.NumberColumn("Current (₹)", format="₹%,.0f"),
-                        "unrealized_pnl": st.column_config.NumberColumn("P&L (₹)", format="₹%,.0f"),
-                        "unrealized_pnl_pct": st.column_config.NumberColumn("P&L %", format="%.2f%%"),
-                        "weight_pct": st.column_config.NumberColumn("Wt %", format="%.2f%%"),
-                    },
-                )
-
-    st.divider()
-
-    # 4. Market-Cap Distribution (Instant SQLite cache + non-blocking 1-click Gemini refresh)
+    # 6. Unified Responsive Market-Cap Distribution Bar
     if holdings:
         @st.fragment
         def _render_cap_distribution_fragment() -> None:
             c_cap_hdr, c_cap_seg, c_cap_btn = st.columns([2.2, 1.4, 1.1], vertical_alignment="bottom")
             with c_cap_hdr:
-                st.subheader("Market-Cap Distribution")
+                st.markdown("##### Market-Cap Distribution")
             with c_cap_seg:
                 adv_choices = sorted({str(h.get("advisory_source") or "Self").strip() for h in holdings})
                 seg_options = ["All Combined", "India Equities", "Equities Only", "Mutual Funds Only"] + adv_choices
@@ -431,6 +338,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     options=seg_options,
                     index=0,
                     key="overview_cap_segment",
+                    label_visibility="collapsed",
                 )
             with c_cap_btn:
                 cap_status = get_cap_split_status(selection.owner, db_path)
@@ -441,7 +349,6 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     width="stretch",
                     key="overview_refresh_cap_btn",
                     disabled=is_cap_running,
-                    help="Computes SEBI Large/Mid/Small/Cash % from live AMC MF disclosures & equity market caps (Gemini fallback only if missing).",
                 )
 
             if refresh_cap:
@@ -467,85 +374,31 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 get_cap_split_status(selection.owner, db_path, clear_terminal=True)
                 st.error(f"Cap split refresh failed: {err_msg}")
 
-            if cap_status.get("state") == "running":
-                st.caption("Refreshing Large / Mid / Small Cap split in background — all other cards stay live.")
-
             frag_meta = get_cached_tab_metadata(
                 owner=selection.owner,
                 account_id=selection.account_id,
                 db_path_str=str(db_path),
-                version=get_data_version(),
+                version=get_data_version(db_path),
             )
-            cap_map = frag_meta["cap_map"]
-            cap_dist = compute_cap_distribution(holdings, cap_map, segment=cap_segment)
+            cap_dist = compute_cap_distribution(holdings, frag_meta["cap_map"], segment=cap_segment)
             if cap_dist["mapped_count"] == 0:
-                st.info(
-                    "No cached Large/Mid/Small/Cash/Foreign split yet. Click **Refresh Cap Split** to fetch approximate "
-                    "weights from Gemini once (saved locally for instant loading)."
-                )
+                st.info("No cached Large/Mid/Small/Cash split yet. Click **Refresh Cap Split** to fetch weights once.")
             else:
-                cap_tiles_html = (
-                    '<div class="tech-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:0.65rem;">'
-                    '<div class="tech-tile">'
-                    '<div class="tech-tile-label">Large Cap</div>'
-                    f'<div class="tech-tile-val">{cap_dist["large_pct"]:.1f}%</div>'
-                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["large_val"]))}</div>'
-                    '</div>'
-                    '<div class="tech-tile">'
-                    '<div class="tech-tile-label">Mid Cap</div>'
-                    f'<div class="tech-tile-val">{cap_dist["mid_pct"]:.1f}%</div>'
-                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["mid_val"]))}</div>'
-                    '</div>'
-                    '<div class="tech-tile">'
-                    '<div class="tech-tile-label">Small Cap</div>'
-                    f'<div class="tech-tile-val">{cap_dist["small_pct"]:.1f}%</div>'
-                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["small_val"]))}</div>'
-                    '</div>'
-                    '<div class="tech-tile">'
-                    '<div class="tech-tile-label">Cash</div>'
-                    f'<div class="tech-tile-val">{cap_dist["cash_pct"]:.1f}%</div>'
-                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["cash_val"]))}</div>'
-                    '</div>'
-                    '<div class="tech-tile">'
-                    '<div class="tech-tile-label">Foreign</div>'
-                    f'<div class="tech-tile-val">{cap_dist["foreign_pct"]:.1f}%</div>'
-                    f'<div class="tech-tile-sub">{html.escape(format_inr_compact(cap_dist["foreign_val"]))}</div>'
-                    '</div>'
-                    '</div>'
+                cap_sub = (
+                    f"{cap_segment} · {cap_dist['mapped_count']}/{cap_dist['total_count']} mapped ({cap_dist['coverage_pct']:.0f}%)"
+                    + (f" · {cap_dist['last_updated']}" if cap_dist["last_updated"] else "")
                 )
-                st.markdown(cap_tiles_html, unsafe_allow_html=True)
-                st.caption(
-                    f"Mapped: {cap_dist['mapped_count']}/{cap_dist['total_count']} ({cap_dist['coverage_pct']:.0f}%)"
-                    + (f" · Last refreshed: {cap_dist['last_updated']}" if cap_dist["last_updated"] else "")
+                render_segmented_bar(
+                    title="Cap & Cash Mix",
+                    subtitle=cap_sub,
+                    segments=[
+                        {"label": "Large Cap", "value": cap_dist["large_val"], "color": COLOR_PALETTE[0]},
+                        {"label": "Mid Cap", "value": cap_dist["mid_val"], "color": COLOR_PALETTE[1]},
+                        {"label": "Small Cap", "value": cap_dist["small_val"], "color": COLOR_PALETTE[2]},
+                        {"label": "Cash / Debt", "value": cap_dist["cash_val"], "color": "#94A3B8"},
+                        {"label": "Foreign", "value": cap_dist["foreign_val"], "color": COLOR_PALETTE[3]},
+                    ],
                 )
-
-                cap_chart_df = pd.DataFrame(
-                    [
-                        {"Bucket": b, "Value": v, "Share": p}
-                        for b, v, p in [
-                            ("Large Cap", cap_dist["large_val"], cap_dist["large_pct"]),
-                            ("Mid Cap", cap_dist["mid_val"], cap_dist["mid_pct"]),
-                            ("Small Cap", cap_dist["small_val"], cap_dist["small_pct"]),
-                            ("Cash", cap_dist["cash_val"], cap_dist["cash_pct"]),
-                            ("Foreign", cap_dist["foreign_val"], cap_dist["foreign_pct"]),
-                        ]
-                        if v > 0
-                    ]
-                )
-                if not cap_chart_df.empty:
-                    fig_cap = px.bar(
-                        cap_chart_df,
-                        x="Share",
-                        y="Bucket",
-                        orientation="h",
-                        text=cap_chart_df.apply(lambda r: f"{r['Share']:.1f}% ({format_inr_compact(r['Value'])})", axis=1),
-                        color="Bucket",
-                        color_discrete_sequence=COLOR_PALETTE[:5],
-                    )
-                    fig_cap.update_traces(textposition="outside", hovertemplate="%{y}: %{x:.1f}%<extra></extra>")
-                    style_plotly_fig(fig_cap, title=f"Cap Split — {cap_segment}", height=260)
-                    fig_cap.update_layout(showlegend=False, hovermode="closest", yaxis_title="", xaxis_title="Weight %", xaxis_range=[0, 115])
-                    st.plotly_chart(fig_cap, width="stretch")
 
                 editable_rows = [r for r in cap_dist.get("breakdown", []) if not r.get("is_foreign")]
                 if editable_rows:
@@ -606,9 +459,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
 
             _poll_cap_split()
 
-    st.divider()
-
-    # 5. System, Sync & Tech Settings Section
+    # 7. Compact System & Sync Footer
     baselines = meta["baselines"]
     baseline_dt = max((str(b["as_of_date"]) for b in baselines), default="None")
     db_stat = selection.db_status
@@ -618,34 +469,21 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         if last_log
         else "No imports logged"
     )
-
-    with st.expander("System, Sync & Architecture Settings", expanded=False):
-        tech_html = (
+    with st.expander("System, Sync & Architecture Status", expanded=False):
+        st.markdown(
             '<div class="tech-grid">'
-            '<div class="tech-tile">'
-            '<div class="tech-tile-label">Local SQLite Store</div>'
+            f'<div class="tech-tile"><div class="tech-tile-label">SQLite Store</div>'
             f'<div class="tech-tile-val">{html.escape(db_path.name)}</div>'
-            f'<div class="tech-tile-sub">{db_stat.get("eq_count", 0)} Eq · {db_stat.get("mf_count", 0)} MF · {db_stat.get("tx_count", 0)} Txns</div>'
-            '</div>'
-            '<div class="tech-tile">'
-            '<div class="tech-tile-label">Depository Baseline</div>'
+            f'<div class="tech-tile-sub">{db_stat.get("eq_count", 0)} Eq · {db_stat.get("mf_count", 0)} MF · {db_stat.get("tx_count", 0)} Txns</div></div>'
+            f'<div class="tech-tile"><div class="tech-tile-label">Depository Baseline</div>'
             f'<div class="tech-tile-val">{html.escape(baseline_dt)}</div>'
-            f'<div class="tech-tile-sub">{len(baselines)} CDSL baseline positions</div>'
-            '</div>'
-            '<div class="tech-tile">'
-            '<div class="tech-tile-label">Live Market Feeds</div>'
-            '<div class="tech-tile-val">Yahoo Finance + AMFI</div>'
-            '<div class="tech-tile-sub">In-memory TTL cache only (15 min)</div>'
-            '</div>'
-            '<div class="tech-tile">'
-            '<div class="tech-tile-label">Last Import &amp; Backup</div>'
+            f'<div class="tech-tile-sub">{len(baselines)} baseline positions</div></div>'
+            '<div class="tech-tile"><div class="tech-tile-label">Market Feeds</div>'
+            '<div class="tech-tile-val">Yahoo + AMFI</div>'
+            '<div class="tech-tile-sub">In-memory TTL (15m)</div></div>'
+            f'<div class="tech-tile"><div class="tech-tile-label">Last Import</div>'
             f'<div class="tech-tile-val">{html.escape(last_import_str)}</div>'
-            '<div class="tech-tile-sub">Run ./scripts/package_backup.sh</div>'
-            '</div>'
-            '</div>'
-        )
-        st.markdown(tech_html, unsafe_allow_html=True)
-        st.caption(
-            "Use **Refresh Prices** / **Restart App** in the left sidebar anytime, **Upload & Refresh** for monthly 5paisa/CAMS updates, "
-            "and **Ask Gemini → Settings & Configuration** to switch Gemini models or update your API key."
+            '<div class="tech-tile-sub">Use Sync Online / Pull Latest in sidebar</div></div>'
+            '</div>',
+            unsafe_allow_html=True,
         )

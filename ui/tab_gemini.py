@@ -85,20 +85,21 @@ def render_gemini_tab(
         st.session_state["gemini_model_choice"] = AVAILABLE_GEMINI_MODELS[0]
 
     current_key = st.session_state["gemini_api_key"]
+    active_model = st.session_state["gemini_model_choice"]
 
-    col_hdr, col_model, col_clear = st.columns([3.0, 1.4, 0.9], vertical_alignment="center")
+    col_hdr, col_model, col_clear = st.columns([2.8, 1.5, 1.0], vertical_alignment="center")
+    with col_hdr:
+        st.subheader("Ask Gemini About Your Portfolio")
+        st.caption(
+            f"Scope: **{selection.owner_label}** · Model: `{active_model}` · "
+            "Streams raw portfolio & transaction data straight to Gemini Cloud."
+        )
     with col_model:
         active_model = st.selectbox(
             "Model",
             options=AVAILABLE_GEMINI_MODELS,
             key="gemini_model_choice",
             label_visibility="collapsed",
-        )
-    with col_hdr:
-        st.subheader("Ask Gemini About Your Portfolio")
-        st.caption(
-            f"Scope: **{selection.owner_label}** · Model: `{active_model}` · "
-            "Streams raw portfolio & transaction data straight to Gemini Cloud."
         )
     with col_clear:
         if st.button("Clear Chat", icon=":material/delete_sweep:", width="stretch", key="clear_gemini_chat"):

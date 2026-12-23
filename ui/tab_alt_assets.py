@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import html
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
 from core.db import save_other_assets
+from ui.components import render_attention_strip, render_breakdown_card, render_kpi_grid, render_segmented_bar
 from ui.data_service import get_cached_tab_metadata, get_data_version, invalidate_all_caches
 from ui.formatters import (
     COLOR_PALETTE,
     format_inr,
     format_inr_compact,
-    style_plotly_fig,
+    format_pct,
 )
 from ui.sidebar import SidebarSelection
 
@@ -34,10 +33,12 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
         owner=selection.owner,
         account_id=selection.account_id,
         db_path_str=str(db_path),
-        version=get_data_version(),
+        version=get_data_version(db_path),
     )["other_rows"]
     alt_invested = sum(float(r.get("invested_value") or 0.0) for r in other_rows)
     alt_current = sum(float(r.get("current_value") or 0.0) for r in other_rows)
+    alt_gain = alt_current - alt_invested
+    alt_gain_pct = (alt_gain / alt_invested * 100.0) if alt_invested > 0 else 0.0
 
     ret_val = sum(
         float(r.get("current_value") or 0.0)
@@ -61,84 +62,92 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
         "and rolled into Total Family Net Worth. Update valuations inline below and click Save."
     )
 
-    summary_html = (
-        '<div class="tech-grid" style="margin-bottom:1.1rem;">'
-        '<div class="tech-tile">'
-        '<div class="tech-tile-label">Retirement &amp; PPF</div>'
-        f'<div class="tech-tile-val">{html.escape(format_inr(ret_val))}</div>'
-        '<div class="tech-tile-sub">NPS · EPFO · PPF</div>'
-        '</div>'
-        '<div class="tech-tile">'
-        '<div class="tech-tile-label">Real Estate &amp; Land</div>'
-        f'<div class="tech-tile-val">{html.escape(format_inr(re_val))}</div>'
-        '<div class="tech-tile-sub">Residential · Land Parcels</div>'
-        '</div>'
-        '<div class="tech-tile">'
-        '<div class="tech-tile-label">Alternative Subtotal</div>'
-        f'<div class="tech-tile-val">{html.escape(format_inr(alt_current))}</div>'
-        f'<div class="tech-tile-sub">Invested: {html.escape(format_inr_compact(alt_invested))} · Other: {html.escape(format_inr_compact(other_cat_val))}</div>'
-        '</div>'
-        '<div class="tech-tile">'
-        '<div class="tech-tile-label">Combined Net Worth</div>'
-        f'<div class="tech-tile-val">{html.escape(format_inr(total_net_worth))}</div>'
-        f'<div class="tech-tile-sub">Market: {html.escape(format_inr_compact(market_val))} · Alt: {alt_share_pct:.1f}%</div>'
-        '</div>'
-        '</div>'
+    render_kpi_grid(
+        [
+            {
+                "label": "Retirement & PPF",
+                "value": format_inr(ret_val),
+                "sub": "NPS · EPFO · PPF",
+                "tone": "neu",
+            },
+            {
+                "label": "Real Estate & Land",
+                "value": format_inr(re_val),
+                "sub": "Residential · Land Parcels",
+                "tone": "neu",
+            },
+            {
+                "label": "Alternative Subtotal",
+                "value": format_inr(alt_current),
+                "sub": f"Gain: {format_inr_compact(alt_gain)} ({format_pct(alt_gain_pct)})" if alt_invested > 0 else "Add cost basis for gain %",
+                "tone": "pos" if alt_gain > 0 else ("neg" if alt_gain < 0 else "neu"),
+            },
+            {
+                "label": "Combined Net Worth",
+                "value": format_inr(total_net_worth),
+                "sub": f"Market: {format_inr_compact(market_val)} · Alt: {alt_share_pct:.1f}%",
+                "tone": "neu",
+            },
+        ],
+        cols=4,
     )
-    st.markdown(summary_html, unsafe_allow_html=True)
 
-    # Net Worth Mix Chart (only when alternative valuations > 0)
+    today = date.today()
+    stale_names = []
+    for r in other_rows:
+        if float(r.get("current_value") or 0.0) <= 0:
+            continue
+        dt_str = str(r.get("as_of_date") or "")[:10]
+        try:
+            if (today - date.fromisoformat(dt_str)).days > 180:
+                stale_names.append(str(r.get("name") or "?"))
+        except ValueError:
+            stale_names.append(str(r.get("name") or "?"))
+    if stale_names:
+        render_attention_strip(
+            [{"tone": "warn", "text": f"Stale valuations (>6m): {', '.join(stale_names[:3])}" + (f" +{len(stale_names) - 3} more" if len(stale_names) > 3 else "")}]
+        )
+
+    # Clean Net Worth Composition Bar + Category Breakdown Card (replaces cramped donut)
     if alt_current > 0 and total_net_worth > 0:
-        c_chart, c_cat = st.columns([1.05, 1.0])
+        c_chart, c_cat = st.columns([1.2, 1.0])
         with c_chart:
-            nw_rows = [
-                {"Bucket": "Direct Equity & ETFs", "Value": eq_val},
-                {"Bucket": "Mutual Funds", "Value": mf_val},
-                {"Bucket": "Retirement & PPF", "Value": ret_val},
-                {"Bucket": "Real Estate & Land", "Value": re_val},
-                {"Bucket": "Fixed / Other", "Value": other_cat_val},
-            ]
-            nw_df = pd.DataFrame([r for r in nw_rows if r["Value"] > 0])
-            fig_nw = px.pie(
-                nw_df,
-                names="Bucket",
-                values="Value",
-                hole=0.58,
-                color_discrete_sequence=COLOR_PALETTE,
+            render_segmented_bar(
+                title="Total Net Worth Composition",
+                subtitle=f"{format_inr_compact(total_net_worth)} combined",
+                segments=[
+                    {"label": "Direct Equity & ETFs", "value": eq_val, "color": COLOR_PALETTE[0]},
+                    {"label": "Mutual Funds", "value": mf_val, "color": COLOR_PALETTE[1]},
+                    {"label": "Retirement & PPF", "value": ret_val, "color": COLOR_PALETTE[2]},
+                    {"label": "Real Estate & Land", "value": re_val, "color": COLOR_PALETTE[3]},
+                    {"label": "Fixed / Other", "value": other_cat_val, "color": COLOR_PALETTE[4]},
+                ],
             )
-            fig_nw.update_traces(
-                textposition="inside",
-                textinfo="percent+label",
-                hovertemplate="%{label}<br>₹%{value:,.0f} (%{percent})<extra></extra>",
-            )
-            style_plotly_fig(fig_nw, title="Total Net Worth Composition", height=300)
-            fig_nw.update_layout(showlegend=False, hovermode="closest")
-            st.plotly_chart(fig_nw, width="stretch")
-
         with c_cat:
             cat_groups: dict[str, dict[str, float]] = {}
             for r in other_rows:
                 cat = str(r.get("category") or "Other")
-                grp = cat_groups.setdefault(cat, {"Items": 0, "Invested": 0.0, "Current": 0.0})
-                grp["Items"] += 1
-                grp["Invested"] += float(r.get("invested_value") or 0.0)
-                grp["Current"] += float(r.get("current_value") or 0.0)
-            cat_df = pd.DataFrame(
-                [
-                    {
-                        "Category": k,
-                        "Items": int(v["Items"]),
-                        "Invested (₹)": round(v["Invested"], 0),
-                        "Current (₹)": round(v["Current"], 0),
-                        "Alt Share %": round((v["Current"] / alt_current * 100.0) if alt_current > 0 else 0.0, 1),
-                    }
-                    for k, v in sorted(cat_groups.items(), key=lambda x: x[1]["Current"], reverse=True)
-                ]
+                grp = cat_groups.setdefault(cat, {"count": 0.0, "invested": 0.0, "current": 0.0})
+                grp["count"] += 1
+                grp["invested"] += float(r.get("invested_value") or 0.0)
+                grp["current"] += float(r.get("current_value") or 0.0)
+            cat_rows = [
+                {
+                    "label": k,
+                    "count": int(v["count"]),
+                    "invested": v["invested"],
+                    "current": v["current"],
+                    "weight_pct": (v["current"] / alt_current * 100.0) if alt_current > 0 else 0.0,
+                    "pnl_pct": ((v["current"] - v["invested"]) / v["invested"] * 100.0) if v["invested"] > 0 else None,
+                }
+                for k, v in sorted(cat_groups.items(), key=lambda x: x[1]["current"], reverse=True)
+            ]
+            render_breakdown_card(
+                title="Alt Asset Categories",
+                subtitle="Share of alt bucket",
+                rows=cat_rows,
+                bar_color=COLOR_PALETTE[2],
             )
-            st.markdown("##### Category Breakdown")
-            st.dataframe(cat_df, width="stretch", hide_index=True)
-
-        st.divider()
 
     @st.fragment
     def _render_alt_assets_editor() -> None:

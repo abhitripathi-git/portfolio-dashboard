@@ -15,6 +15,7 @@ from core.analytics import (
     compare_combined_portfolio_vs_benchmark,
     compare_mf_vs_benchmark,
 )
+from ui.components import render_kpi_grid
 from ui.data_service import (
     get_cached_tab_metadata,
     get_data_version,
@@ -95,49 +96,37 @@ def _render_section1_results(
             f"`{', '.join(excluded_scrips)}` · Remaining active scrips: **{len(res.get('included_symbols', []))}**"
         )
 
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    with m1:
-        st.metric(
-            "Portfolio TWR",
-            format_pct(summary.get("portfolio_twr_pct")),
-            delta=f"Simple: {format_pct(summary.get('portfolio_simple_return_pct'))}",
-            delta_color="off",
-        )
-    with m2:
-        st.metric(
-            "Portfolio XIRR",
-            format_xirr(summary.get("portfolio_xirr")),
-            delta=f"Mode: {summary.get('mode', '—')}",
-            delta_color="off",
-        )
-    with m3:
-        st.metric(
-            f"{summary.get('benchmark_label', bench_key)}",
-            format_pct(summary.get("benchmark_twr_pct")),
-            delta=f"XIRR: {format_xirr(summary.get('benchmark_xirr'))}",
-            delta_color="off",
-        )
-    with m4:
-        st.metric(
-            "Alpha (TWR)",
-            format_pct(summary.get("alpha_twr_pct")),
-            delta="vs Benchmark",
-            delta_color="off",
-        )
-    with m5:
-        st.metric(
-            "Alpha (XIRR)",
-            format_pct(summary.get("alpha_xirr_pct")),
-            delta="Annualized",
-            delta_color="off",
-        )
-    with m6:
-        st.metric(
-            "End Value vs Matched",
-            format_inr(summary.get("portfolio_end_value")),
-            delta=f"Bench: {format_inr(summary.get('benchmark_matched_value'))}",
-            delta_color="off",
-        )
+    alpha_twr = summary.get("alpha_twr_pct")
+    alpha_xirr = summary.get("alpha_xirr_pct")
+    render_kpi_grid(
+        [
+            {
+                "label": "Portfolio TWR",
+                "value": format_pct(summary.get("portfolio_twr_pct")),
+                "sub": f"XIRR: {format_xirr(summary.get('portfolio_xirr'))}",
+                "tone": "pos" if (summary.get("portfolio_twr_pct") or 0) > 0 else ("neg" if (summary.get("portfolio_twr_pct") or 0) < 0 else "neu"),
+            },
+            {
+                "label": summary.get("benchmark_label", bench_key),
+                "value": format_pct(summary.get("benchmark_twr_pct")),
+                "sub": f"XIRR: {format_xirr(summary.get('benchmark_xirr'))}",
+                "tone": "neu",
+            },
+            {
+                "label": "Alpha (TWR)",
+                "value": format_pct(alpha_twr),
+                "sub": f"XIRR Alpha: {format_pct(alpha_xirr)}",
+                "tone": "pos" if (alpha_twr or 0) > 0 else ("neg" if (alpha_twr or 0) < 0 else "neu"),
+            },
+            {
+                "label": "Ending Value",
+                "value": format_inr(summary.get("portfolio_end_value")),
+                "sub": f"Matched Bench: {format_inr(summary.get('benchmark_matched_value'))}",
+                "tone": "neu",
+            },
+        ],
+        cols=4,
+    )
 
     if warnings:
         with st.expander(f"Simulation Notes ({len(warnings)})", expanded=False):
@@ -316,7 +305,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         )
 
     db_path = selection.db_path
-    version = get_data_version()
+    version = get_data_version(db_path)
     meta = get_cached_tab_metadata(
         owner=selection.owner,
         account_id=selection.account_id,
@@ -331,19 +320,17 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
     if not all_symbols and not mf_holdings:
         st.info(
             "No holdings or transactions found yet for this owner. "
-            "Upload a 5paisa tradebook/holdings file or add manual trades in **Upload & Refresh** "
+            "Upload a 5paisa tradebook/holdings file or add manual trades in **Data** "
             "to run benchmark simulations."
         )
         return
 
-    # Controls row
-    c1, c1b, c2, c3, c4, c5 = st.columns([1.05, 0.95, 0.75, 1.25, 1.15, 0.8])
+    # Calm single-row primary controls + clean 'More Filters' popover
     benchmark_keys = list(BENCHMARKS.keys())
     default_idx = benchmark_keys.index("NIFTY_MIDCAP_150") if "NIFTY_MIDCAP_150" in benchmark_keys else 0
     sec_options = ["NONE"] + benchmark_keys
     default_sec_idx = sec_options.index("NIFTY_50") if "NIFTY_50" in sec_options else 0
 
-    # Build dynamic scope options (Overall Total, India Total, India Direct, Foreign, Advisory)
     scope_options: list[tuple[str, str, str | None, str | None, bool]] = [
         ("OVERALL", "Overall Portfolio (All)", None, None, True),
         ("INDIA_ALL", "Region: India (Direct + MFs)", "India", None, True),
@@ -353,32 +340,25 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
     for adv in advisors_present:
         scope_options.append((f"ADV:{adv}", f"Advisory: {adv}", None, adv, False))
 
+    c1, c2, c3, c4, c5 = st.columns([1.4, 0.85, 1.5, 0.9, 0.95], vertical_alignment="bottom")
     with c1:
         bench_key = st.selectbox(
-            "Primary Benchmark",
+            "Benchmark",
             options=benchmark_keys,
             index=default_idx,
             format_func=lambda k: BENCHMARKS[k]["label"],
             key="bench_select",
         )
-    with c1b:
-        sec_bench_key = st.selectbox(
-            "Secondary Benchmark",
-            options=sec_options,
-            index=default_sec_idx,
-            format_func=lambda k: "None" if k == "NONE" else BENCHMARKS[k]["label"],
-            key="bench_sec_select",
-        )
     with c2:
         preset = st.selectbox(
-            "Date Window",
+            "Window",
             options=["1M", "3M", "6M", "YTD", "1Y", "All", "Custom"],
             index=4,
             key="bench_preset",
         )
     with c3:
         selected_scope = st.selectbox(
-            "Portfolio Scope",
+            "Scope",
             options=scope_options,
             index=0,
             format_func=lambda opt: opt[1],
@@ -386,20 +366,41 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             help="Pick Overall Portfolio (Equities + ETFs + MFs) or isolate India, Foreign, or an Advisory sleeve.",
         )
     with c4:
-        excluded_scrips = st.multiselect(
-            "Exclude Scrips",
-            options=all_symbols,
-            default=[],
-            placeholder="Exclude stocks...",
-            key="bench_exclude_scrips",
-        )
-    with c5:
-        chart_mode = st.radio(
+        chart_mode = st.selectbox(
             "Scale",
             options=["Base 100", "₹ Value"],
-            horizontal=True,
+            index=0,
             key="bench_chart_mode",
         )
+    scope_code, scope_label, scope_region, scope_adv, scope_inc_mf = selected_scope
+    with c5:
+        with st.popover("More Filters", width="stretch"):
+            sec_bench_key = st.selectbox(
+                "Secondary Benchmark",
+                options=sec_options,
+                index=default_sec_idx,
+                format_func=lambda k: "None" if k == "NONE" else BENCHMARKS[k]["label"],
+                key="bench_sec_select",
+            )
+            excluded_scrips = st.multiselect(
+                "Exclude Scrips",
+                options=all_symbols,
+                default=[],
+                placeholder="Exclude stocks...",
+                key="bench_exclude_scrips",
+            )
+            adjust_splits = st.checkbox(
+                "Adjust tradebook quantities for stock splits",
+                value=True,
+                key="bench_adjust_splits",
+            )
+            overlay_overall = False
+            if scope_code != "OVERALL":
+                overlay_overall = st.checkbox(
+                    "Overlay Overall Portfolio line",
+                    value=False,
+                    key="bench_overlay_overall",
+                )
 
     today = date.today()
     custom_start = today - timedelta(days=365)
@@ -419,23 +420,6 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 value=today,
                 max_value=today,
                 key="bench_custom_end",
-            )
-
-    scope_code, scope_label, scope_region, scope_adv, scope_inc_mf = selected_scope
-    chk1, chk2 = st.columns([1.8, 1.5])
-    with chk1:
-        adjust_splits = st.checkbox(
-            "Adjust tradebook quantities for corporate stock splits",
-            value=True,
-            key="bench_adjust_splits",
-        )
-    with chk2:
-        overlay_overall = False
-        if scope_code != "OVERALL":
-            overlay_overall = st.checkbox(
-                "Overlay Overall Portfolio line",
-                value=False,
-                key="bench_overlay_overall",
             )
 
     start_iso, end_iso = _resolve_date_window(preset, custom_start, custom_end)

@@ -449,7 +449,7 @@ def sync_data_to_github_private_repo(
     import sqlite3
     from datetime import datetime
 
-    target_url = (repo_url or _resolve_data_repo_url()).strip()
+    target_url = (_resolve_data_repo_url() if repo_url is None else repo_url).strip()
     if not target_url:
         return {"ok": False, "skipped": True, "message": "No private data repo URL configured."}
 
@@ -644,7 +644,7 @@ def pull_data_from_cloud(
     import sqlite3
     from datetime import datetime
 
-    target_url = (repo_url or _resolve_data_repo_url()).strip()
+    target_url = (_resolve_data_repo_url() if repo_url is None else repo_url).strip()
     work_dir = Path(stage_dir or (BASE_DIR / "data" / ".data_repo_sync"))
     work_dir.mkdir(parents=True, exist_ok=True)
     env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}

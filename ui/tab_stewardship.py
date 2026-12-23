@@ -23,18 +23,16 @@ def render_stewardship_tab(
     """Render the 1-second MF Intelligence Super-Prompt Studio for ChatGPT / Claude / Gemini Web."""
     st.markdown(
         """
-        <div style="border:1px solid rgba(99,102,241,0.28);border-radius:14px;padding:16px 20px;
-                    margin-bottom:14px;background:linear-gradient(135deg, rgba(30,41,59,0.72), rgba(15,23,42,0.88));">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-            <div style="font-size:1.22rem;font-weight:700;letter-spacing:-0.01em;">
+        <div class="ui-card" style="margin-bottom:0.9rem;">
+          <div class="ui-card-head">
+            <span style="font-size:1.12rem;font-weight:720;letter-spacing:-0.015em;">
               Mutual Fund Intelligence &amp; Frontier Prompt Builder
-            </div>
-            <span style="font-size:0.76rem;color:#86efac;background:rgba(34,197,94,0.14);border:1px solid rgba(34,197,94,0.35);
-                         border-radius:999px;padding:3px 10px;">
+            </span>
+            <span class="attn-pill ok">
               ~1.5s Live Fetch · Paste into ChatGPT / Claude / Gemini
             </span>
           </div>
-          <div style="font-size:0.88rem;color:#94a3b8;line-height:1.45;margin-top:5px;">
+          <div class="ui-card-sub" style="font-size:0.86rem;line-height:1.45;opacity:0.78;">
             Assembles your live AMC holdings, AUM, turnover, manager tenures, snapshot diffs, Direct+MF crowding
             (incl. Capitalmind point-in-time look-through, excl. from structural overlap), approved theses &amp; full
             CIO instructions into one ready-to-paste prompt — zero slow API waits or 503 limits.
@@ -104,9 +102,9 @@ def render_stewardship_tab(
     if not packet:
         st.markdown(
             """
-            <div style="border:1px dashed rgba(148,163,184,0.3);border-radius:12px;padding:24px;margin-top:10px;text-align:center;">
-              <div style="font-weight:600;font-size:1.05rem;margin-bottom:6px;">One-Click Prompt for ChatGPT / Claude / Gemini</div>
-              <div style="color:#94a3b8;font-size:0.90rem;max-width:700px;margin:0 auto;line-height:1.55;">
+            <div class="ui-card" style="border-style:dashed;padding:24px;margin-top:10px;text-align:center;">
+              <div style="font-weight:650;font-size:1.02rem;margin-bottom:6px;">One-Click Prompt for ChatGPT / Claude / Gemini</div>
+              <div class="ui-card-sub" style="font-size:0.88rem;max-width:700px;margin:0 auto;line-height:1.55;">
                 Click <strong>Build Prompt Packet</strong> above (~1.5s). It pulls fresh live disclosures, computes
                 your point-in-time look-through and diffs, and gives you a 1-click copy block engineered for
                 frontier models with live web search.
