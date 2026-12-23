@@ -594,40 +594,60 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
     )
     db_path = selection.db_path
 
-    col_file, col_opts = st.columns([1.3, 1.0])
-    with col_file:
+    with st.container(border=True):
+        # Row 1: 3 equal-width inputs on one aligned baseline
+        c_own, c_brk, c_pw = st.columns(3, vertical_alignment="bottom")
+        with c_own:
+            owner_name = _owner_picker("smart", db_path, selection.owner)
+        with c_brk:
+            broker = st.text_input("Broker", value="5paisa", key="smart_broker").strip() or "5paisa"
+        with c_pw:
+            pdf_pw = st.text_input(
+                "PDF Password (optional)",
+                type="password",
+                placeholder="For CAS / locked PDF",
+                key="smart_pdf_password",
+            )
+
+        # Row 2: Full-width dropzone (no dead vertical gap beside stacked inputs)
         up_files = st.file_uploader(
             "Drag & drop one or more CSV, Excel, or PDF files",
             type=["xlsx", "xls", "csv", "pdf"],
             accept_multiple_files=True,
             key="smart_auto_uploader",
         )
-    with col_opts:
-        owner_name = _owner_picker("smart", db_path, selection.owner)
-        c_b, c_pw = st.columns(2)
-        with c_b:
-            broker = st.text_input("Broker", value="5paisa", key="smart_broker").strip() or "5paisa"
-        with c_pw:
-            pdf_pw = st.text_input(
-                "PDF Password (opt.)",
-                type="password",
-                placeholder="For CAS / locked PDF",
-                key="smart_pdf_password",
-            )
-        cb1, cb2 = st.columns(2)
-        with cb1:
+
+        # Row 3: Balanced options + action buttons on one horizontal baseline
+        c_eq, c_mf, c_prev, c_imp = st.columns([1.15, 1.15, 0.95, 1.2], vertical_alignment="center")
+        with c_eq:
             replace_holdings = st.checkbox(
                 "Replace equity holdings",
                 value=False,
                 key="smart_replace_holdings",
                 help="Clears existing equity holdings for this account before importing.",
             )
-        with cb2:
+        with c_mf:
             replace_mf = st.checkbox(
                 "Replace MF holdings",
                 value=False,
                 key="smart_replace_mf",
                 help="Clears existing MF holdings for this account before importing.",
+            )
+        has_files = bool(up_files)
+        with c_prev:
+            prev_clicked = st.button(
+                "Analyze / Preview",
+                width="stretch",
+                key="smart_preview_btn",
+                disabled=not has_files,
+            )
+        with c_imp:
+            imp_clicked = st.button(
+                "Import Recognized Files",
+                type="primary",
+                width="stretch",
+                key="smart_import_btn",
+                disabled=not has_files,
             )
 
     if not up_files:
@@ -640,51 +660,48 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
         st.session_state.pop("smart_upload_preview", None)
         st.session_state["smart_upload_sig"] = file_sig
 
-    b_prev, b_imp, _ = st.columns([1.1, 1.3, 1.8])
-    with b_prev:
-        if st.button("Analyze / Preview", width="stretch", key="smart_preview_btn"):
-            with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
-                payload = [(f.name, f.getvalue()) for f in up_files]
-                st.session_state["smart_upload_preview"] = parse_smart_upload_batch(
-                    payload, pdf_password=pdf_pw or None
-                )
+    if prev_clicked:
+        with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
+            payload = [(f.name, f.getvalue()) for f in up_files]
+            st.session_state["smart_upload_preview"] = parse_smart_upload_batch(
+                payload, pdf_password=pdf_pw or None
+            )
 
-    with b_imp:
-        if st.button("Import Recognized Files", type="primary", width="stretch", key="smart_import_btn"):
-            if not owner_name:
-                st.error("Please enter an owner name.")
-            else:
-                preview = st.session_state.get("smart_upload_preview")
-                if preview is None:
-                    with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
-                        payload = [(f.name, f.getvalue()) for f in up_files]
-                        preview = parse_smart_upload_batch(payload, pdf_password=pdf_pw or None)
-                        st.session_state["smart_upload_preview"] = preview
-                try:
-                    with st.spinner("Importing core rows & summary-only tax patches..."):
-                        res = apply_smart_upload_batch(
-                            result=preview,
-                            owner=owner_name,
-                            db_path=db_path,
-                            broker=broker,
-                            pdf_password=pdf_pw or None,
-                            replace_holdings=replace_holdings,
-                            replace_mf=replace_mf,
-                            rebuild_holdings=True,
-                        )
-                    invalidate_all_caches(clear_live_market=False)
-                    st.session_state.pop("smart_upload_preview", None)
-                    st.success(
-                        f"Imported batch for **{res['account']['owner']}** "
-                        f"(`{res['account']['account_name']}`) · "
-                        f"{res['duplicates_skipped']} duplicate(s) skipped"
-                        + (f" · Tax FYs updated: {', '.join(res['tax_updated_fys'])}" if res["tax_updated_fys"] else "")
+    if imp_clicked:
+        if not owner_name:
+            st.error("Please enter an owner name.")
+        else:
+            preview = st.session_state.get("smart_upload_preview")
+            if preview is None:
+                with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
+                    payload = [(f.name, f.getvalue()) for f in up_files]
+                    preview = parse_smart_upload_batch(payload, pdf_password=pdf_pw or None)
+                    st.session_state["smart_upload_preview"] = preview
+            try:
+                with st.spinner("Importing core rows & summary-only tax patches..."):
+                    res = apply_smart_upload_batch(
+                        result=preview,
+                        owner=owner_name,
+                        db_path=db_path,
+                        broker=broker,
+                        pdf_password=pdf_pw or None,
+                        replace_holdings=replace_holdings,
+                        replace_mf=replace_mf,
+                        rebuild_holdings=True,
                     )
-                    with st.expander("Import details", expanded=True):
-                        for act in res["actions"]:
-                            st.caption(f"• {act}")
-                except Exception as exc:
-                    st.error(f"Smart import failed: {exc}")
+                invalidate_all_caches(clear_live_market=False)
+                st.session_state.pop("smart_upload_preview", None)
+                st.success(
+                    f"Imported batch for **{res['account']['owner']}** "
+                    f"(`{res['account']['account_name']}`) · "
+                    f"{res['duplicates_skipped']} duplicate(s) skipped"
+                    + (f" · Tax FYs updated: {', '.join(res['tax_updated_fys'])}" if res["tax_updated_fys"] else "")
+                )
+                with st.expander("Import details", expanded=True):
+                    for act in res["actions"]:
+                        st.caption(f"• {act}")
+            except Exception as exc:
+                st.error(f"Smart import failed: {exc}")
 
     preview = st.session_state.get("smart_upload_preview")
     if preview is not None:
@@ -733,6 +750,7 @@ def render_upload_tab(selection: SidebarSelection) -> None:
     """Render the Upload & Refresh tab."""
     st.subheader(f"Upload, Manual Trades & Data Manager (`{selection.db_path.name}`)")
     _render_smart_upload_section(selection)
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     with st.expander("Manual Single-File Uploaders (5paisa / CAMS CAS)", expanded=False):
         _render_fivepaisa_section(selection)
         st.divider()
