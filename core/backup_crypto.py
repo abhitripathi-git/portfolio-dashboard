@@ -20,8 +20,22 @@ _PBKDF2_ITERATIONS = 390_000
 
 
 def get_backup_passphrase(explicit: str | None = None) -> str | None:
-    """Return configured backup passphrase from explicit arg or `BACKUP_PASSPHRASE` env var."""
-    val = explicit if explicit is not None else os.environ.get("BACKUP_PASSPHRASE")
+    """Return configured backup passphrase from explicit arg, env var, or local `.env`."""
+    if explicit is not None:
+        cleaned = str(explicit).strip()
+        return cleaned or None
+    val = os.environ.get("BACKUP_PASSPHRASE")
+    if not val:
+        try:
+            from dotenv import load_dotenv
+            from config import BASE_DIR
+
+            env_path = BASE_DIR / ".env"
+            if env_path.exists():
+                load_dotenv(dotenv_path=env_path, override=False)
+                val = os.environ.get("BACKUP_PASSPHRASE")
+        except Exception:
+            pass
     cleaned = str(val or "").strip()
     return cleaned or None
 

@@ -493,22 +493,45 @@ def sync_data_to_github_private_repo(
 
     subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
 
-    # Atomic SQLite backup copy + concise README
-    db_dest = work_dir / "portfolio.db"
+    # Atomic SQLite backup copy (+ optional Fernet encryption) & concise README
+    from core.backup_crypto import encrypt_file, get_backup_passphrase
+
+    tmp_plain = work_dir / ".portfolio.db.snapshot.tmp"
     src_conn = sqlite3.connect(str(db_path))
-    dst_conn = sqlite3.connect(str(db_dest))
+    dst_conn = sqlite3.connect(str(tmp_plain))
     try:
         src_conn.backup(dst_conn)
     finally:
         dst_conn.close()
         src_conn.close()
 
+    effective_pass = get_backup_passphrase()
+    plain_dest = work_dir / "portfolio.db"
+    enc_dest = work_dir / "portfolio.db.enc"
+    if effective_pass:
+        encrypt_file(tmp_plain, enc_dest, effective_pass)
+        tmp_plain.unlink(missing_ok=True)
+        plain_dest.unlink(missing_ok=True)
+        subprocess.run(["git", "rm", "-f", "--ignore-unmatch", "portfolio.db"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        db_file_name = "portfolio.db.enc"
+        enc_note = " (encrypted with BACKUP_PASSPHRASE)"
+    else:
+        tmp_plain.replace(plain_dest)
+        try:
+            os.chmod(plain_dest, 0o600)
+        except OSError:
+            pass
+        enc_dest.unlink(missing_ok=True)
+        subprocess.run(["git", "rm", "-f", "--ignore-unmatch", "portfolio.db.enc"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+        db_file_name = "portfolio.db"
+        enc_note = ""
+
     (work_dir / "README.md").write_text(
-        f"# Portfolio Dashboard Private DB Backup\n\nLatest atomic `portfolio.db` snapshot synced at `{ts}`.\n",
+        f"# Portfolio Dashboard Private DB Backup\n\nLatest atomic `{db_file_name}` snapshot synced at `{ts}`{enc_note}.\n",
         encoding="utf-8",
     )
 
-    subprocess.run(["git", "add", "portfolio.db", "README.md"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    subprocess.run(["git", "add", db_file_name, "README.md"], cwd=str(work_dir), env=env, capture_output=True, text=True)
     cmt_res = subprocess.run(
         ["git", "commit", "-m", f"Latest DB snapshot ({ts})"],
         cwd=str(work_dir),
@@ -652,6 +675,7 @@ def pull_data_from_cloud(
     source_db: Path | None = None
     source_label = ""
 
+    decrypted_tmp: Path | None = None
     if target_url:
         if not (work_dir / ".git").exists():
             subprocess.run(["git", "init"], cwd=str(work_dir), env=env, capture_output=True, text=True)
@@ -668,14 +692,31 @@ def pull_data_from_cloud(
             )
             if fetch_res.returncode == 0:
                 subprocess.run(["git", "checkout", "-B", "main", "FETCH_HEAD"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+                enc_cand = work_dir / "portfolio.db.enc"
                 cand = work_dir / "portfolio.db"
-                if cand.exists() and cand.stat().st_size > 0:
+                if enc_cand.exists() and enc_cand.stat().st_size > 0:
+                    from core.backup_crypto import decrypt_file, get_backup_passphrase
+
+                    passphrase = get_backup_passphrase()
+                    if not passphrase:
+                        return {
+                            "ok": False,
+                            "message": "Found encrypted GitHub data repo backup (portfolio.db.enc), but BACKUP_PASSPHRASE is not set in .env.",
+                        }
+                    decrypted_tmp = Path(db_path).parent / ".portfolio.db.decrypted.tmp"
+                    try:
+                        decrypt_file(enc_cand, decrypted_tmp, passphrase)
+                    except ValueError as exc:
+                        decrypted_tmp.unlink(missing_ok=True)
+                        return {"ok": False, "message": str(exc)}
+                    source_db = decrypted_tmp
+                    source_label = "Private GitHub Data Repo (encrypted)"
+                elif cand.exists() and cand.stat().st_size > 0:
                     source_db = cand
                     source_label = "Private GitHub Data Repo"
         except subprocess.TimeoutExpired:
             pass
 
-    decrypted_tmp: Path | None = None
     if source_db is None:
         drive_dir = backup_dir or _find_google_drive_backup_dir()
         if drive_dir:
@@ -717,6 +758,10 @@ def pull_data_from_cloud(
         finally:
             d_old.close()
             s_old.close()
+        try:
+            os.chmod(pre_bak, 0o600)
+        except OSError:
+            pass
 
     src_conn = sqlite3.connect(str(source_db))
     dst_conn = sqlite3.connect(str(db_path))
@@ -725,6 +770,10 @@ def pull_data_from_cloud(
     finally:
         dst_conn.close()
         src_conn.close()
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
     if decrypted_tmp is not None:
         decrypted_tmp.unlink(missing_ok=True)
 
