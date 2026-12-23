@@ -49,7 +49,15 @@ def render_stewardship_tab(
         st.info("No mutual fund holdings found for the current scope. Switch owner or load portfolio data first.")
         return
 
-    c_scope, c_snap, c_btn = st.columns([2.2, 1.8, 1.5], vertical_alignment="bottom")
+    c_mode, c_scope, c_btn = st.columns([1.8, 1.8, 1.4], vertical_alignment="bottom")
+    with c_mode:
+        prompt_style = st.segmented_control(
+            "Prompt Mode",
+            options=["30k-ft Pulse (Dry)", "Deep Web Audit"],
+            default="30k-ft Pulse (Dry)",
+            key="steward_prompt_mode",
+        ) or "30k-ft Pulse (Dry)"
+        mode_key = "pulse" if "Pulse" in prompt_style else "deep"
     with c_scope:
         exclude_noise = st.toggle(
             "Core active MFs only (exclude Liquid / Index / <₹2L)",
@@ -64,16 +72,15 @@ def render_stewardship_tab(
             f"**{len(preview_active)} active funds** · {format_inr_compact(total_active_val)}"
             + (f" · {len(preview_skipped)} small/liquid excluded" if preview_skipped else "")
         )
-    with c_snap:
+    with c_btn:
         save_snapshots = st.checkbox(
-            "Save disclosures for next month's diff",
+            "Save disclosures for diff",
             value=True,
             key="steward_save_snap",
-            help="Records new AMC content hashes in SQLite so future prompts highlight exact month-over-month changes.",
+            help="Stores monthly AMC disclosures in SQLite (21-day TTL) so this tab opens instantaneously.",
         )
-    with c_btn:
         build_clicked = st.button(
-            "Build Prompt Packet",
+            "Refresh Disclosures" if mode_key == "deep" else "Rebuild Pulse",
             type="primary",
             icon=":material/content_paste_go:",
             width="stretch",
@@ -82,9 +89,17 @@ def render_stewardship_tab(
 
     _render_thesis_baseline_editor(preview_active, selection.db_path)
 
-    packet_key = f"steward_packet::{selection.owner_label}"
-    if build_clicked:
-        with st.spinner("Fetching live AMC disclosures, computing look-through & building Super-Prompt..."):
+    packet_key = f"steward_packet::{selection.owner_label}::{mode_key}"
+    packet = st.session_state.get(packet_key)
+    # Instant zero-spinner build from saved monthly factsheets on Pulse mode when tab opens
+    if build_clicked or (packet is None and mode_key == "pulse"):
+        use_cached = (mode_key == "pulse" and not build_clicked)
+        spinner_txt = (
+            "Loading saved factsheets..."
+            if use_cached
+            else "Fetching fresh AMC disclosures & building prompt..."
+        )
+        with st.spinner(spinner_txt):
             try:
                 packet = build_mf_intelligence_prompt_packet(
                     mf_holdings=mf_holdings,
@@ -93,13 +108,15 @@ def render_stewardship_tab(
                     exclude_noise=exclude_noise,
                     save_snapshots=save_snapshots,
                     db_path=selection.db_path,
+                    prompt_mode=mode_key,
+                    use_cached_snapshots=use_cached,
+                    max_snapshot_age_days=21,
+                    include_web_intel=(mode_key == "deep"),
                 )
                 st.session_state[packet_key] = packet
             except Exception as exc:
                 st.error(f"Could not build MF Intelligence packet: {exc}")
                 return
-
-    packet = st.session_state.get(packet_key)
     if not packet:
         st.markdown(
             """

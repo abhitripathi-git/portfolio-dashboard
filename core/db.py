@@ -1655,6 +1655,56 @@ def save_mf_source_snapshot(
         return int(cur.lastrowid or 0), True
 
 
+def save_mf_source_snapshots_batch(
+    items: list[dict[str, Any]],
+    db_path: Path | str | None = None,
+) -> int:
+    """Persist multiple MF source snapshots in a single SQLite transaction; returns count inserted."""
+    if not items:
+        return 0
+    now = _utc_now()
+    inserted = 0
+    with get_connection(db_path) as conn:
+        latest_rows = conn.execute(
+            """
+            SELECT s.scheme_key, s.content_hash FROM mf_source_snapshots s
+            INNER JOIN (
+                SELECT scheme_key, MAX(id) AS max_id FROM mf_source_snapshots GROUP BY scheme_key
+            ) m ON s.id = m.max_id
+            """
+        ).fetchall()
+        latest_hashes = {str(r["scheme_key"]).upper(): str(r["content_hash"]) for r in latest_rows}
+        for item in items:
+            sname = str(item.get("scheme_name") or "").strip()
+            skey = sname.upper()
+            chash = str(item.get("content_hash") or "").strip()
+            if not skey or latest_hashes.get(skey) == chash:
+                continue
+            conn.execute(
+                """
+                INSERT INTO mf_source_snapshots (
+                    scheme_key, scheme_name, source_url, doc_date,
+                    portfolio_as_of_date, content_hash, retrieved_at, metrics_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    skey,
+                    sname,
+                    str(item.get("source_url") or "").strip(),
+                    str(item.get("doc_date") or "").strip(),
+                    str(item.get("portfolio_as_of_date") or "").strip(),
+                    chash,
+                    now,
+                    json.dumps(item.get("metrics") or {}, ensure_ascii=False),
+                ),
+            )
+            latest_hashes[skey] = chash
+            inserted += 1
+        conn.commit()
+    return inserted
+
+
 def get_latest_mf_source_snapshots(
     db_path: Path | str | None = None,
 ) -> dict[str, dict[str, Any]]:

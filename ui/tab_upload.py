@@ -31,7 +31,7 @@ from ingestion import (
     parse_manual_trades,
 )
 from ui.components import render_kpi_grid
-from ui.data_service import invalidate_all_caches
+from ui.data_service import cached_data_health, get_data_version, invalidate_all_caches
 from ui.sidebar import SidebarSelection
 
 
@@ -476,8 +476,13 @@ def _render_accounts_aliases_logs(selection: SidebarSelection) -> None:
 
 
 def _render_data_health_section(selection: SidebarSelection) -> None:
-    st.markdown("#### 5. Data Health Diagnostics")
-    health = run_data_health_checks(db_path=selection.db_path)
+    h_hdr, h_btn = st.columns([3.5, 1.0], vertical_alignment="center")
+    with h_hdr:
+        st.markdown("#### 5. Data Health Diagnostics")
+    with h_btn:
+        if st.button("Re-run Checks", key="rerun_health_checks_btn", width="stretch"):
+            cached_data_health.clear()
+    health = cached_data_health(str(selection.db_path), get_data_version(selection.db_path))
     summary = health["summary"]
     render_kpi_grid(
         [

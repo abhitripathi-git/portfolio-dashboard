@@ -256,6 +256,27 @@ def test_build_mf_intelligence_prompt_packet(tmp_path: Path, monkeypatch) -> Non
     assert "450–750 words" in txt
     assert len(get_latest_mf_source_snapshots(db_path=db_path)) == 1
 
+    # Verify dry 'pulse' mode serves cached snapshots with ZERO network call and far fewer tokens
+    monkeypatch.setattr(
+        ms,
+        "fetch_mf_deep_disclosures",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should reuse cached SQLite snapshots!")),
+    )
+    pulse_pkt = ms.build_mf_intelligence_prompt_packet(
+        mf_holdings=[{"scheme_name": "Capitalmind Flexi Cap Fund - Direct Growth", "current_value": 5_000_000}],
+        owner_scope="Combined",
+        save_snapshots=False,
+        db_path=db_path,
+        prompt_mode="pulse",
+        use_cached_snapshots=True,
+        max_snapshot_age_days=21,
+    )
+    assert pulse_pkt["used_cached_snapshots"] is True
+    assert pulse_pkt["prompt_mode"] == "pulse"
+    assert pulse_pkt["char_count"] < pkt["char_count"]
+    assert "Hidden Bet" in pulse_pkt["prompt_text"]
+    assert "Old Bridge" not in pulse_pkt["prompt_text"]
+
 
 def test_sync_data_to_github_private_repo_single_commit(tmp_path: Path) -> None:
     import subprocess

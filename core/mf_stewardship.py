@@ -31,6 +31,7 @@ from core.db import (
     get_latest_mf_source_snapshots,
     get_mf_theses,
     save_mf_source_snapshot,
+    save_mf_source_snapshots_batch,
 )
 from core.market_data import (
     _CACHE,
@@ -752,6 +753,134 @@ def _summarize_direct_equity_context(direct_holdings: list[dict[str, Any]] | Non
     return " · ".join(parts) if parts else "None recorded in this scope"
 
 
+def _schemes_from_cached_snapshots(
+    mf_holdings: list[dict[str, Any]],
+    prev_snapshots: dict[str, dict[str, Any]],
+    exclude_noise: bool = True,
+    min_value_inr: float = 200_000.0,
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Hydrate scheme disclosure records straight from SQLite `mf_source_snapshots` (<10ms, zero network)."""
+    positions, skipped = _aggregate_user_mf_positions(
+        mf_holdings, exclude_noise=exclude_noise, min_value_inr=min_value_inr
+    )
+    if not positions:
+        return [], skipped, True
+    schemes: list[dict[str, Any]] = []
+    missing_any = False
+    for pos in positions:
+        snap = prev_snapshots.get(pos["scheme_name"].upper())
+        if not snap:
+            missing_any = True
+            continue
+        metrics = snap.get("metrics") or {}
+        top_h = list(metrics.get("top_holdings") or [])
+        all_h = list(metrics.get("all_holdings") or top_h)
+        schemes.append(
+            {
+                **pos,
+                "category": str(metrics.get("category") or ""),
+                "aum_cr": float(metrics.get("aum_cr") or 0.0),
+                "expense_ratio": metrics.get("expense_ratio"),
+                "ter_note": "early_small_fund_ignore_high_ter" if 0 < float(metrics.get("aum_cr") or 0.0) < 1000.0 else "established_scale",
+                "portfolio_turnover": metrics.get("portfolio_turnover"),
+                "source_url": str(snap.get("source_url") or ""),
+                "doc_date": str(snap.get("doc_date") or ""),
+                "portfolio_date": str(snap.get("portfolio_as_of_date") or ""),
+                "retrieved_at": str(snap.get("retrieved_at") or ""),
+                "content_hash": str(snap.get("content_hash") or ""),
+                "excluded_from_stock_overlap": _is_capitalmind_scheme(pos["scheme_name"]),
+                "managers": list(metrics.get("managers") or []),
+                "returns": dict(metrics.get("returns") or {}),
+                "web_intel": {},
+                "stock_count": int(metrics.get("stock_count") or 0),
+                "top10_weight_pct": float(metrics.get("top10_weight_pct") or 0.0),
+                "cap_split": dict(metrics.get("cap_split") or {"large": 0.0, "mid": 0.0, "small": 0.0, "cash": 0.0}),
+                "top_sectors": list(metrics.get("top_sectors") or []),
+                "top_holdings": top_h,
+                "all_holdings": all_h,
+            }
+        )
+    return schemes, skipped, missing_any
+
+
+def _build_dry_pulse_prompt(
+    owner_scope: str,
+    review_dt: str,
+    schemes: list[dict[str, Any]],
+    skipped_count: int,
+    direct_holdings: list[dict[str, Any]] | None,
+    xray: dict[str, Any],
+    diff_funds: dict[str, dict[str, Any]],
+    theses_map: dict[str, dict[str, Any]],
+) -> str:
+    """Build an ultra-dry ~180–260 word 30,000-ft CIO Pulse prompt (zero textbook filler, zero redundant dumps)."""
+    mf_total_cr = float(xray.get("total_value_inr") or 0.0) / 1e7
+    cap = xray.get("look_through_cap") or {}
+    sectors_txt = ", ".join(
+        f"{sec['sector']} {sec['weight_pct']:.0f}%"
+        for sec in (xray.get("look_through_sectors") or [])[:4]
+    ) or "N/A"
+    excl_names = [x.split(" - ")[0] for x in (xray.get("excluded_from_stock_overlap") or [])]
+    overlaps = [
+        f"{p['fund_a'].split(' - ')[0]} × {p['fund_b'].split(' - ')[0]} {p['overlap_pct']:.0f}%"
+        for p in (xray.get("pairwise_overlap") or [])[:4]
+        if float(p.get("overlap_pct") or 0.0) >= 15.0
+    ]
+
+    flagged_lines: list[str] = []
+    unchanged_compact: list[str] = []
+    for s in schemes:
+        sname = s["scheme_name"]
+        short = sname.split(" - ")[0].replace(" Fund", "").strip()
+        wt = f"{s.get('portfolio_weight_pct', 0):.0f}%"
+        fd = diff_funds.get(sname) or {}
+        det = _build_deterministic_fund_signals(s, fd)
+        has_real_delta = bool(fd.get("has_prior_snapshot") and fd.get("has_new_source_data") and "No material" not in det["facts_summary"])
+        has_alert = any(
+            kw in f
+            for f in det["structural_flags"]
+            for kw in ("Large AUM", "Extreme tail", "Hyperchurn")
+        )
+        if has_real_delta or has_alert:
+            bits = []
+            if has_real_delta:
+                bits.append(det["facts_summary"])
+            if has_alert:
+                bits.extend(det["structural_flags"])
+            thesis = theses_map.get(sname.upper())
+            if thesis and str(thesis.get("status") or "").lower() == "approved" and thesis.get("invalidation_triggers"):
+                bits.append(f"trigger: {thesis['invalidation_triggers']}")
+            flagged_lines.append(f"- {short} ({wt}): " + " | ".join(bits))
+        else:
+            unchanged_compact.append(f"{short} {wt}")
+
+    lines = [
+        f"Indian active equity MF book ({owner_scope}, {review_dt}): ₹{mf_total_cr:.2f} Cr across {len(schemes)} core funds"
+        + (f" ({skipped_count} liquid/index/<₹2L excluded)." if skipped_count else "."),
+        f"Rest of equity: {_summarize_direct_equity_context(direct_holdings)}.",
+        "Rebalance cadence: annual. Do NOT explain fund strategies, repeat stats below, or suggest buy/sell/trim actions.",
+        "",
+        f"Pre-computed look-through (all active MFs): L/M/S/Cash = {cap.get('large', 0):.0f}/{cap.get('mid', 0):.0f}/{cap.get('small', 0):.0f}/{cap.get('cash', 0):.0f}% | Top sectors: {sectors_txt}.",
+        f"Structural overlap >=15%" + (f" (excl. rapid-churn {', '.join(excl_names)})" if excl_names else "") + ": " + ("; ".join(overlaps) if overlaps else "None."),
+    ]
+    if flagged_lines:
+        lines.append("Changed / flagged funds:")
+        lines.extend(flagged_lines)
+    if unchanged_compact:
+        lines.append("Unchanged core funds (name wt): " + ", ".join(unchanged_compact) + ".")
+
+    lines.extend(
+        [
+            "",
+            "Write a blunt 300–400 word 30,000-ft CIO memo:",
+            "1. **Hidden Bet:** What single macro, factor, or style exposure is this whole book unknowingly concentrating in?",
+            "2. **Blind Spot:** One non-obvious crowding or manager-behavior risk I'm likely missing." + (" (Check latest factsheets/commentary for the flagged funds above only.)" if flagged_lines else ""),
+            "3. **Pre-Mortem:** 2 specific reasons this MF sleeve trails Nifty 500 by >6% over the next 12 months (skip generic 'market crash').",
+        ]
+    )
+    return "\n".join(lines).strip()
+
+
 def build_mf_intelligence_prompt_packet(
     mf_holdings: list[dict[str, Any]],
     owner_scope: str,
@@ -759,45 +888,118 @@ def build_mf_intelligence_prompt_packet(
     exclude_noise: bool = True,
     save_snapshots: bool = True,
     db_path: Path | str = DB_PATH,
+    prompt_mode: str = "deep",
+    use_cached_snapshots: bool = False,
+    max_snapshot_age_days: int = 21,
+    include_web_intel: bool | None = None,
 ) -> dict[str, Any]:
-    """Build a razor-sharp, forest-not-trees CIO Super-Prompt in ~1-2s (0.02s when cached)."""
+    """Build either a super-dry 30k-ft `pulse` prompt or full `deep` CIO prompt.
+
+    When `use_cached_snapshots=True`, serves saved `mf_source_snapshots` in <15ms if fresh
+    (<= `max_snapshot_age_days`) without hitting Groww or Google News RSS.
+    """
     t0 = time.perf_counter()
-    disclosures = fetch_mf_deep_disclosures(
-        mf_holdings,
-        exclude_noise=exclude_noise,
-        include_web_intel=True,
-    )
-    schemes = disclosures["schemes"]
-    if not schemes:
-        raise ValueError("No eligible active Mutual Fund holdings found for this scope.")
+    prev_snapshots = get_latest_mf_source_snapshots(db_path=db_path)
+    want_web = (prompt_mode != "pulse") if include_web_intel is None else bool(include_web_intel)
+
+    used_cache = False
+    skipped: list[str] = []
+    market_regime_hits: list[dict[str, str]] = []
+    schemes: list[dict[str, Any]] = []
+
+    if use_cached_snapshots and prev_snapshots:
+        cand_schemes, cand_skipped, missing_any = _schemes_from_cached_snapshots(
+            mf_holdings, prev_snapshots, exclude_noise=exclude_noise
+        )
+        # Check freshness of oldest retrieved snapshot
+        now_dt = datetime.now()
+        stale = False
+        for cs in cand_schemes:
+            raw_ts = str(cs.get("retrieved_at") or "")[:10]
+            try:
+                if (now_dt.date() - datetime.fromisoformat(raw_ts).date()).days > max_snapshot_age_days:
+                    stale = True
+                    break
+            except ValueError:
+                stale = True
+                break
+        if cand_schemes and not missing_any and not stale:
+            schemes = cand_schemes
+            skipped = cand_skipped
+            used_cache = True
+
+    if not used_cache:
+        disclosures = fetch_mf_deep_disclosures(
+            mf_holdings,
+            exclude_noise=exclude_noise,
+            include_web_intel=want_web,
+        )
+        schemes = disclosures["schemes"]
+        skipped = disclosures["skipped"]
+        market_regime_hits = disclosures.get("market_regime_hits") or []
+        if not schemes:
+            raise ValueError("No eligible active Mutual Fund holdings found for this scope.")
+        if save_snapshots:
+            batch_items = [
+                {
+                    "scheme_name": s["scheme_name"],
+                    "source_url": s.get("source_url", ""),
+                    "doc_date": s.get("doc_date", ""),
+                    "portfolio_as_of_date": s.get("portfolio_date", ""),
+                    "content_hash": s.get("content_hash", ""),
+                    "metrics": {
+                        "category": s.get("category"),
+                        "aum_cr": s.get("aum_cr"),
+                        "expense_ratio": s.get("expense_ratio"),
+                        "portfolio_turnover": s.get("portfolio_turnover"),
+                        "stock_count": s.get("stock_count"),
+                        "top10_weight_pct": s.get("top10_weight_pct"),
+                        "cap_split": s.get("cap_split"),
+                        "top_sectors": s.get("top_sectors"),
+                        "managers": s.get("managers"),
+                        "returns": s.get("returns"),
+                        "top_holdings": (s.get("top_holdings") or [])[:10],
+                        "all_holdings": s.get("all_holdings") or [],
+                    },
+                }
+                for s in schemes
+            ]
+            save_mf_source_snapshots_batch(batch_items, db_path=db_path)
 
     xray = compute_portfolio_xray(schemes, direct_holdings=direct_holdings)
-    prev_snapshots = get_latest_mf_source_snapshots(db_path=db_path)
     diff = compute_snapshot_diff(schemes, prev_snapshots)
     theses_map = get_mf_theses(db_path=db_path)
-
-    if save_snapshots:
-        for s in schemes:
-            save_mf_source_snapshot(
-                scheme_name=s["scheme_name"],
-                source_url=s.get("source_url", ""),
-                doc_date=s.get("doc_date", ""),
-                portfolio_as_of_date=s.get("portfolio_date", ""),
-                content_hash=s.get("content_hash", ""),
-                metrics={
-                    "aum_cr": s.get("aum_cr"),
-                    "stock_count": s.get("stock_count"),
-                    "top10_weight_pct": s.get("top10_weight_pct"),
-                    "cap_split": s.get("cap_split"),
-                    "managers": s.get("managers"),
-                    "top_holdings": (s.get("top_holdings") or [])[:10],
-                },
-                db_path=db_path,
-            )
 
     cap = xray.get("look_through_cap") or {}
     diff_funds = diff.get("fund_diffs") or {}
     review_dt = datetime.now().strftime("%Y-%m-%d")
+
+    if prompt_mode == "pulse":
+        prompt_text = _build_dry_pulse_prompt(
+            owner_scope=owner_scope,
+            review_dt=review_dt,
+            schemes=schemes,
+            skipped_count=len(skipped),
+            direct_holdings=direct_holdings,
+            xray=xray,
+            diff_funds=diff_funds,
+            theses_map=theses_map,
+        )
+        return {
+            "prompt_text": prompt_text,
+            "prompt_mode": "pulse",
+            "used_cached_snapshots": used_cache,
+            "char_count": len(prompt_text),
+            "approx_tokens": max(1, len(prompt_text) // 4),
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "owner_scope": owner_scope,
+            "schemes": schemes,
+            "skipped": skipped,
+            "xray": xray,
+            "diff": diff,
+        }
+
     last_checked_at = max(
         (str(v.get("retrieved_at") or "") for v in prev_snapshots.values()),
         default="",
@@ -833,7 +1035,7 @@ def build_mf_intelligence_prompt_packet(
         "",
         "---",
         "## PORTFOLIO MACRO CONTEXT",
-        f"- **Active MF Sleeve:** `{len(schemes)}` funds totaling `₹{mf_total_cr:.2f} Cr` *(excluded {len(disclosures['skipped'])} liquid/index/<₹2L positions)*",
+        f"- **Active MF Sleeve:** `{len(schemes)}` funds totaling `₹{mf_total_cr:.2f} Cr` *(excluded {len(skipped)} liquid/index/<₹2L positions)*",
         f"- **Rest of Equity Book:** {_summarize_direct_equity_context(direct_holdings)}",
         f"- **Disclosures vs Prior Snapshot:** {'Updated (' + str(diff['changed_schemes_count']) + ' scheme(s) changed)' if diff['any_new_documents'] else 'No new documents since last check' + (f' ({last_checked_at})' if last_checked_at else '')}",
         f"- **MF Point-in-Time Look-Through Cap (all active MFs):** `Large {cap.get('large', 0):.1f}% · Mid {cap.get('mid', 0):.1f}% · Small {cap.get('small', 0):.1f}% · Cash {cap.get('cash', 0):.1f}%`",
@@ -856,7 +1058,7 @@ def build_mf_intelligence_prompt_packet(
             + ", ".join(f"{st['company_name']} `{st['combined_weight_pct']:.1f}%`" for st in major_stock_outliers[:5])
         )
 
-    regime_titles = [h.get("title", "") for h in (disclosures.get("market_regime_hits") or [])[:3] if h.get("title")]
+    regime_titles = [h.get("title", "") for h in market_regime_hits[:3] if h.get("title")]
     if regime_titles:
         lines.append("- **Market Backdrop Leads:** " + " | ".join(regime_titles))
 

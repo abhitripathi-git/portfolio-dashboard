@@ -37,7 +37,7 @@ from ui.sidebar import SidebarSelection
 def _run_section_with_live_poll(state_key: str, body_fn: Any) -> None:
     """Render an @st.fragment section, switching temporarily to 0.4s polling only while background work runs."""
     if st.session_state.get(state_key):
-        @st.fragment(run_every="0.4s")
+        @st.fragment(run_every="0.9s")
         def _live() -> None:
             still_running = body_fn()
             if not still_running:

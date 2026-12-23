@@ -193,7 +193,7 @@ def main() -> None:
     if is_live_refreshing:
         _ready_fn = getattr(_data_service, "is_snapshot_live_ready", None)
         if _ready_fn is not None:
-            @st.fragment(run_every="0.5s")
+            @st.fragment(run_every="0.9s")
             def _poll_live_snapshot() -> None:
                 if _ready_fn(selection.owner, selection.db_path, get_data_version(selection.db_path)):
                     st.rerun(scope="app")

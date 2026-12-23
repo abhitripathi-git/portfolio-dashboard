@@ -598,7 +598,7 @@ def get_enriched_snapshot(
     db_path: Path,
 ) -> dict[str, Any]:
     """Return live snapshot enriched with `extra_data` and optionally filtered to `account_id`."""
-    version = get_data_version()
+    version = get_data_version(db_path)
     raw_snap = cached_snapshot(
         owner=owner,
         include_mf=True,
@@ -614,7 +614,7 @@ def get_enriched_snapshot_progressive(
     db_path: Path,
 ) -> tuple[dict[str, Any], bool]:
     """Return `(snapshot, is_live_refreshing)`: paints instant cached/DB snapshot on cold start while refreshing live prices."""
-    version = get_data_version()
+    version = get_data_version(db_path)
     snap_key = ("snap", owner, True, str(db_path), version)
     with _BG_LOCK:
         cached = _BG_BENCH_RESULTS.get(snap_key)
@@ -743,8 +743,10 @@ def get_cached_tab_metadata(
     }
 
 
-def load_db_status(db_path: Path) -> dict[str, Any]:
-    """Collect lightweight DB stats using single SQL COUNT(*) queries."""
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_db_status(db_path_str: str, version: int) -> dict[str, Any]:
+    _ = version
+    db_path = Path(db_path_str)
     size_bytes = db_path.stat().st_size if db_path.exists() else 0
     accounts_count = eq_count = mf_count = tx_count = aliases_count = 0
     if db_path.exists():
@@ -780,3 +782,17 @@ def load_db_status(db_path: Path) -> dict[str, Any]:
         "last_log": last_log,
         "is_empty": (eq_count == 0 and mf_count == 0 and tx_count == 0),
     }
+
+
+def load_db_status(db_path: Path) -> dict[str, Any]:
+    """Collect lightweight DB stats cached for 60s (busted immediately on DB writes via `get_data_version`)."""
+    return _cached_db_status(str(db_path), get_data_version(db_path))
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_data_health(db_path_str: str, version: int) -> dict[str, Any]:
+    """Cache Data Health diagnostics (incl. PRAGMA integrity_check & Drive stat) for 120s per DB version."""
+    from core.health import run_data_health_checks
+
+    _ = version
+    return run_data_health_checks(db_path=Path(db_path_str))
