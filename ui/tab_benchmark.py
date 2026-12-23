@@ -546,27 +546,35 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             mf_ts = mf_res.get("timeseries", [])
             mf_warns = mf_res.get("warnings", [])
 
-            mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-            with mc1:
-                st.metric("MF Return (TWR)", format_pct(mf_sum.get("portfolio_twr_pct")))
-            with mc2:
-                st.metric("MF XIRR", format_xirr(mf_sum.get("portfolio_xirr")))
-            with mc3:
-                st.metric(
-                    f"{mf_sum.get('benchmark_label', bench_key)}",
-                    format_pct(mf_sum.get("benchmark_twr_pct")),
-                    delta=f"XIRR: {format_xirr(mf_sum.get('benchmark_xirr'))}",
-                    delta_color="off",
-                )
-            with mc4:
-                st.metric("MF Alpha (TWR)", format_pct(mf_sum.get("alpha_twr_pct")))
-            with mc5:
-                st.metric(
-                    "MF End Value",
-                    format_inr(mf_sum.get("portfolio_end_value")),
-                    delta=f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}",
-                    delta_color="off",
-                )
+            render_kpi_grid(
+                [
+                    {
+                        "label": "MF Return (TWR)",
+                        "value": format_pct(mf_sum.get("portfolio_twr_pct")),
+                        "sub": f"XIRR: {format_xirr(mf_sum.get('portfolio_xirr'))}",
+                        "tone": "pos" if (mf_sum.get("portfolio_twr_pct") or 0) > 0 else ("neg" if (mf_sum.get("portfolio_twr_pct") or 0) < 0 else "neu"),
+                    },
+                    {
+                        "label": f"{mf_sum.get('benchmark_label', bench_key)}",
+                        "value": format_pct(mf_sum.get("benchmark_twr_pct")),
+                        "sub": f"XIRR: {format_xirr(mf_sum.get('benchmark_xirr'))}",
+                        "tone": "neu",
+                    },
+                    {
+                        "label": "MF Alpha (TWR)",
+                        "value": format_pct(mf_sum.get("alpha_twr_pct")),
+                        "sub": "vs Benchmark",
+                        "tone": "pos" if (mf_sum.get("alpha_twr_pct") or 0) > 0 else ("neg" if (mf_sum.get("alpha_twr_pct") or 0) < 0 else "neu"),
+                    },
+                    {
+                        "label": "MF End Value",
+                        "value": format_inr(mf_sum.get("portfolio_end_value")),
+                        "sub": f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}",
+                        "tone": "neu",
+                    },
+                ],
+                cols=4,
+            )
 
             if mf_warns:
                 for w in mf_warns:

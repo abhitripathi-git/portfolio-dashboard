@@ -117,11 +117,11 @@ def main() -> None:
         fresh_parts.append(f"{cost_cnt} cost-valued")
     fetched_at = str(snapshot.get("fetched_at") or datetime.now().strftime("%H:%M"))
     if is_live_refreshing:
-        freshness_str = f"cached · {fetched_at} · updating live..."
-        sync_pill = '<span class="owner-pill" style="background:rgba(59,130,246,0.16);color:#93c5fd;border-color:rgba(59,130,246,0.35);">Updating live…</span>'
+        freshness_str = f"cached · updating live…"
+        sync_pill = '<span class="owner-pill">Updating live…</span>'
     else:
-        freshness_str = " · ".join(fresh_parts) + f" · {fetched_at}"
-        sync_pill = ""
+        freshness_str = " · ".join(fresh_parts)
+        sync_pill = f'<span class="live-pill">● Live · {html.escape(fetched_at)}</span>'
 
     title_text = (
         f"{selection.owner_label}’s Portfolio"
@@ -130,14 +130,13 @@ def main() -> None:
     )
     scope_text = selection.account_label if selection.account_id is not None else "All Accounts"
     hero_html = (
-        '<div class="hero-header" style="padding:0.7rem 1.05rem;margin-bottom:0.75rem;">'
+        '<div class="hero-header" style="padding:0.78rem 1.15rem;margin-bottom:0.78rem;border-radius:12px;">'
         '<div>'
         f'<div class="hero-title" style="font-size:1.25rem;">{html.escape(title_text)}</div>'
         f'<div class="hero-sub">{html.escape(scope_text)} · {eq_cnt} Equities · {mf_cnt} MFs · {html.escape(freshness_str)}</div>'
         '</div>'
         '<div class="hero-badges">'
         f'{sync_pill}'
-        f'<span class="owner-pill">{html.escape(selection.owner_label)}</span>'
         '</div>'
         '</div>'
     )

@@ -151,6 +151,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
 
     @st.fragment
     def _render_alt_assets_editor() -> None:
+        st.markdown('<div style="margin-top:0.65rem;"></div>', unsafe_allow_html=True)
         st.markdown("##### Edit & Add Alternative Assets")
         alt_show_meta = st.toggle(
             "Show valuation date & notes",

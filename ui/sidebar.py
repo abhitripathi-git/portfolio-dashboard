@@ -74,6 +74,7 @@ def render_sidebar() -> SidebarSelection:
         account_id, account_label = selected_acct_pair
 
         st.divider()
+        st.caption("Sync & Actions")
         b_refresh, b_restart = st.columns(2)
         with b_refresh:
             if st.button("Refresh", icon=":material/sync:", width="stretch", type="primary", key="sidebar_refresh_btn", help="Clear live price & NAV cache and fetch fresh quotes"):

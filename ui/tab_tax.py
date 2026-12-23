@@ -22,6 +22,7 @@ from ingestion.tax_statements import (
     parse_bank_statement_income,
     parse_fivepaisa_tax_pnl,
 )
+from ui.components import render_kpi_grid
 from ui.formatters import format_inr
 from ui.sidebar import SidebarSelection
 
@@ -73,40 +74,41 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     calc = compute_tax_summary(profile)
     meru = calc["meru"]
 
-    # 1. Top KPI Summary
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        st.metric(
-            "Total Taxable Income",
-            format_inr(calc["total_taxable_income"]),
-            delta=f"Slab: {format_inr(calc['total_slab_income'])}",
-            delta_color="off",
-        )
-    with k2:
-        sr_note = f"Surcharge {calc['uncapped_surcharge_pct']:.0f}% (CG/Div capped {calc['cg_div_surcharge_pct']:.0f}%)"
-        st.metric(
-            "Total Tax Liability",
-            format_inr(calc["total_tax_liability"]),
-            delta=sr_note if calc["surcharge"] > 0 else "4% Cess included",
-            delta_color="off",
-        )
-    with k3:
-        st.metric(
-            "Total Credits (TDS + TCS + Paid)",
-            format_inr(calc["total_tds_tcs"] + calc["advance_tax_paid"]),
-            delta=f"Sal TDS: {format_inr(calc['salary_tds'])} · Other/Paid: {format_inr(calc['non_salary_tds_tcs'] + calc['advance_tax_paid'])}",
-            delta_color="off",
-        )
-    with k4:
-        if calc["refund_due"] > 0:
-            st.metric("Net Refund / Excess Credit", format_inr(calc["refund_due"]), delta="Zero tax due", delta_color="normal")
-        else:
-            st.metric(
-                "Net Tax Remaining",
-                format_inr(calc["net_tax_payable"]),
-                delta="Post all TDS/TCS & Paid",
-                delta_color="inverse" if calc["net_tax_payable"] > 0 else "off",
-            )
+    # 1. Unified Top KPI Summary
+    sr_note = (
+        f"Surcharge {calc['uncapped_surcharge_pct']:.0f}% (CG/Div {calc['cg_div_surcharge_pct']:.0f}%)"
+        if calc["surcharge"] > 0
+        else "4% Cess included"
+    )
+    render_kpi_grid(
+        [
+            {
+                "label": "Total Taxable Income",
+                "value": format_inr(calc["total_taxable_income"]),
+                "sub": f"Slab: {format_inr(calc['total_slab_income'])}",
+                "tone": "neu",
+            },
+            {
+                "label": "Total Tax Liability",
+                "value": format_inr(calc["total_tax_liability"]),
+                "sub": sr_note,
+                "tone": "neu",
+            },
+            {
+                "label": "Total Credits",
+                "value": format_inr(calc["total_tds_tcs"] + calc["advance_tax_paid"]),
+                "sub": f"TDS/TCS + Paid",
+                "tone": "neu",
+            },
+            {
+                "label": "Net Refund" if calc["refund_due"] > 0 else "Net Tax Remaining",
+                "value": format_inr(calc["refund_due"] if calc["refund_due"] > 0 else calc["net_tax_payable"]),
+                "sub": "Zero tax due" if calc["refund_due"] > 0 else "Post TDS/TCS & Paid",
+                "tone": "pos" if calc["refund_due"] > 0 else ("warn" if calc["net_tax_payable"] > 0 else "neu"),
+            },
+        ],
+        cols=4,
+    )
 
     # 2. Smart Next-Action Banner + Quarterly Advance Tax Schedule
     st.markdown("#### Quarterly Advance Tax Schedule (Non-Salary Liability)")
@@ -198,50 +200,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
                 except Exception as exc:
                     st.error(f"Could not parse PDF (check password): {exc}")
-            ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
-            if isinstance(ais_prev, dict):
-                st.caption(f"Detected: **{ais_prev.get('doc_type', 'AIS')}**")
-                prev_rows = [
-                    {"Field": "Dividend Income", "Current DB (₹)": float(profile.get("dividend_income") or 0.0), "PDF (₹)": float(ais_prev.get("dividend_income") or 0.0)},
-                    {"Field": "Bank / FD Interest", "Current DB (₹)": float(profile.get("bank_interest") or 0.0), "PDF (₹)": float(ais_prev.get("bank_interest") or 0.0)},
-                    {"Field": "EPF Taxable Interest", "Current DB (₹)": float(profile.get("epf_interest") or 0.0), "PDF (₹)": float(ais_prev.get("epf_interest") or 0.0)},
-                    {"Field": "LRS TCS (PPFAS GIFT)", "Current DB (₹)": float(profile.get("tds_lrs_tcs") or 0.0), "PDF (₹)": float(ais_prev.get("tds_lrs_tcs") or 0.0)},
-                    {"Field": "Dividend TDS", "Current DB (₹)": float(profile.get("tds_dividend") or 0.0), "PDF (₹)": float(ais_prev.get("tds_dividend") or 0.0)},
-                    {"Field": "Interest TDS", "Current DB (₹)": float(profile.get("tds_interest") or 0.0), "PDF (₹)": float(ais_prev.get("tds_interest") or 0.0)},
-                    {"Field": "Advance Tax Paid", "Current DB (₹)": float(profile.get("advance_tax_paid") or 0.0), "PDF (₹)": float(ais_prev.get("advance_tax_paid") or 0.0)},
-                ]
-                st.dataframe(prev_rows, width="stretch", hide_index=True)
-                if float(ais_prev.get("salary_ytd_info") or 0.0) > 0:
-                    st.caption(
-                        f"Salary YTD seen in PDF: {format_inr(ais_prev['salary_ytd_info'])} "
-                        f"(TDS: {format_inr(ais_prev['salary_tds_ytd_info'])}) — annual Salary setting preserved."
-                    )
-                st.caption("Safe-merge: non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`.")
-                if st.button("Confirm & Safe-Apply PDF", type="primary", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
-                    for key in ("dividend_income", "tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
-                        val = float(ais_prev.get(key) or 0.0)
-                        if val > 0.0:
-                            profile[key] = val
-                    ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
-                    if ais_adv > float(profile.get("advance_tax_paid") or 0.0):
-                        profile["advance_tax_paid"] = ais_adv
-                    existing_ch = list(profile.get("advance_tax_challans") or [])
-                    seen_ch = {(str(c.get("date", "")), str(c.get("ref", "")), round(float(c.get("amount") or 0.0))) for c in existing_ch}
-                    for ch in ais_prev.get("advance_tax_challans") or []:
-                        sig = (str(ch.get("date", "")), str(ch.get("ref", "")), round(float(ch.get("amount") or 0.0)))
-                        if sig not in seen_ch and float(ch.get("amount") or 0.0) > 0:
-                            existing_ch.append(ch)
-                            seen_ch.add(sig)
-                    if existing_ch:
-                        profile["advance_tax_challans"] = existing_ch
-                        profile["advance_tax_paid"] = max(
-                            sum(float(c.get("amount") or 0.0) for c in existing_ch),
-                            float(profile.get("advance_tax_paid") or 0.0),
-                        )
-                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                    st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
-                    st.success(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} values to DB.")
-                    st.rerun()
+            if isinstance(st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}"), dict):
+                st.caption("Preview ready below — review & confirm safe-merge.")
 
     with u3:
         st.markdown("#### HDFC Bank Statement")
@@ -269,6 +229,53 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 st.rerun()
         elif profile.get("last_bank_file"):
             st.caption(f"Last: `{profile['last_bank_file']}`")
+
+    # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
+    ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
+    if isinstance(ais_prev, dict):
+        with st.container(border=True):
+            st.markdown(f"##### Preview: {ais_prev.get('doc_type', 'AIS / Form 26AS')} Safe-Merge")
+            prev_rows = [
+                {"Field": "Dividend Income", "Current DB (₹)": float(profile.get("dividend_income") or 0.0), "PDF (₹)": float(ais_prev.get("dividend_income") or 0.0)},
+                {"Field": "Bank / FD Interest", "Current DB (₹)": float(profile.get("bank_interest") or 0.0), "PDF (₹)": float(ais_prev.get("bank_interest") or 0.0)},
+                {"Field": "EPF Taxable Interest", "Current DB (₹)": float(profile.get("epf_interest") or 0.0), "PDF (₹)": float(ais_prev.get("epf_interest") or 0.0)},
+                {"Field": "LRS TCS (PPFAS GIFT)", "Current DB (₹)": float(profile.get("tds_lrs_tcs") or 0.0), "PDF (₹)": float(ais_prev.get("tds_lrs_tcs") or 0.0)},
+                {"Field": "Dividend TDS", "Current DB (₹)": float(profile.get("tds_dividend") or 0.0), "PDF (₹)": float(ais_prev.get("tds_dividend") or 0.0)},
+                {"Field": "Interest TDS", "Current DB (₹)": float(profile.get("tds_interest") or 0.0), "PDF (₹)": float(ais_prev.get("tds_interest") or 0.0)},
+                {"Field": "Advance Tax Paid", "Current DB (₹)": float(profile.get("advance_tax_paid") or 0.0), "PDF (₹)": float(ais_prev.get("advance_tax_paid") or 0.0)},
+            ]
+            st.dataframe(prev_rows, width="stretch", hide_index=True)
+            if float(ais_prev.get("salary_ytd_info") or 0.0) > 0:
+                st.caption(
+                    f"Salary YTD seen in PDF: {format_inr(ais_prev['salary_ytd_info'])} "
+                    f"(TDS: {format_inr(ais_prev['salary_tds_ytd_info'])}) — annual Salary setting preserved."
+                )
+            st.caption("Safe-merge: non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`.")
+            if st.button("Confirm & Safe-Apply PDF", type="primary", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
+                for key in ("dividend_income", "tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
+                    val = float(ais_prev.get(key) or 0.0)
+                    if val > 0.0:
+                        profile[key] = val
+                ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
+                if ais_adv > float(profile.get("advance_tax_paid") or 0.0):
+                    profile["advance_tax_paid"] = ais_adv
+                existing_ch = list(profile.get("advance_tax_challans") or [])
+                seen_ch = {(str(c.get("date", "")), str(c.get("ref", "")), round(float(c.get("amount") or 0.0))) for c in existing_ch}
+                for ch in ais_prev.get("advance_tax_challans") or []:
+                    sig = (str(ch.get("date", "")), str(ch.get("ref", "")), round(float(ch.get("amount") or 0.0)))
+                    if sig not in seen_ch and float(ch.get("amount") or 0.0) > 0:
+                        existing_ch.append(ch)
+                        seen_ch.add(sig)
+                if existing_ch:
+                    profile["advance_tax_challans"] = existing_ch
+                    profile["advance_tax_paid"] = max(
+                        sum(float(c.get("amount") or 0.0) for c in existing_ch),
+                        float(profile.get("advance_tax_paid") or 0.0),
+                    )
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
+                st.success(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} values to DB.")
+                st.rerun()
 
     st.divider()
 

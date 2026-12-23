@@ -215,7 +215,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             {
                 "label": "Invested Capital",
                 "value": format_inr(inv_total),
-                "sub": f"{format_inr_compact(inv_total)} cost basis",
+                "sub": f"{format_inr_compact(inv_total)} cost",
                 "tone": "neu",
             },
             {
@@ -227,19 +227,19 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             {
                 "label": "Unrealized Gain",
                 "value": format_inr(pnl_val, signed=True),
-                "sub": f"{format_pct(pnl_pct)} abs · check Benchmarks for XIRR",
+                "sub": f"{format_pct(pnl_pct)} overall",
                 "tone": "pos" if pnl_val > 0 else ("neg" if pnl_val < 0 else "neu"),
             },
             {
-                "label": "Day Change (Eq only)",
+                "label": "Day Change (Eq)",
                 "value": format_inr(day_val, signed=True),
-                "sub": f"{format_pct(day_pct)} · MFs update T-1",
+                "sub": f"{format_pct(day_pct)} today",
                 "tone": "pos" if day_val > 0 else ("neg" if day_val < 0 else "neu"),
             },
             {
                 "label": "Market Split",
                 "value": f"{eq_share:.1f}% Eq/SIF",
-                "sub": f"Eq {format_inr_compact(eq_cur)} · MF {format_inr_compact(mf_cur)}",
+                "sub": f"{format_inr_compact(eq_cur)} / {format_inr_compact(mf_cur)}",
                 "tone": "neu",
             },
         ],

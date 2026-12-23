@@ -268,7 +268,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             owner=selection.owner,
             account_id=selection.account_id,
             db_path_str=str(selection.db_path),
-            version=get_data_version(),
+            version=get_data_version(selection.db_path),
         )
         alt_total = sum(float(r.get("current_value") or 0.0) for r in meta["other_rows"])
         net_worth_total = fin_total + alt_total

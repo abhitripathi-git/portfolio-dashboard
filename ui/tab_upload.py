@@ -30,6 +30,7 @@ from ingestion import (
     parse_fivepaisa_file,
     parse_manual_trades,
 )
+from ui.components import render_kpi_grid
 from ui.data_service import invalidate_all_caches
 from ui.sidebar import SidebarSelection
 
@@ -478,10 +479,14 @@ def _render_data_health_section(selection: SidebarSelection) -> None:
     st.markdown("#### 5. Data Health Diagnostics")
     health = run_data_health_checks(db_path=selection.db_path)
     summary = health["summary"]
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Checks OK", summary.get("ok", 0))
-    s2.metric("Warnings", summary.get("warn", 0))
-    s3.metric("Errors", summary.get("error", 0))
+    render_kpi_grid(
+        [
+            {"label": "Checks OK", "value": str(summary.get("ok", 0)), "sub": "Healthy", "tone": "pos" if summary.get("ok", 0) else "neu"},
+            {"label": "Warnings", "value": str(summary.get("warn", 0)), "sub": "Review if >0", "tone": "warn" if summary.get("warn", 0) else "neu"},
+            {"label": "Errors", "value": str(summary.get("error", 0)), "sub": "Action needed" if summary.get("error", 0) else "Clean", "tone": "neg" if summary.get("error", 0) else "pos"},
+        ],
+        cols=3,
+    )
 
     badge_map = {"ok": "✅", "warn": "⚠️", "error": "❌"}
     for chk in health["checks"]:

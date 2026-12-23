@@ -12,6 +12,7 @@ from core.mf_stewardship import (
     _aggregate_user_mf_positions,
     build_mf_intelligence_prompt_packet,
 )
+from ui.components import render_kpi_grid
 from ui.formatters import format_inr_compact
 from ui.sidebar import SidebarSelection
 
@@ -188,14 +189,19 @@ def _render_packet_output(packet: dict[str, Any]) -> None:
         f"{'New disclosure changes detected' if diff.get('any_new_documents') else 'Matched prior saved snapshots'}"
     )
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Look-Through Large", f"{cap.get('large', 0):.1f}%")
-    k2.metric("Look-Through Mid", f"{cap.get('mid', 0):.1f}%")
-    k3.metric("Look-Through Small", f"{cap.get('small', 0):.1f}%")
-    k4.metric(
-        "Max Verified Overlap",
-        f"{max_pair['overlap_pct']:.1f}%" if max_pair else "0.0%",
-        help="Excludes Capitalmind Flexi Cap from structural stock overlap; Capitalmind IS included in Look-Through Large/Mid/Small & Direct+MF crowding.",
+    render_kpi_grid(
+        [
+            {"label": "Look-Through Large", "value": f"{cap.get('large', 0):.1f}%", "sub": "Direct + MF", "tone": "neu"},
+            {"label": "Look-Through Mid", "value": f"{cap.get('mid', 0):.1f}%", "sub": "Direct + MF", "tone": "neu"},
+            {"label": "Look-Through Small", "value": f"{cap.get('small', 0):.1f}%", "sub": "Direct + MF", "tone": "neu"},
+            {
+                "label": "Max Verified Overlap",
+                "value": f"{max_pair['overlap_pct']:.1f}%" if max_pair else "0.0%",
+                "sub": "Excl. Capitalmind",
+                "tone": "warn" if (max_pair and max_pair["overlap_pct"] > 30) else "neu",
+            },
+        ],
+        cols=4,
     )
 
     with st.expander(f"Inspect Live Disclosure Dates & Snapshot Status ({len(schemes)} funds)", expanded=False):
