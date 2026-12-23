@@ -479,3 +479,245 @@ def compute_non_5paisa_realized_cg(
             if abs(v["stcg"]) > 0.01 or abs(v["ltcg"]) > 0.01
         },
     }
+
+
+def compute_tax_harvesting_plan(
+    owner: str,
+    live_prices: dict[str, float] | None = None,
+    realized_ltcg: float = 0.0,
+    ltcg_exemption_limit: float = 125_000.0,
+    as_of_date: Any = None,
+    db_path: Any = None,
+) -> dict[str, Any]:
+    """Identify open FIFO lots eligible for ₹1.25L Sec 112A LTCG harvesting or tax-loss harvesting.
+
+    - Seeds pre-tradebook `holding_baselines` per `(account_id, symbol)` so legacy lots (e.g., `MON100`)
+      appear cleanly with their baseline `as_of_date` and only replays later transactions.
+    - Handles `BONUS` (adds zero-cost shares) and `SPLIT` (`extra_data.split_ratio` multiplier or delta shares).
+    - Uses `Decimal` for monetary rounding precision.
+    - Recognizes `asset_type = 'SGB'` and flags SGB redemption tax-exemption notes.
+    """
+    import json
+    from collections import defaultdict, deque
+    from datetime import date
+    from decimal import Decimal, ROUND_HALF_UP
+    from core.db import get_connection
+
+    def _d(v: Any) -> Decimal:
+        return Decimal(str(v if v is not None else 0))
+
+    def _r2(v: Decimal) -> float:
+        return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    today = as_of_date or date.today()
+    price_map = {str(k).upper(): _d(v) for k, v in (live_prices or {}).items() if v is not None}
+
+    with get_connection(db_path) as conn:
+        base_rows = conn.execute(
+            """
+            SELECT b.account_id, b.symbol, b.asset_type, b.quantity, b.avg_price, b.invested_value, b.as_of_date
+            FROM holding_baselines b
+            JOIN accounts a ON b.account_id = a.id
+            WHERE LOWER(a.owner) = LOWER(?)
+              AND UPPER(COALESCE(b.asset_type, 'EQUITY')) != 'MF'
+              AND b.quantity > 0
+            ORDER BY b.as_of_date ASC, b.id ASC
+            """,
+            (owner.strip(),),
+        ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT t.account_id, t.symbol, t.asset_type, t.trade_date, t.side, t.quantity, t.amount, t.fees, t.extra_data
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            WHERE LOWER(a.owner) = LOWER(?)
+              AND t.side IN ('BUY', 'SELL', 'BONUS', 'SPLIT')
+              AND UPPER(COALESCE(t.asset_type, 'EQUITY')) != 'MF'
+            ORDER BY t.trade_date ASC, t.id ASC
+            """,
+            (owner.strip(),),
+        ).fetchall()
+
+    lots: dict[tuple[int, str, str], deque[list[Any]]] = defaultdict(deque)
+    baseline_dates: dict[tuple[int, str], str] = {}
+    for br in base_rows:
+        aid = int(br["account_id"])
+        sym = str(br["symbol"]).upper()
+        atype = str(br["asset_type"] or "EQUITY").upper()
+        qty = _d(br["quantity"])
+        if qty <= 0:
+            continue
+        inv = _d(br["invested_value"]) if br["invested_value"] else qty * _d(br["avg_price"])
+        unit_cost = (inv / qty) if qty > 0 else Decimal("0")
+        bdate_str = str(br["as_of_date"])[:10]
+        lots[(aid, sym, atype)].append([qty, unit_cost, date.fromisoformat(bdate_str), True])
+        prev_bd = baseline_dates.get((aid, sym))
+        if prev_bd is None or bdate_str > prev_bd:
+            baseline_dates[(aid, sym)] = bdate_str
+
+    for r in rows:
+        aid = int(r["account_id"])
+        sym = str(r["symbol"]).upper()
+        atype = str(r["asset_type"] or "EQUITY").upper()
+        dt_str = str(r["trade_date"])[:10]
+        bdate = baseline_dates.get((aid, sym))
+        if bdate and dt_str <= bdate:
+            continue
+        key = (aid, sym, atype)
+        side = str(r["side"]).upper()
+        qty = abs(_d(r["quantity"]))
+        amt = abs(_d(r["amount"]))
+        fees = max(Decimal("0"), _d(r["fees"]))
+        if qty <= 0:
+            continue
+        if side == "BUY":
+            lots[key].append([qty, (amt + fees) / qty, date.fromisoformat(dt_str), False])
+        elif side == "BONUS":
+            lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), False])
+        elif side == "SPLIT":
+            raw_extra = r["extra_data"]
+            extra = json.loads(raw_extra) if isinstance(raw_extra, str) and raw_extra else (raw_extra if isinstance(raw_extra, dict) else {})
+            ratio_val = extra.get("split_ratio")
+            if ratio_val is not None:
+                ratio = _d(ratio_val)
+                if ratio > 0:
+                    for lot in lots[key]:
+                        lot[0] = lot[0] * ratio
+                        lot[1] = lot[1] / ratio
+                    continue
+            lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), False])
+        else:
+            rem = qty
+            while rem > 0 and lots[key]:
+                lot = lots[key][0]
+                take = min(rem, lot[0])
+                lot[0] -= take
+                rem -= take
+                if lot[0] <= Decimal("0.000001"):
+                    lots[key].popleft()
+
+    ltcg_gain_lots: list[dict[str, Any]] = []
+    loss_lots: list[dict[str, Any]] = []
+    sgb_lots: list[dict[str, Any]] = []
+    for (_, sym, atype), dq in lots.items():
+        ltp = price_map.get(sym)
+        if ltp is None or ltp <= 0:
+            continue
+        for qty, unit_cost, buy_dt, from_baseline in dq:
+            if qty <= Decimal("0.000001"):
+                continue
+            held_days = (today - buy_dt).days
+            is_lt = held_days > 365
+            gain = qty * (ltp - unit_cost)
+            row_info: dict[str, Any] = {
+                "symbol": sym,
+                "asset_type": atype,
+                "buy_date": buy_dt.isoformat(),
+                "held_days": held_days,
+                "term": "LTCG" if is_lt else "STCG",
+                "qty": float(qty.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)),
+                "buy_price": _r2(unit_cost),
+                "live_price": _r2(ltp),
+                "unrealized_pnl": _r2(gain),
+                "est_tax_impact": 0.0 if atype == "SGB" else _r2(abs(gain) * (Decimal("0.125") if is_lt else Decimal("0.20"))),
+                "source": "baseline" if from_baseline else "transaction",
+            }
+            if atype == "SGB":
+                row_info["note"] = "SGB: capital gains exempt on RBI maturity redemption for individuals."
+                sgb_lots.append(row_info)
+            elif is_lt and gain > 0:
+                ltcg_gain_lots.append(row_info)
+            elif gain < 0:
+                loss_lots.append(row_info)
+
+    ltcg_gain_lots.sort(key=lambda x: x["unrealized_pnl"], reverse=True)
+    loss_lots.sort(key=lambda x: x["unrealized_pnl"])
+
+    remaining_exemption = max(Decimal("0"), _d(ltcg_exemption_limit) - max(Decimal("0"), _d(realized_ltcg)))
+    harvested_gain = Decimal("0")
+    recommended_ltcg_harvest: list[dict[str, Any]] = []
+    for lot in ltcg_gain_lots:
+        if harvested_gain >= remaining_exemption:
+            break
+        recommended_ltcg_harvest.append(lot)
+        harvested_gain += max(Decimal("0"), _d(lot["unrealized_pnl"]))
+
+    total_unrealized_stcl = sum((_d(l["unrealized_pnl"]) for l in loss_lots if l["term"] == "STCG"), Decimal("0"))
+    total_unrealized_ltcl = sum((_d(l["unrealized_pnl"]) for l in loss_lots if l["term"] == "LTCG"), Decimal("0"))
+    return {
+        "owner": owner,
+        "ltcg_exemption_limit": _r2(_d(ltcg_exemption_limit)),
+        "realized_ltcg": _r2(_d(realized_ltcg)),
+        "remaining_ltcg_exemption": _r2(remaining_exemption),
+        "ltcg_candidates": ltcg_gain_lots,
+        "recommended_ltcg_harvest": recommended_ltcg_harvest,
+        "total_harvestable_ltcg": _r2(sum((_d(l["unrealized_pnl"]) for l in ltcg_gain_lots), Decimal("0"))),
+        "loss_candidates": loss_lots,
+        "total_unrealized_stcl": _r2(total_unrealized_stcl),
+        "total_unrealized_ltcl": _r2(total_unrealized_ltcl),
+        "sgb_lots": sgb_lots,
+    }
+
+
+def build_tax_pack_export(
+    owner: str,
+    fy: str,
+    profile: dict[str, Any],
+    summary: dict[str, Any],
+    non_5p_cg: dict[str, Any] | None = None,
+    harvest_plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a structured Tax Pack (Schedule 112A summary, New Regime calc, Meru & Advance Tax) for CA/ITR."""
+    meru = summary.get("meru", {})
+    schedule_112a = [
+        {
+            "section": "112A",
+            "source": "5paisa / Uploaded Profile",
+            "description": "Listed Equity & Equity MF LTCG",
+            "gross_gain": round(float(profile.get("ltcg_equity") or 0.0), 2),
+        }
+    ]
+    for sym, vals in (non_5p_cg or {}).get("symbols", {}).items():
+        if abs(float(vals.get("ltcg") or 0.0)) > 0.01:
+            schedule_112a.append(
+                {
+                    "section": "112A",
+                    "source": "Non-5paisa FIFO",
+                    "description": sym,
+                    "gross_gain": round(float(vals["ltcg"]), 2),
+                }
+            )
+    return {
+        "owner": owner,
+        "financial_year": fy,
+        "regime": "New Tax Regime (115BAC)",
+        "disclaimer": "Estimate only for review/CA preparation — verify against AIS, Form 26AS, and broker Tax P&L.",
+        "summary": {
+            k: summary.get(k)
+            for k in (
+                "total_slab_income",
+                "total_taxable_income",
+                "net_stcg",
+                "net_ltcg",
+                "total_basic_tax",
+                "surcharge",
+                "cess",
+                "total_tax_liability",
+                "total_tds_tcs",
+                "advance_tax_paid",
+                "net_tax_payable",
+                "refund_due",
+            )
+        },
+        "meru_deduction": meru,
+        "schedule_112a": schedule_112a,
+        "advance_tax_quarters": summary.get("quarters", []),
+        "harvesting_summary": {
+            "remaining_ltcg_exemption": (harvest_plan or {}).get("remaining_ltcg_exemption"),
+            "total_harvestable_ltcg": (harvest_plan or {}).get("total_harvestable_ltcg"),
+            "total_unrealized_stcl": (harvest_plan or {}).get("total_unrealized_stcl"),
+            "total_unrealized_ltcl": (harvest_plan or {}).get("total_unrealized_ltcl"),
+        }
+        if harvest_plan is not None
+        else {},
+    }

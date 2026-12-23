@@ -35,6 +35,22 @@ chmod +x "$OUT_DIR/start_dashboard.command" "$OUT_DIR/scripts/package_backup.sh"
     zip -rq "$(basename "$ZIP_PATH")" "$(basename "$OUT_DIR")"
 )
 
+if [ "${ENCRYPT:-0}" = "1" ] || [ -n "${BACKUP_PASSPHRASE:-}" ]; then
+    PY_BIN="$PROJECT_ROOT/.venv/bin/python"
+    [ -x "$PY_BIN" ] || PY_BIN="python3"
+    ENC_PATH="${ZIP_PATH}.enc"
+    if [ -n "${BACKUP_PASSPHRASE:-}" ]; then
+        "$PY_BIN" -c "import sys; from pathlib import Path; sys.path.insert(0, '$PROJECT_ROOT'); from core.backup_crypto import encrypt_file, get_backup_passphrase; encrypt_file(Path('$ZIP_PATH'), Path('$ENC_PATH'), get_backup_passphrase())"
+        rm -f "$ZIP_PATH"
+        echo "Created portable folder: $OUT_DIR"
+        echo "Created encrypted zip:   $ENC_PATH"
+        du -sh "$OUT_DIR" "$ENC_PATH"
+        exit 0
+    else
+        echo "Warning: ENCRYPT=1 requested but BACKUP_PASSPHRASE is empty — leaving unencrypted zip."
+    fi
+fi
+
 echo "Created portable folder: $OUT_DIR"
 echo "Created portable zip:    $ZIP_PATH"
 du -sh "$OUT_DIR" "$ZIP_PATH"

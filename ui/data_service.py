@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _BG_TTL_SECONDS = 900.0
 _BG_LOCK = threading.Lock()
+_CACHE_EPOCH = 0
 _BG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-warm")
 _FG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-fg")
 _SNAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snap-live")
@@ -46,19 +47,43 @@ _CAP_JOBS: dict[tuple[Any, ...], dict[str, Any]] = {}
 DEFAULT_WARMUP_BENCHMARK = "NIFTY_MIDCAP_150"
 
 
-def get_data_version() -> int:
-    return int(st.session_state.get("data_version", 0))
+def _db_file_signature(db_path: Path | str | None = None) -> tuple[int, int, int, int]:
+    """Return `(db_mtime_ns, db_size, wal_mtime_ns, wal_size)` so external MCP writes bust caches immediately."""
+    from config import DB_PATH
+
+    p = Path(db_path) if db_path else DB_PATH
+    try:
+        st_db = p.stat()
+        db_m, db_s = st_db.st_mtime_ns, st_db.st_size
+    except OSError:
+        db_m, db_s = 0, 0
+    wal = p.with_name(p.name + "-wal")
+    try:
+        st_w = wal.stat()
+        w_m, w_s = st_w.st_mtime_ns, st_w.st_size
+    except OSError:
+        w_m, w_s = 0, 0
+    return (db_m, db_s, w_m, w_s)
+
+
+def get_data_version(db_path: Path | str | None = None) -> int:
+    manual_ver = int(st.session_state.get("data_version", 0))
+    sig = _db_file_signature(db_path)
+    # Combine manual UI invalidations with external file/WAL fingerprint (e.g., MCP writes)
+    return abs(hash((manual_ver, sig))) % 1_000_000_000
 
 
 def invalidate_all_caches(clear_live_market: bool = False) -> None:
     """Invalidate Streamlit caches (and optionally the in-memory market TTL cache)."""
+    global _CACHE_EPOCH
     if clear_live_market:
         clear_market_cache()
     with _BG_LOCK:
+        _CACHE_EPOCH += 1
         _BG_BENCH_RESULTS.clear()
         _BG_INFLIGHT_FUTURES.clear()
         _BG_TASK_ERRORS.clear()
-    st.session_state["data_version"] = get_data_version() + 1
+    st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
     st.cache_data.clear()
 
 
@@ -80,21 +105,26 @@ def _ensure_bg_future(
         fut = _BG_INFLIGHT_FUTURES.get(bg_key)
         if fut is None:
             _BG_TASK_ERRORS.pop(bg_key, None)
+            captured_epoch = _CACHE_EPOCH
 
             def _wrapped() -> dict[str, Any]:
                 try:
                     res = fn()
                     with _BG_LOCK:
-                        _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+                        # Guard against stale pre-invalidation writes finishing after cache clear
+                        if _CACHE_EPOCH == captured_epoch:
+                            _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
                     return res
                 except Exception as exc:
                     with _BG_LOCK:
-                        _BG_TASK_ERRORS[bg_key] = str(exc) or type(exc).__name__
+                        if _CACHE_EPOCH == captured_epoch:
+                            _BG_TASK_ERRORS[bg_key] = str(exc) or type(exc).__name__
                     logger.warning("Benchmark task failed for %s: %s", bg_key[:3], exc)
                     raise
                 finally:
                     with _BG_LOCK:
-                        _BG_INFLIGHT_FUTURES.pop(bg_key, None)
+                        if _BG_INFLIGHT_FUTURES.get(bg_key) is fut:
+                            _BG_INFLIGHT_FUTURES.pop(bg_key, None)
 
             fut = executor.submit(_wrapped)
             _BG_INFLIGHT_FUTURES[bg_key] = fut
@@ -188,8 +218,10 @@ def default_warmup_specs(
     ]
 
 
-def _store_bg_if_fresh(bg_key: tuple[Any, ...], res: dict[str, Any]) -> None:
+def _store_bg_if_fresh(bg_key: tuple[Any, ...], res: dict[str, Any], expected_epoch: int | None = None) -> None:
     with _BG_LOCK:
+        if expected_epoch is not None and _CACHE_EPOCH != expected_epoch:
+            return
         _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
 
 
@@ -197,6 +229,8 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
     """Launch non-blocking warmup: 2 priority workers + chained slice jobs using cached market history."""
     if not db_path.exists():
         return
+    with _BG_LOCK:
+        epoch_snap = _CACHE_EPOCH
     today = date.today()
     start_1y = (today - timedelta(days=365)).isoformat()
     end_iso = today.isoformat()
@@ -225,7 +259,7 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
             ),
         ):
             try:
-                _store_bg_if_fresh(follow_key, follow_fn())
+                _store_bg_if_fresh(follow_key, follow_fn(), expected_epoch=epoch_snap)
             except Exception:
                 pass
         return primary
@@ -234,7 +268,11 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
         primary = build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path)
         for win in ("3Y", "6M"):
             try:
-                _store_bg_if_fresh(("mf_peer", owner, win, db_str, version), build_mf_peer_comparison(owner=owner, window=win, db_path=db_path))
+                _store_bg_if_fresh(
+                    ("mf_peer", owner, win, db_str, version),
+                    build_mf_peer_comparison(owner=owner, window=win, db_path=db_path),
+                    expected_epoch=epoch_snap,
+                )
             except Exception:
                 pass
         return primary

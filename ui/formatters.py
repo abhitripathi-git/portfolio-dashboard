@@ -366,6 +366,31 @@ html, body, [class*="css"] {
     st.markdown(css, unsafe_allow_html=True)
 
 
+def inject_privacy_mask_css(enabled: bool) -> None:
+    """When enabled, blur monetary metrics, hero figures, and table cells for safe screenshots."""
+    if not enabled:
+        return
+    st.markdown(
+        """<style>
+[data-testid="stMetricValue"],
+[data-testid="stMetricDelta"],
+[data-testid="stDataFrame"],
+.hero-sub,
+.tech-tile-val {
+    filter: blur(8px);
+    user-select: none;
+    transition: filter 0.18s ease;
+}
+[data-testid="stMetricValue"]:hover,
+[data-testid="stMetricDelta"]:hover,
+[data-testid="stDataFrame"]:hover {
+    filter: blur(0px);
+}
+</style>""",
+        unsafe_allow_html=True,
+    )
+
+
 def format_inr_compact(value: float | int | None) -> str:
     """Format INR compactly in Cr / L for sub-labels (e.g., '₹10.99 Cr')."""
     if value is None:

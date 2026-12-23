@@ -262,6 +262,9 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN advisory_source TEXT NOT NULL DEFAULT 'Self'")
             if "advisory_notes" not in existing_cols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN advisory_notes TEXT NOT NULL DEFAULT ''")
+        tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+        if "import_log_id" not in tx_cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN import_log_id INTEGER")
         if seed_default_owners:
             now = _utc_now()
             for owner in DEFAULT_OWNERS:
@@ -363,8 +366,25 @@ def _resolve_account_ids(
     return None
 
 
-def compute_tx_dedup_hash(tx: dict[str, Any], account_id: int) -> str:
-    """Create a deterministic hash so re-importing overlapping CSVs skips duplicates."""
+def compute_tx_dedup_hash(
+    tx: dict[str, Any],
+    account_id: int,
+    occurrence_idx: int | None = None,
+) -> str:
+    """Create a deterministic hash so re-importing overlapping CSVs skips duplicates.
+
+    Includes `trade_id` / `order_id` when available, and supports `occurrence_idx`
+    so identical anonymous same-day partial fills within a single batch are preserved
+    while still deduplicating exact re-imports of that batch.
+    """
+    extra = tx.get("extra_data") if isinstance(tx.get("extra_data"), dict) else {}
+    trade_ref = str(
+        tx.get("trade_id")
+        or tx.get("order_id")
+        or extra.get("trade_id")
+        or extra.get("order_id")
+        or ""
+    ).strip()
     parts = [
         str(account_id),
         str(tx.get("trade_date", "")).strip(),
@@ -374,6 +394,10 @@ def compute_tx_dedup_hash(tx: dict[str, Any], account_id: int) -> str:
         f"{float(tx.get('price', 0.0)):.4f}",
         str(tx.get("isin", "")).strip().upper(),
     ]
+    if trade_ref:
+        parts.append(f"ref={trade_ref}")
+    elif occurrence_idx is not None and occurrence_idx > 0:
+        parts.append(f"occ={occurrence_idx}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -383,27 +407,51 @@ def insert_transactions(
     source: str = "manual",
     filename: str = "",
     db_path: Path | str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, int]:
-    """Insert transactions with automatic deduplication. Returns inserted/skipped counts."""
+    """Insert transactions with automatic deduplication. Returns inserted/skipped counts.
+
+    Pass an existing `conn` to run inside a caller-managed atomic SQLite transaction.
+    """
     inserted = 0
     skipped = 0
     now = _utc_now()
-    with get_connection(db_path) as conn:
+    owns_conn = conn is None
+    batch_occ: dict[str, int] = {}
+
+    def _run(c: sqlite3.Connection) -> int | None:
+        nonlocal inserted, skipped
+        log_cur = c.execute(
+            """
+            INSERT INTO import_logs (account_id, source_type, filename, rows_inserted, rows_skipped, imported_at)
+            VALUES (?, ?, ?, 0, 0, ?)
+            """,
+            (account_id, f"transactions:{source}", filename, now),
+        )
+        log_id = int(log_cur.lastrowid) if log_cur.lastrowid is not None else None
         for tx in transactions:
             qty = float(tx.get("quantity", 0.0))
             price = float(tx.get("price", 0.0))
             amount = float(tx.get("amount", round(qty * price, 4)))
             fees = float(tx.get("fees", 0.0))
-            dedup_hash = tx.get("dedup_hash") or compute_tx_dedup_hash(tx, account_id)
+            if tx.get("dedup_hash"):
+                dedup_hash = str(tx["dedup_hash"])
+            else:
+                base_hash = compute_tx_dedup_hash(tx, account_id)
+                occ = batch_occ.get(base_hash, 0)
+                batch_occ[base_hash] = occ + 1
+                extra = tx.get("extra_data") if isinstance(tx.get("extra_data"), dict) else {}
+                has_ref = bool(tx.get("trade_id") or tx.get("order_id") or extra.get("trade_id") or extra.get("order_id"))
+                dedup_hash = base_hash if (has_ref or occ == 0) else compute_tx_dedup_hash(tx, account_id, occurrence_idx=occ)
             try:
-                cur = conn.execute(
+                cur = c.execute(
                     """
                     INSERT OR IGNORE INTO transactions (
                         account_id, trade_date, symbol, isin, exchange, asset_type,
                         side, quantity, price, amount, fees, source,
                         region, advisory_source, advisory_notes, dedup_hash,
-                        extra_data, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        extra_data, created_at, import_log_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id,
@@ -424,6 +472,7 @@ def insert_transactions(
                         dedup_hash,
                         _normalize_extra_data(tx.get("extra_data")),
                         now,
+                        log_id,
                     ),
                 )
                 if cur.rowcount > 0:
@@ -433,15 +482,104 @@ def insert_transactions(
             except sqlite3.IntegrityError:
                 skipped += 1
 
-        conn.execute(
-            """
-            INSERT INTO import_logs (account_id, source_type, filename, rows_inserted, rows_skipped, imported_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (account_id, f"transactions:{source}", filename, inserted, skipped, now),
-        )
+        if log_id is not None:
+            c.execute(
+                "UPDATE import_logs SET rows_inserted = ?, rows_skipped = ? WHERE id = ?",
+                (inserted, skipped, log_id),
+            )
+        return log_id
+
+    if owns_conn:
+        with get_connection(db_path) as c:
+            import_log_id = _run(c)
+            c.commit()
+    else:
+        assert conn is not None
+        import_log_id = _run(conn)
+    return {"inserted": inserted, "skipped": skipped, "import_log_id": import_log_id}
+
+
+def preview_transaction_dedup(
+    account_id: int,
+    transactions: list[dict[str, Any]],
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read-only diff preview showing which incoming transactions are new vs duplicates."""
+    if not transactions:
+        return {"total": 0, "new_count": 0, "duplicate_count": 0, "new_rows": [], "duplicate_rows": []}
+    with get_connection(db_path) as conn:
+        existing_hashes = {
+            str(r["dedup_hash"])
+            for r in conn.execute(
+                "SELECT dedup_hash FROM transactions WHERE account_id = ? AND dedup_hash IS NOT NULL",
+                (account_id,),
+            ).fetchall()
+        }
+    seen: set[str] = set(existing_hashes)
+    new_rows: list[dict[str, Any]] = []
+    dup_rows: list[dict[str, Any]] = []
+    for tx in transactions:
+        h = tx.get("dedup_hash") or compute_tx_dedup_hash(tx, account_id)
+        if h in seen:
+            dup_rows.append(tx)
+        else:
+            seen.add(h)
+            new_rows.append(tx)
+    return {
+        "total": len(transactions),
+        "new_count": len(new_rows),
+        "duplicate_count": len(dup_rows),
+        "new_rows": new_rows,
+        "duplicate_rows": dup_rows,
+    }
+
+
+def undo_import_log(
+    import_log_id: int,
+    rebuild_holdings: bool = True,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Roll back transactions created under `import_log_id` and optionally rebuild holdings."""
+    with get_connection(db_path) as conn:
+        log_row = conn.execute(
+            "SELECT * FROM import_logs WHERE id = ?",
+            (int(import_log_id),),
+        ).fetchone()
+        if log_row is None:
+            return {"ok": False, "deleted": 0, "message": f"Import log #{import_log_id} not found."}
+        src_type = str(log_row["source_type"] or "")
+        account_id = log_row["account_id"]
+        notes = str(log_row["notes"] or "")
+        if "[UNDONE]" in notes:
+            return {"ok": False, "deleted": 0, "message": f"Import log #{import_log_id} was already undone."}
+        if not src_type.startswith("transactions:"):
+            return {
+                "ok": False,
+                "deleted": 0,
+                "message": "Undo currently supports transaction imports (`transactions:*`) tagged with import_log_id.",
+            }
+        cur = conn.execute("DELETE FROM transactions WHERE import_log_id = ?", (int(import_log_id),))
+        deleted = int(cur.rowcount or 0)
+        if deleted == 0:
+            return {
+                "ok": False,
+                "deleted": 0,
+                "message": f"No undo-tagged rows found for import log #{import_log_id} (legacy or zero-insert import).",
+            }
+        new_notes = f"{notes} [UNDONE: deleted {deleted} row(s) at {_utc_now()}]".strip()
+        conn.execute("UPDATE import_logs SET notes = ? WHERE id = ?", (new_notes, int(import_log_id)))
         conn.commit()
-    return {"inserted": inserted, "skipped": skipped}
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "deleted": deleted,
+        "account_id": account_id,
+        "message": f"Undid import #{import_log_id}: deleted {deleted} transaction(s).",
+    }
+    if rebuild_holdings and account_id is not None:
+        rebuilt = rebuild_holdings_from_transactions(int(account_id), db_path=db_path)
+        result["rebuilt"] = rebuilt
+    return result
 
 
 def _upsert_equity_table(
@@ -452,14 +590,17 @@ def _upsert_equity_table(
     source: str,
     db_path: Path | str | None,
     log_import_filename: str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, int]:
     """Shared upserter for `holdings` and `holding_baselines` preserving metadata."""
     now = _utc_now()
     upserted = 0
-    with get_connection(db_path) as conn:
+
+    def _run(c: sqlite3.Connection) -> None:
+        nonlocal upserted
         preserved_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
         if replace_existing:
-            for prev_r in conn.execute(
+            for prev_r in c.execute(
                 f"SELECT symbol, asset_type, region, advisory_source, advisory_notes FROM {table} WHERE account_id = ?",
                 (account_id,),
             ).fetchall():
@@ -468,7 +609,7 @@ def _upsert_equity_table(
                     str(prev_r["advisory_source"] or "Self"),
                     str(prev_r["advisory_notes"] or ""),
                 )
-            conn.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
+            c.execute(f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
 
         for h in holdings:
             qty = float(h.get("quantity", 0.0))
@@ -481,7 +622,7 @@ def _upsert_equity_table(
             reg_val = str(h.get("region") or prev_reg or "India").strip()
             adv_src = str(h.get("advisory_source") or prev_adv or "Self").strip()
             adv_notes = str(h.get("advisory_notes") if h.get("advisory_notes") is not None else prev_notes).strip()
-            conn.execute(
+            c.execute(
                 f"""
                 INSERT INTO {table} (
                     account_id, symbol, isin, company_name, exchange, asset_type,
@@ -525,14 +666,20 @@ def _upsert_equity_table(
             upserted += 1
 
         if log_import_filename is not None:
-            conn.execute(
+            c.execute(
                 """
                 INSERT INTO import_logs (account_id, source_type, filename, rows_inserted, rows_skipped, imported_at)
                 VALUES (?, ?, ?, ?, 0, ?)
                 """,
                 (account_id, f"holdings:{source}", log_import_filename, upserted, now),
             )
-        conn.commit()
+
+    if conn is None:
+        with get_connection(db_path) as c:
+            _run(c)
+            c.commit()
+    else:
+        _run(conn)
     return {"upserted": upserted}
 
 
@@ -563,13 +710,16 @@ def upsert_mf_holdings(
     source: str = "cams_cas",
     filename: str = "",
     db_path: Path | str | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, int]:
-    """Insert or update mutual fund holdings for an account."""
+    """Insert or update mutual fund holdings for an account (supports caller-managed `conn`)."""
     now = _utc_now()
     upserted = 0
-    with get_connection(db_path) as conn:
+
+    def _run(c: sqlite3.Connection) -> None:
+        nonlocal upserted
         if replace_account_mf:
-            conn.execute("DELETE FROM mf_holdings WHERE account_id = ?", (account_id,))
+            c.execute("DELETE FROM mf_holdings WHERE account_id = ?", (account_id,))
         for mf in mf_holdings:
             units = float(mf.get("units", 0.0))
             avg_nav = float(mf.get("avg_nav", 0.0))
@@ -578,7 +728,7 @@ def upsert_mf_holdings(
             reg_val = str(mf.get("region") or "India").strip()
             adv_src = str(mf.get("advisory_source") or "Self").strip()
             adv_notes = str(mf.get("advisory_notes") or "").strip()
-            conn.execute(
+            c.execute(
                 """
                 INSERT INTO mf_holdings (
                     account_id, folio_number, scheme_name, amfi_code, isin,
@@ -619,14 +769,20 @@ def upsert_mf_holdings(
             )
             upserted += 1
 
-        conn.execute(
+        c.execute(
             """
             INSERT INTO import_logs (account_id, source_type, filename, rows_inserted, rows_skipped, imported_at)
             VALUES (?, ?, ?, ?, 0, ?)
             """,
             (account_id, f"mf_holdings:{source}", filename, upserted, now),
         )
-        conn.commit()
+
+    if conn is None:
+        with get_connection(db_path) as c:
+            _run(c)
+            c.commit()
+    else:
+        _run(conn)
     return {"upserted": upserted}
 
 
@@ -869,9 +1025,18 @@ def update_advisory_source(
 def rebuild_holdings_from_transactions(
     account_id: int,
     db_path: Path | str | None = None,
+    conn: sqlite3.Connection | None = None,
+    create_backup: bool = True,
 ) -> dict[str, int]:
-    """Recompute net equity holdings (FIFO/weighted avg) from baseline + transactions."""
-    with get_connection(db_path) as conn:
+    """Recompute net equity holdings (weighted avg) from per-symbol baselines + subsequent transactions.
+
+    - Applies each symbol's own `holding_baselines.as_of_date` cutoff so updating one symbol's
+      baseline never skips trades for other symbols.
+    - Supports `side='SPLIT'` with `extra_data.split_ratio` multiplier (e.g., `5.0` for 1:5 split),
+      preserving additive-share compatibility when `split_ratio` is absent.
+    - Pass `conn` to run inside a caller-managed atomic SQLite transaction.
+    """
+    if conn is not None:
         baseline_rows = [
             _row_to_dict(r)
             for r in conn.execute(
@@ -879,17 +1044,40 @@ def rebuild_holdings_from_transactions(
                 (account_id,),
             ).fetchall()
         ]
+        txs = [
+            _row_to_dict(r)
+            for r in conn.execute(
+                """
+                SELECT t.*, a.owner, a.broker, a.account_name
+                FROM transactions t
+                JOIN accounts a ON t.account_id = a.id
+                WHERE t.account_id = ?
+                ORDER BY t.trade_date ASC, t.id ASC
+                """,
+                (account_id,),
+            ).fetchall()
+        ]
+    else:
+        with get_connection(db_path) as c:
+            baseline_rows = [
+                _row_to_dict(r)
+                for r in c.execute(
+                    "SELECT * FROM holding_baselines WHERE account_id = ?",
+                    (account_id,),
+                ).fetchall()
+            ]
+        txs = query_transactions(account_id=account_id, db_path=db_path)
 
     positions: dict[str, dict[str, Any]] = {}
-    max_baseline_date: str | None = None
+    symbol_baseline_dates: dict[str, str] = {}
     for b in baseline_rows:
         sym = str(b["symbol"]).strip().upper()
         qty = float(b.get("quantity", 0.0))
         avg_price = float(b.get("avg_price", 0.0))
         invested = float(b.get("invested_value") or round(qty * avg_price, 2))
         as_of = str(b["as_of_date"])
-        if max_baseline_date is None or as_of > max_baseline_date:
-            max_baseline_date = as_of
+        if sym not in symbol_baseline_dates or as_of > symbol_baseline_dates[sym]:
+            symbol_baseline_dates[sym] = as_of
         positions[sym] = {
             "symbol": sym,
             "isin": b.get("isin", ""),
@@ -906,16 +1094,17 @@ def rebuild_holdings_from_transactions(
             "extra_data": b.get("extra_data") or {},
         }
 
-    txs = query_transactions(account_id=account_id, db_path=db_path)
     for tx in txs:
         if str(tx.get("asset_type") or "EQUITY").strip().upper() == "MF":
             continue
-        if max_baseline_date and str(tx["trade_date"]) <= max_baseline_date:
+        sym = str(tx["symbol"]).strip().upper()
+        sym_bdate = symbol_baseline_dates.get(sym)
+        if sym_bdate and str(tx["trade_date"]) <= sym_bdate:
             continue
-        sym = tx["symbol"]
         side = tx["side"]
         qty = float(tx["quantity"])
         price = float(tx["price"])
+        tx_extra = tx.get("extra_data") if isinstance(tx.get("extra_data"), dict) else {}
         pos = positions.setdefault(
             sym,
             {
@@ -951,8 +1140,18 @@ def rebuild_holdings_from_transactions(
             # Bonus adds free shares, lowering average cost per share
             pos["quantity"] += qty
         elif side == "SPLIT":
-            # Split multiplier stored in quantity if ratio > 0, or additional shares
-            if qty > 0:
+            # Prefer explicit multiplier ratio in extra_data.split_ratio; fall back to additive delta shares
+            raw_ratio = tx_extra.get("split_ratio")
+            if raw_ratio is not None:
+                try:
+                    ratio = float(raw_ratio)
+                except (TypeError, ValueError):
+                    ratio = 0.0
+                if ratio > 0:
+                    pos["quantity"] *= ratio
+                elif qty > 0:
+                    pos["quantity"] += qty
+            elif qty > 0:
                 pos["quantity"] += qty
         elif side == "SELL":
             if pos["quantity"] > 0:
@@ -984,7 +1183,7 @@ def rebuild_holdings_from_transactions(
                 }
             )
     target_path = Path(db_path) if db_path else DB_PATH
-    if target_path.exists() and target_path.resolve() == DB_PATH.resolve():
+    if create_backup and conn is None and target_path.exists() and target_path.resolve() == DB_PATH.resolve():
         bak3 = DATA_DIR / "portfolio.pre_rebuild.3.bak"
         bak2 = DATA_DIR / "portfolio.pre_rebuild.2.bak"
         bak1 = DATA_DIR / "portfolio.pre_rebuild.1.bak"
@@ -999,12 +1198,14 @@ def rebuild_holdings_from_transactions(
         finally:
             dst_conn.close()
             src_conn.close()
-    return upsert_holdings(
+    return _upsert_equity_table(
+        table="holdings",
         account_id=account_id,
         holdings=computed,
-        replace_account_holdings=True,
+        replace_existing=True,
         source="rebuilt_from_transactions",
         db_path=db_path,
+        conn=conn,
     )
 
 

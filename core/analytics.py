@@ -2088,3 +2088,68 @@ def build_mf_peer_comparison(
         "traces": traces,
         "scoreboard": scoreboard,
     }
+
+
+def compute_fee_drag(
+    mf_holdings: list[dict[str, Any]],
+    total_portfolio_value: float = 0.0,
+    advisory_fees_annual: float = 0.0,
+    transaction_fees_annual: float = 0.0,
+    default_direct_ter_pct: float = 0.70,
+    default_regular_ter_pct: float = 1.65,
+) -> dict[str, Any]:
+    """Estimate annual MF expense ratio (TER) drag plus advisory/brokerage fees.
+
+    Reads optional `extra_data.ter_pct` per MF scheme; otherwise infers Direct vs Regular
+    from `scheme_name` and applies conservative defaults.
+    """
+    mf_total_val = 0.0
+    mf_annual_cost = 0.0
+    schemes: list[dict[str, Any]] = []
+    for mf in mf_holdings:
+        val = max(0.0, float(mf.get("current_value") or mf.get("invested_value") or 0.0))
+        if val <= 0:
+            continue
+        name = str(mf.get("scheme_name") or "MF")
+        extra = mf.get("extra_data") if isinstance(mf.get("extra_data"), dict) else {}
+        explicit_ter = extra.get("ter_pct")
+        if explicit_ter is not None and str(explicit_ter).strip() != "":
+            ter_pct = max(0.0, float(explicit_ter))
+            ter_source = "custom"
+        elif "regular" in name.lower():
+            ter_pct = default_regular_ter_pct
+            ter_source = "est-regular"
+        else:
+            ter_pct = default_direct_ter_pct
+            ter_source = "est-direct"
+        cost = val * (ter_pct / 100.0)
+        mf_total_val += val
+        mf_annual_cost += cost
+        schemes.append(
+            {
+                "scheme_name": name,
+                "current_value": round(val, 2),
+                "ter_pct": round(ter_pct, 2),
+                "est_annual_cost": round(cost, 2),
+                "source": ter_source,
+            }
+        )
+
+    adv_fee = max(0.0, float(advisory_fees_annual or 0.0))
+    tx_fee = max(0.0, float(transaction_fees_annual or 0.0))
+    total_annual_drag = mf_annual_cost + adv_fee + tx_fee
+    denom = float(total_portfolio_value) if total_portfolio_value > 0 else mf_total_val
+    mf_weighted_ter_pct = (mf_annual_cost / mf_total_val * 100.0) if mf_total_val > 0 else 0.0
+    total_drag_pct = (total_annual_drag / denom * 100.0) if denom > 0 else 0.0
+
+    schemes.sort(key=lambda r: r["est_annual_cost"], reverse=True)
+    return {
+        "mf_total_value": round(mf_total_val, 2),
+        "mf_annual_ter_cost": round(mf_annual_cost, 2),
+        "mf_weighted_ter_pct": round(mf_weighted_ter_pct, 3),
+        "advisory_fees_annual": round(adv_fee, 2),
+        "transaction_fees_annual": round(tx_fee, 2),
+        "total_annual_drag": round(total_annual_drag, 2),
+        "total_drag_pct": round(total_drag_pct, 3),
+        "schemes": schemes,
+    }

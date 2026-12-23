@@ -5,7 +5,7 @@ A portable, local-first Indian equities, ETFs, and mutual funds portfolio tracke
 - **100% Local SQLite Storage (`data/portfolio.db`)** — holdings, CDSL depository baselines, transactions, mutual fund folios, symbol aliases, and advisory/region tags stay on your Mac.
 - **On-Demand Live Market Data** — stock/ETF prices and index benchmarks come from Yahoo Finance (`yfinance`), and mutual fund NAVs come from AMFI (`mftool`), cached only in memory (never written into SQLite).
 - **Three Ways to Use & Audit:**
-  1. **Visual Streamlit Dashboard (`app.py`)** — Overview KPIs, Advisory & Region breakdowns, Benchmark & Segment Simulator (`Overall Combined` blue line + `India` / `Foreign` / `Advisory` overlay), Holdings & Movers, Alt Assets (NPS/EPFO/PPF/Real Estate), Tax & Advance Tax (FY 2026-27 New Regime, 5paisa/AIS/HDFC scanners, Meru 30% tracker), Upload & Refresh, and hybrid Gemini Chat.
+  1. **Visual Streamlit Dashboard (`app.py`, 8 Tabs)** — Overview KPIs, Advisory & Region breakdowns, Benchmark & Segment Simulator (`Overall Combined` blue line + `India` / `Foreign` / `Advisory` overlay), Holdings & Movers (incl. SIF/SGB & Est. Annual MF Fee Drag), MF Intelligence, Alt Assets (NPS/EPFO/PPF/Real Estate), Tax & Advance Tax (FY 2026-27 New Regime, 5paisa/AIS/HDFC scanners, Meru 30% tracker, ₹1.25L LTCG Harvesting & Tax Pack export), Upload & Data (preview diff, undo import, Data Health Diagnostics), and hybrid Gemini Chat — plus a sidebar **Privacy Mode** blur toggle.
   2. **Local FastMCP Server (`mcp_server.py`)** — ask questions or add monthly trade deltas in plain English inside **Claude Desktop**, **Claude Code**, **Cursor**, or **Antigravity**.
   3. **AI-Ready Documentation** — see [AGENTS.md](AGENTS.md) for the universal AI operating manual & screenshot-to-DB playbooks, [ARCHITECTURE.md](ARCHITECTURE.md) for a full module-by-module audit guide & diagrams, and [CLAUDE.md](CLAUDE.md) for quick invariants.
 
@@ -43,6 +43,7 @@ uv sync --extra dev
 Copy `.env.example` to `.env` (or configure inside the **Ask Gemini → Settings & Configuration** expander in the UI):
 - `GEMINI_API_KEY`: used only by the **Ask Gemini** tab in the dashboard.
 - `PORTFOLIO_DB_PATH` *(optional)*: overrides the default `data/portfolio.db` location.
+- `BACKUP_PASSPHRASE` *(optional)*: enables PBKDF2-HMAC-SHA256 + Fernet encryption (`portfolio.db.enc` / `.zip.enc`) for Google Drive backups. Store a copy safely in Apple Passwords / Bitwarden — never inside Google Drive or email.
 
 ---
 
@@ -95,8 +96,9 @@ Available benchmark keys: `NIFTY_50`, `NIFTY_MIDCAP_150`, `NIFTY_MIDCAP_50`, `NI
 - Every holding, baseline, MF holding, and transaction carries `region`, `advisory_source`, and `advisory_notes`.
 - **Benchmarks** always plots the primary **Overall Combined** line + Benchmark, and offers a **Compare Segment** dropdown (`Region: India`, `Region: Foreign`, `Advisory: Self`, etc.) plus a Mutual Fund dropdown to overlay individual funds or segments.
 
-### One-Click Server Restart & Online Sync
-- The sidebar includes **Refresh** (clears in-memory cache), **Restart** (`core/server_control.py`), and **Sync Online** (snapshots `portfolio.db` to Google Drive and pushes tracked code updates to GitHub).
+### One-Click Server Restart & Two-Mac Sync
+- The sidebar includes **Refresh** (clears in-memory cache), **Restart** (`core/server_control.py`), **Sync Online** (snapshots `portfolio.db` to Google Drive + private data repo and pushes tracked code updates to GitHub, with a `.sync_meta.json` guard that blocks overwriting a newer remote DB), **Pull Latest** (fast-forwards code and restores latest DB, decrypting `.enc` automatically when `BACKUP_PASSPHRASE` is set), and **Privacy Mode (Hide ₹)**.
+- Always click **Pull Latest** before editing on a different MacBook, and explicitly `git add` any newly created files before pushing (since `Sync Online` runs `git add -u`).
 
 ---
 

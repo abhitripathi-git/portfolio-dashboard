@@ -148,11 +148,130 @@ def _find_google_drive_backup_dir() -> Path | None:
     return None
 
 
-def sync_backup_to_cloud(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
-    """Create an atomic SQLite snapshot + portable zip and sync to Google Drive (or local backups/)."""
+def _file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file without loading large binaries into RAM."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _acquire_sync_lock(lock_path: Path | None = None):
+    """Non-blocking cross-process advisory file lock preventing double-click / concurrent sync races."""
+    import fcntl
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        lp = Path(lock_path or (DATA_DIR / ".sync.lock"))
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        fh = lp.open("a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    return _ctx()
+
+
+def _write_sync_meta(dest_dir: Path, source_db: Path, encrypted: bool) -> dict[str, object]:
+    """Record monotonic revision, SHA-256, timestamp & host so the other Mac detects conflicts reliably."""
+    import json
+    import socket
+    from datetime import datetime, timezone
+
+    meta_path = dest_dir / ".sync_meta.json"
+    prev_rev = 0
+    if meta_path.exists():
+        try:
+            prev_rev = int(json.loads(meta_path.read_text(encoding="utf-8")).get("sync_revision") or 0)
+        except Exception:
+            prev_rev = 0
+
+    meta: dict[str, object] = {
+        "sync_revision": prev_rev + 1,
+        "db_sha256": _file_sha256(source_db) if source_db.exists() else "",
+        "updated_at_epoch": float(source_db.stat().st_mtime) if source_db.exists() else 0.0,
+        "synced_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "host": socket.gethostname(),
+        "encrypted": bool(encrypted),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
+
+
+def check_remote_backup_freshness(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
+    """Detect whether Google Drive backup is newer than local DB using revision/SHA-256 + mtime fallback."""
+    import json
+
+    drive_dir = backup_dir or _find_google_drive_backup_dir()
+    if drive_dir is None or not drive_dir.exists():
+        return {"remote_newer": False, "reason": "no_drive"}
+    meta_path = drive_dir / ".sync_meta.json"
+    local_mtime = float(Path(db_path).stat().st_mtime) if Path(db_path).exists() else 0.0
+    local_sha = _file_sha256(Path(db_path)) if Path(db_path).exists() else ""
+    remote_mtime = 0.0
+    remote_sha = ""
+    remote_rev = 0
+    remote_host = ""
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            remote_mtime = float(meta.get("updated_at_epoch") or 0.0)
+            remote_sha = str(meta.get("db_sha256") or "")
+            remote_rev = int(meta.get("sync_revision") or 0)
+            remote_host = str(meta.get("host") or "")
+        except Exception:
+            remote_mtime = 0.0
+    if remote_mtime <= 0.0:
+        for fn in ("portfolio.db.enc", "portfolio.db"):
+            cand = drive_dir / fn
+            if cand.exists():
+                remote_mtime = max(remote_mtime, float(cand.stat().st_mtime))
+    # Identical content hash means zero conflict regardless of filesystem mtime drift
+    if remote_sha and local_sha and remote_sha == local_sha:
+        is_newer = False
+    else:
+        is_newer = remote_mtime > (local_mtime + 5.0)
+    return {
+        "remote_newer": is_newer,
+        "remote_revision": remote_rev,
+        "remote_sha256": remote_sha,
+        "local_sha256": local_sha,
+        "local_mtime": local_mtime,
+        "remote_mtime": remote_mtime,
+        "remote_host": remote_host,
+        "backup_dir": drive_dir,
+    }
+
+
+def sync_backup_to_cloud(
+    db_path: Path,
+    backup_dir: Path | None = None,
+    passphrase: str | None = None,
+    force: bool = False,
+) -> dict[str, object]:
+    """Create an atomic SQLite snapshot + portable zip and sync to Google Drive (or local backups/).
+
+    When `BACKUP_PASSPHRASE` is set in env (or passed explicitly), writes `portfolio.db.enc`
+    (and `portfolio-dashboard-backup-latest.zip.enc`) using PBKDF2-HMAC-SHA256 + Fernet.
+    """
     import shutil
     import sqlite3
     from datetime import datetime
+    from core.backup_crypto import encrypt_file, get_backup_passphrase
 
     drive_dir = backup_dir or _find_google_drive_backup_dir()
     if drive_dir is not None:
@@ -163,15 +282,45 @@ def sync_backup_to_cloud(db_path: Path, backup_dir: Path | None = None) -> dict[
         mode = "Local backups/"
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    # Guard against silently overwriting a newer snapshot from the other MacBook
+    if not force and drive_dir is not None:
+        fresh = check_remote_backup_freshness(db_path, backup_dir=drive_dir)
+        if fresh.get("remote_newer"):
+            host_note = f" from {fresh['remote_host']}" if fresh.get("remote_host") else ""
+            return {
+                "ok": False,
+                "blocked_remote_newer": True,
+                "mode": mode,
+                "dest_dir": dest_dir,
+                "message": (
+                    f"Blocked overwrite: {mode} backup{host_note} is newer than your local DB. "
+                    "Click 'Pull Latest' first (or pass force=True)."
+                ),
+            }
+
+    effective_pass = get_backup_passphrase(passphrase)
+
     # 1. Atomic online SQLite backup (safe even with WAL active)
-    db_dest = dest_dir / "portfolio.db"
+    tmp_db = dest_dir / ".portfolio.db.snapshot.tmp"
     src_conn = sqlite3.connect(str(db_path))
-    dst_conn = sqlite3.connect(str(db_dest))
+    dst_conn = sqlite3.connect(str(tmp_db))
     try:
         src_conn.backup(dst_conn)
     finally:
         dst_conn.close()
         src_conn.close()
+
+    if effective_pass:
+        db_dest = dest_dir / "portfolio.db.enc"
+        encrypt_file(tmp_db, db_dest, effective_pass)
+        tmp_db.unlink(missing_ok=True)
+        # Do not leave stale unencrypted snapshot alongside encrypted backup
+        (dest_dir / "portfolio.db").unlink(missing_ok=True)
+        encrypted = True
+    else:
+        db_dest = dest_dir / "portfolio.db"
+        tmp_db.replace(db_dest)
+        encrypted = False
 
     # 2. Run package_backup.sh if available and overwrite a single latest zip (prune old timestamped zips)
     pkg_script = BASE_DIR / "scripts" / "package_backup.sh"
@@ -184,21 +333,30 @@ def sync_backup_to_cloud(db_path: Path, backup_dir: Path | None = None) -> dict[
         zips = sorted(BASE_DIR.parent.glob("portfolio-dashboard-backup-*.zip"))
         if zips:
             latest_zip = zips[-1]
-            zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip"
-            shutil.copy2(latest_zip, zip_dest)
+            if effective_pass:
+                zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip.enc"
+                encrypt_file(latest_zip, zip_dest, effective_pass)
+                (dest_dir / "portfolio-dashboard-backup-latest.zip").unlink(missing_ok=True)
+            else:
+                zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip"
+                shutil.copy2(latest_zip, zip_dest)
             for old_zip in zips:
                 old_zip.unlink(missing_ok=True)
-            for old_drive_zip in dest_dir.glob("portfolio-dashboard-backup-*.zip"):
+            for old_drive_zip in dest_dir.glob("portfolio-dashboard-backup-*.zip*"):
                 if old_drive_zip.name != zip_dest.name:
                     old_drive_zip.unlink(missing_ok=True)
 
+    _write_sync_meta(dest_dir, Path(db_path), encrypted=encrypted)
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    enc_tag = " (encrypted)" if encrypted else ""
     return {
+        "ok": True,
+        "encrypted": encrypted,
         "mode": mode,
         "dest_dir": dest_dir,
         "db_backup_path": db_dest,
         "zip_backup_path": zip_dest,
-        "message": f"Synced to {mode} at {ts}",
+        "message": f"Synced to {mode}{enc_tag} at {ts}",
     }
 
 
@@ -284,8 +442,10 @@ def sync_data_to_github_private_repo(
     db_path: Path,
     repo_url: str | None = None,
     stage_dir: Path | None = None,
+    force: bool = False,
 ) -> dict[str, object]:
     """Push an atomic portfolio.db snapshot to a private GitHub repo using a single orphan commit (no history bloat)."""
+    import json
     import sqlite3
     from datetime import datetime
 
@@ -295,10 +455,11 @@ def sync_data_to_github_private_repo(
 
     work_dir = Path(stage_dir or (BASE_DIR / "data" / ".data_repo_sync"))
     work_dir.mkdir(parents=True, exist_ok=True)
+    state_file = work_dir.parent / ".data_repo_state.json"
     env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    # Initialize clean local git repo & orphan branch so remote keeps only 1 latest commit
+    # Initialize clean local git repo
     if not (work_dir / ".git").exists():
         init_res = subprocess.run(["git", "init"], cwd=str(work_dir), env=env, capture_output=True, text=True)
         if init_res.returncode != 0:
@@ -306,6 +467,30 @@ def sync_data_to_github_private_repo(
 
     subprocess.run(["git", "remote", "remove", "origin"], cwd=str(work_dir), env=env, capture_output=True, text=True)
     subprocess.run(["git", "remote", "add", "origin", target_url], cwd=str(work_dir), env=env, capture_output=True, text=True)
+
+    # Guard against blindly overwriting a newer commit pushed by the other MacBook
+    if not force:
+        try:
+            ls_res = subprocess.run(
+                ["git", "ls-remote", "origin", "refs/heads/main"],
+                cwd=str(work_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            remote_sha = (ls_res.stdout.split()[0] if ls_res.returncode == 0 and ls_res.stdout.strip() else "")
+            if remote_sha and state_file.exists():
+                last_sha = str(json.loads(state_file.read_text(encoding="utf-8")).get("last_pushed_sha") or "")
+                if last_sha and remote_sha != last_sha:
+                    return {
+                        "ok": False,
+                        "blocked_remote_newer": True,
+                        "message": "Private GitHub data repo was updated by another machine — click 'Pull Latest' first.",
+                    }
+        except Exception:
+            pass
+
     subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
 
     # Atomic SQLite backup copy + concise README
@@ -358,16 +543,34 @@ def sync_data_to_github_private_repo(
             }
         return {"ok": False, "message": f"Private data repo push failed: {err}"}
 
+    head_sha = (
+        subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(work_dir), env=env, capture_output=True, text=True).stdout or ""
+    ).strip()
+    if head_sha:
+        try:
+            state_file.write_text(json.dumps({"last_pushed_sha": head_sha, "synced_at": ts}, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     return {"ok": True, "repo_url": target_url, "message": f"Pushed latest DB to private GitHub repo at {ts}"}
 
 
-def sync_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
-    """Single-click online sync: DB + zip to Google Drive, code to GitHub, and DB to private GitHub data repo."""
+def sync_online(db_path: Path, backup_dir: Path | None = None, force: bool = False) -> dict[str, object]:
+    """Single-click online sync guarded by an advisory file lock against concurrent runs."""
     from datetime import datetime
 
-    drive_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir)
-    git_res = sync_code_to_github()
-    data_git_res = sync_data_to_github_private_repo(db_path)
+    with _acquire_sync_lock() as acquired:
+        if not acquired:
+            return {"ok": False, "busy": True, "message": "Another sync/pull is already running — wait a moment and retry."}
+        drive_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir, force=force)
+        if drive_res.get("blocked_remote_newer"):
+            return {
+                "ok": False,
+                "blocked_remote_newer": True,
+                "drive": drive_res,
+                "message": str(drive_res.get("message", "Remote Drive backup is newer — Pull Latest first.")),
+            }
+        git_res = sync_code_to_github()
+        data_git_res = sync_data_to_github_private_repo(db_path, force=force)
     ts = datetime.now().strftime("%H:%M")
 
     data_note = ""
@@ -472,11 +675,32 @@ def pull_data_from_cloud(
         except subprocess.TimeoutExpired:
             pass
 
+    decrypted_tmp: Path | None = None
     if source_db is None:
         drive_dir = backup_dir or _find_google_drive_backup_dir()
-        if drive_dir and (drive_dir / "portfolio.db").exists():
-            source_db = drive_dir / "portfolio.db"
-            source_label = "Google Drive"
+        if drive_dir:
+            enc_cand = drive_dir / "portfolio.db.enc"
+            plain_cand = drive_dir / "portfolio.db"
+            if enc_cand.exists():
+                from core.backup_crypto import decrypt_file, get_backup_passphrase
+
+                passphrase = get_backup_passphrase()
+                if not passphrase:
+                    return {
+                        "ok": False,
+                        "message": "Found encrypted Google Drive backup (portfolio.db.enc), but BACKUP_PASSPHRASE is not set in .env.",
+                    }
+                decrypted_tmp = Path(db_path).parent / ".portfolio.db.decrypted.tmp"
+                try:
+                    decrypt_file(enc_cand, decrypted_tmp, passphrase)
+                except ValueError as exc:
+                    decrypted_tmp.unlink(missing_ok=True)
+                    return {"ok": False, "message": str(exc)}
+                source_db = decrypted_tmp
+                source_label = "Google Drive (encrypted)"
+            elif plain_cand.exists():
+                source_db = plain_cand
+                source_label = "Google Drive"
 
     if source_db is None:
         return {"ok": False, "message": "No remote DB found in Private Data Repo or Google Drive."}
@@ -501,17 +725,22 @@ def pull_data_from_cloud(
     finally:
         dst_conn.close()
         src_conn.close()
+    if decrypted_tmp is not None:
+        decrypted_tmp.unlink(missing_ok=True)
 
     ts = datetime.now().strftime("%H:%M")
     return {"ok": True, "source": source_label, "message": f"Restored DB from {source_label} at {ts}"}
 
 
 def pull_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
-    """Single-click pull: fast-forward code from GitHub and restore latest DB from Data Repo / Drive."""
+    """Single-click pull guarded by an advisory file lock against concurrent runs."""
     from datetime import datetime
 
-    code_res = pull_code_from_github()
-    data_res = pull_data_from_cloud(db_path, backup_dir=backup_dir)
+    with _acquire_sync_lock() as acquired:
+        if not acquired:
+            return {"ok": False, "busy": True, "code_updated": False, "message": "Another sync/pull is already running — wait a moment and retry."}
+        code_res = pull_code_from_github()
+        data_res = pull_data_from_cloud(db_path, backup_dir=backup_dir)
     ts = datetime.now().strftime("%H:%M")
     ok = bool(code_res.get("ok")) and bool(data_res.get("ok"))
     msg = f"{code_res.get('message', '')} · {data_res.get('message', '')} ({ts})".strip(" ·")

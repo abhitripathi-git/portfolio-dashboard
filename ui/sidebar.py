@@ -12,6 +12,7 @@ from config import DB_PATH, DEFAULT_OWNERS
 from core.db import init_db, list_accounts
 from core.server_control import pull_online, schedule_server_restart, sync_online
 from ui.data_service import invalidate_all_caches, load_db_status
+from ui.formatters import inject_privacy_mask_css
 
 
 @dataclass
@@ -177,6 +178,15 @@ def render_sidebar() -> SidebarSelection:
 
         if st.session_state.get("sidebar_backup_msg"):
             st.caption(st.session_state["sidebar_backup_msg"])
+
+        st.divider()
+        privacy_on = st.toggle(
+            "Privacy Mode (Hide ₹)",
+            value=False,
+            key="sidebar_privacy_mode",
+            help="Blur ₹ amounts and tables for safe screenshots or screen-sharing (hover to peek).",
+        )
+        inject_privacy_mask_css(bool(privacy_on))
 
         db_status = load_db_status(active_db)
 

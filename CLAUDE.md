@@ -4,7 +4,7 @@ You are working inside **Personal Portfolio Dashboard (`portfolio-dashboard`)**,
 
 **Read these two documents before acting:**
 1. [AGENTS.md](AGENTS.md) — **Full Operating Manual**: live DB verification, screenshot-to-DB update playbooks (e-Pay Tax, AIS Form 168, 5paisa Tax P&L, HDFC Bank, Meru invoices, trades/holdings), advance tax math rules, owner investment preferences, and reinstall checklist.
-2. [ARCHITECTURE.md](ARCHITECTURE.md) — **System & Audit Reference**: Mermaid architecture & ER diagrams, full 10-table SQLite schema, financial & tax math, market data cache, and security guardrails.
+2. [ARCHITECTURE.md](ARCHITECTURE.md) — **System & Audit Reference**: Mermaid architecture & ER diagrams, full 13-table SQLite schema, financial & tax math, market data cache, security guardrails, and **Section 8: Known Architectural Edge Cases & SRE Audit Notes**.
 
 ---
 
@@ -48,8 +48,11 @@ uv sync --extra dev
 5. **Public Market Data Is Never Stored in SQLite:**
    - All live prices, historical series, splits, USD/INR FX (`USDINR=X`), and AMFI NAVs stay in memory (`core/market_data.py`).
 6. **Git Tracking (`Sync Online` uses `git add -u`):**
-   - Explicitly `git add` any newly created `.py` or `.md` files before committing/syncing; `core/server_control.py:sync_code_to_github()` only stages already-tracked files.
-7. **Live DB Safety & Secrets:**
+   - Explicitly `git add` any newly created `.py`, `.md`, or `.sh` files before committing/syncing; `core/server_control.py:sync_code_to_github()` only stages already-tracked files.
+7. **Live DB Safety, Encryption & Secrets:**
    - Never run `scripts/seed_demo.py --reset` against `data/portfolio.db`. Only test against `tmp_path` or a temp DB.
    - Copy a backup before bulk DB edits.
-   - `GEMINI_API_KEY` lives in `.env` (gitignored). Never print or commit secrets, PANs, Aadhaar, phone numbers, emails, addresses, or personal rupee balances into tracked files.
+   - `GEMINI_API_KEY` and optional `BACKUP_PASSPHRASE` live in `.env` (gitignored). Never print or commit secrets, PANs, Aadhaar, phone numbers, emails, addresses, or personal rupee balances into tracked files.
+8. **New Modules & Known Edge Cases:**
+   - Additive features: `core/health.py` (Data Health), `core/backup_crypto.py` (opt-in backup encryption), `import_log_id` + `preview_transaction_dedup()` + `undo_import_log()`, `compute_tax_harvesting_plan()` + `build_tax_pack_export()` (SGB flagged), `compute_fee_drag()`, Privacy Mode toggle (`ui/sidebar.py`), and `.sync_meta.json` remote-newer guard.
+   - Review Section 8 of [ARCHITECTURE.md](ARCHITECTURE.md) before changing `dedup_hash`, `SPLIT` handling, `max_baseline_date`, `_YF_LOCK`, multi-process caching, or `sync_online` / `pull_online`.

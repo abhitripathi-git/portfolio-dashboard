@@ -11,7 +11,7 @@ from typing import Any
 import casparser
 import pdfplumber
 
-from core.db import get_or_create_account, init_db, insert_transactions, upsert_mf_holdings
+from core.db import get_connection, get_or_create_account, init_db, insert_transactions, upsert_mf_holdings
 from ingestion._utils import (
     FileInput,
     build_extra_data,
@@ -614,28 +614,31 @@ def import_cams_cas(
     parsed = parse_cams_cas(file_path_or_bytes, filename=filename, password=password)
     account = get_or_create_account(owner=owner, broker="cams_cas", db_path=db_path)
 
-    upsert_res = upsert_mf_holdings(
-        account_id=account["id"],
-        mf_holdings=parsed["mf_holdings"],
-        replace_account_mf=replace_mf,
-        source="cams_cas",
-        filename=filename,
-        db_path=db_path,
-    )
-
     tx_res = {"inserted": 0, "skipped": 0}
-    if parsed["mf_transactions"]:
-        mf_txs = [
-            {"exchange": "AMFI", **tx}
-            for tx in parsed["mf_transactions"]
-        ]
-        tx_res = insert_transactions(
+    with get_connection(db_path) as conn:
+        upsert_res = upsert_mf_holdings(
             account_id=account["id"],
-            transactions=mf_txs,
+            mf_holdings=parsed["mf_holdings"],
+            replace_account_mf=replace_mf,
             source="cams_cas",
             filename=filename,
             db_path=db_path,
+            conn=conn,
         )
+        if parsed["mf_transactions"]:
+            mf_txs = [
+                {"exchange": "AMFI", **tx}
+                for tx in parsed["mf_transactions"]
+            ]
+            tx_res = insert_transactions(
+                account_id=account["id"],
+                transactions=mf_txs,
+                source="cams_cas",
+                filename=filename,
+                db_path=db_path,
+                conn=conn,
+            )
+        conn.commit()
 
     return {
         "account": account,

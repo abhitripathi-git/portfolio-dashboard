@@ -10,25 +10,27 @@ For operational playbooks (updating DB from screenshots, owner investment prefer
 
 ```text
 portfolio-dashboard/
-├── app.py                        # Streamlit entry point: init_db, CSS, sidebar, hero header, 7 tabs
+├── app.py                        # Streamlit entry point: init_db, CSS, sidebar, hero header, 8 tabs
 ├── config.py                     # Paths (DB_PATH), DEFAULT_OWNERS, BENCHMARKS, column aliases, SYMBOL_OVERRIDES
 ├── mcp_server.py                 # FastMCP stdio server exposing 10 portfolio/analytics/SQL tools
 ├── pyproject.toml                # Python >=3.11 dependencies & pytest config
 ├── uv.lock                       # Exact pinned dependency lockfile for reproducible rebuilds
 ├── start_dashboard.command       # Portable macOS launcher (self-locating + auto-bootstraps .venv)
-├── .env.example                  # Template for GEMINI_API_KEY and optional PORTFOLIO_DB_PATH
-├── README.md                     # User setup, rebuild, MCP config, and backup guide
+├── .env.example                  # Template for GEMINI_API_KEY, PORTFOLIO_DB_PATH, and optional BACKUP_PASSPHRASE
+├── README.md                     # User setup, rebuild, MCP config, two-Mac sync, and backup guide
 ├── AGENTS.md                     # Universal AI Operating Manual (playbooks, preferences, recovery)
 ├── CLAUDE.md                     # Quick-start instructions & critical invariants for AI assistants
 ├── ARCHITECTURE.md               # This technical & audit reference
 ├── core/
-│   ├── db.py                     # SQLite schema (10 tables), migrations, CRUD, baselines, rebuild engine, read-only SQL
-│   ├── market_data.py            # On-demand yfinance & mftool (AMFI) fetchers + thread-safe in-memory TTL cache
-│   ├── analytics.py              # XIRR, live snapshots, baseline-aware benchmark replay & TWR/what-if simulator
-│   ├── tax.py                    # FY 2026-27 New Regime (115BAC) engine, Meru 30% anti-double-count, non-5paisa FIFO CG
+│   ├── db.py                     # SQLite schema (13 app tables), migrations (`import_log_id`), CRUD, baselines, undo, RO SQL
+│   ├── market_data.py            # On-demand yfinance & mftool (AMFI) fetchers + in-memory TTL + temp disk warm cache
+│   ├── analytics.py              # XIRR, live snapshots, baseline-aware benchmark replay, TWR, MF peers, fee drag
+│   ├── tax.py                    # FY 2026-27 New Regime (115BAC), Meru 30%, FIFO CG, ₹1.25L harvesting, SGB flag, Tax Pack
 │   ├── overlap.py                # MF-vs-direct-stock & MF-vs-MF holdings overlap analyzer
+│   ├── health.py                 # Read-only Data Health diagnostic scanner (integrity, aliases, AMFI, baselines, SGB, backup)
+│   ├── backup_crypto.py          # Opt-in PBKDF2-HMAC-SHA256 + Fernet encryption for cloud backups (`BACKUP_PASSPHRASE`)
 │   ├── gemini_chat.py            # Hybrid local digest + parallel Gemini Cloud streaming/tool-calling engine
-│   └── server_control.py         # Detached macOS Streamlit restarter + atomic Google Drive & GitHub Sync Online
+│   └── server_control.py         # Detached restart, Drive backup w/ `.sync_meta.json` guard & encryption, GitHub code/data sync
 ├── ingestion/
 │   ├── _utils.py                 # Number/date/side normalization, header detection, CSV/XLSX/HTML-XLS loaders
 │   ├── fivepaisa.py              # 5paisa & generic broker CSV/XLSX/PDF parser & SQLite importer
@@ -36,27 +38,30 @@ portfolio-dashboard/
 │   ├── manual_delta.py           # Shorthand text/CSV monthly delta parser (`YYYY-MM-DD BUY SYMBOL QTY @ PRICE`)
 │   └── tax_statements.py         # Parsers for 5paisa Tax P&L (w/ FY check), AIS (Form 168), Form 26AS, and HDFC Bank
 ├── ui/
-│   ├── __init__.py               # Exports sidebar + all 7 tab renderers
-│   ├── data_service.py           # Streamlit `@st.cache_data` wrappers, single-flight warmup, `get_enriched_snapshot`
-│   ├── formatters.py             # Material WealthTech CSS, Indian INR formatting, `extra_data` expansion, Plotly theme
-│   ├── sidebar.py                # Owner/account filters, Refresh/Restart, Sync Online (Drive DB + GitHub), DB status
+│   ├── __init__.py               # Exports sidebar + tab renderers
+│   ├── data_service.py           # Streamlit `@st.cache_data` wrappers, single-flight warmup, `get_enriched_snapshot_progressive`
+│   ├── formatters.py             # Material WealthTech CSS, Privacy Mode blur CSS, Indian INR formatting, Plotly theme
+│   ├── sidebar.py                # Owner/account filters, Refresh/Restart, Sync Online, Pull Latest, Privacy Mode toggle
 │   ├── tab_overview.py           # KPIs, Net Worth strip, cap/allocation charts, advisory & geography breakdowns
 │   ├── tab_benchmark.py          # Overall + Segment + MF vs Nifty 50/500/Mid150/Small250 & 7-Peer Category Medians
-│   ├── tab_holdings.py           # Equity/SIF tables + MF Grouped-by-Fund (Net Worth/India Equity/MF Book) & Movers
+│   ├── tab_holdings.py           # Equity/SIF/SGB tables + MF Grouped-by-Fund, Est. Annual Fee Drag & Movers
+│   ├── tab_stewardship.py        # MF Intelligence (AI stewardship runs, theses, source snapshots)
 │   ├── tab_alt_assets.py         # Dedicated Alternative & Fixed Assets (NPS/EPFO/PPF/Real Estate) + Net Worth mix
-│   ├── tab_tax.py                # Individual Tax & Advance Tax (5paisa/AIS+26AS preview/HDFC, Meru, Challan log, Next-Due banner)
-│   ├── tab_upload.py             # 5paisa upload, CAMS CAS upload, Quick Monthly Delta, Accounts/Aliases/Logs
+│   ├── tab_tax.py                # Individual Tax & Advance Tax, Meru, Challan log, Harvesting & Tax Pack export
+│   ├── tab_upload.py             # 5paisa/CAMS/Manual upload w/ preview diff & undo, Accounts/Aliases/Logs, Data Health
 │   └── tab_gemini.py             # Ask Gemini chat UI (Settings & Configuration expander + streaming chat)
 ├── scripts/
 │   ├── seed_demo.py              # Deterministic sample data generator (`--reset` supported; never run on live DB)
-│   └── package_backup.sh         # Creates portable Google-Drive-ready folder + zip (excludes .venv, .git, .env, logs)
+│   └── package_backup.sh         # Creates portable Google-Drive-ready folder + zip (supports optional `BACKUP_PASSPHRASE`)
 ├── data/
 │   └── portfolio.db              # Live SQLite database (gitignored single-file personal portfolio state)
 └── tests/
     ├── test_ingestion.py         # Parsers, dedup, manual delta, baselines, advisory/region tags, server_control
     ├── test_analytics_and_market.py # XIRR, market resolution, split adjustments, benchmark replay, overlap
     ├── test_mcp_and_e2e.py       # Seed CLI, all 10 FastMCP tools, read-only SQL guards, Gemini tool loop
-    └── test_tax.py               # New Regime tax, 15% CG/Div surcharge cap, Meru anti-double-count, bank scanner, FIFO CG
+    ├── test_tax.py               # New Regime tax, 15% CG/Div surcharge cap, Meru anti-double-count, bank scanner, FIFO CG
+    ├── test_mf_stewardship.py    # MF stewardship persistence, private GitHub data repo sync
+    └── test_chavanni_upgrades.py # Backup crypto, overwrite guard, preview diff/undo, health, harvesting/Tax Pack, fee drag
 ```
 
 ---
@@ -237,12 +242,13 @@ erDiagram
 
 ## 3. SQLite Database Schema (`core/db.py`)
 
-`init_db()` creates all 10 tables idempotently and runs safe `PRAGMA table_info` migrations for `region`, `advisory_source`, and `advisory_notes` (guarded by `_ALLOWED_MIGRATION_TABLES`).
+`init_db()` creates all 13 application tables (plus SQLite's internal `sqlite_sequence`, 14 total) idempotently and runs safe `PRAGMA table_info` migrations for `region`, `advisory_source`, `advisory_notes` (guarded by `_ALLOWED_MIGRATION_TABLES`), and `transactions.import_log_id`.
 
 1. **`accounts`**: `(id, owner, broker, account_name, account_code, extra_data, created_at)` — `UNIQUE(owner, broker, account_name)`. Seeded by default with `Abhishek - 5paisa` and `Tanu - 5paisa` when `seed_default_owners=True`.
-2. **`transactions`**: `(id, account_id, trade_date, symbol, isin, exchange, asset_type, side, quantity, price, amount, fees, source, region, advisory_source, advisory_notes, dedup_hash UNIQUE, extra_data, created_at)`
+2. **`transactions`**: `(id, account_id, trade_date, symbol, isin, exchange, asset_type, side, quantity, price, amount, fees, source, region, advisory_source, advisory_notes, dedup_hash UNIQUE, extra_data, created_at, import_log_id)`
    - `side IN ('BUY', 'SELL', 'DIVIDEND', 'BONUS', 'SPLIT')`.
-   - `compute_tx_dedup_hash()` prevents duplicate inserts when overlapping tradebook files are re-imported.
+   - `asset_type` is free-form `TEXT` (commonly `EQUITY`, `ETF`, `SIF`, `SGB`, `MF`).
+   - `compute_tx_dedup_hash()` prevents duplicate inserts when overlapping tradebook files are re-imported. `preview_transaction_dedup()` previews new vs. duplicate rows read-only; `undo_import_log()` deletes rows tagged with `import_log_id` and optionally rebuilds holdings.
 3. **`holdings`**: `(id, account_id, symbol, isin, company_name, exchange, asset_type, quantity, avg_price, invested_value, as_of_date, source, region, advisory_source, advisory_notes, extra_data, updated_at)` — `UNIQUE(account_id, symbol, asset_type)`.
 4. **`holding_baselines`**: Same columns as `holdings`. Stores reconciled depository snapshots (e.g., CDSL Beneficiary + Pledge).
 5. **`mf_holdings`**: `(id, account_id, folio_number, scheme_name, amfi_code, isin, units, avg_nav, invested_value, as_of_date, source, region, advisory_source, advisory_notes, extra_data, updated_at)` — `UNIQUE(account_id, folio_number, scheme_name)`.
@@ -251,6 +257,9 @@ erDiagram
 8. **`symbol_aliases`**: `(raw_symbol PRIMARY KEY, yahoo_symbol, isin, company_name, sector, updated_at)`. Caches broker-name-to-Yahoo-ticker mappings.
 9. **`import_logs`**: `(id, account_id, source_type, filename, rows_inserted, rows_skipped, notes, imported_at)`. Audit log of every CSV/XLSX/PDF/manual import and holding rebuild.
 10. **`tax_profiles`**: `(id, owner, fy, data_json, updated_at)` — `UNIQUE(owner, fy)`. Stores full individual tax profile JSON (`default_tax_profile()` in `core/tax.py`) per owner and financial year (`get_tax_profile()`, `upsert_tax_profile()`).
+11. **`mf_stewardship_runs`**: `(id, owner_scope, model_used, headline, snapshot_json, brief_json, created_at)`. Stores MF Intelligence review runs (`ui/tab_stewardship.py`).
+12. **`mf_theses`**: `(scheme_key PRIMARY KEY, scheme_name, role, expected_alpha, accepted_risks, invalidation_triggers, status, updated_at)`. Tracks written investment theses per mutual fund scheme.
+13. **`mf_source_snapshots`**: `(id, scheme_key, scheme_name, source_url, doc_date, portfolio_as_of_date, content_hash, retrieved_at, metrics_json)`. Stores retrieved source snapshots for MF Intelligence audits.
 
 ### Baseline & Rebuild Invariant (`rebuild_holdings_from_transactions`)
 - If `holding_baselines` has rows for `account_id` (with `max_baseline_date`), `rebuild_holdings_from_transactions()` initializes positions from `holding_baselines` and **only replays transactions with `trade_date > max_baseline_date`**.
@@ -336,5 +345,29 @@ Exposes 10 tools over stdio for Claude Desktop, Cursor, and Antigravity:
 - `.env`, `data/*.db*`, and `data/*.bak` are excluded by `.gitignore` and `scripts/package_backup.sh`.
 - `scripts/package_backup.sh` creates portable offline folder + `.zip` backups (`rsync` excludes `.venv`, `.git`, `.env`, `.agents`, caches, logs, `*.bak`).
 - **Sync Online (`core/server_control.py:sync_online`):**
-  1. Uses `sqlite3.Connection.backup()` for an atomic WAL-safe snapshot of `portfolio.db` into `My Drive/Portfolio-Dashboard-Backup/portfolio.db` + copies the latest `package_backup.sh` `.zip`.
-  2. Runs `git add -u` + `git commit` + `git push -u origin HEAD:main` (pushes **only already-tracked files**; never touches `.env`, `data/*.db`, or untracked files—always `git add` new source/doc files explicitly).
+  1. Checks `.sync_meta.json` (`check_remote_backup_freshness()`) and blocks overwrite if Google Drive holds a newer snapshot from another Mac (directs user to click `Pull Latest` first).
+  2. Uses `sqlite3.Connection.backup()` for an atomic WAL-safe snapshot into `My Drive/Portfolio-Dashboard-Backup/portfolio.db` (or `portfolio.db.enc` via `core/backup_crypto.py` PBKDF2-HMAC-SHA256 + Fernet when `BACKUP_PASSPHRASE` is set) + copies latest `package_backup.sh` `.zip` / `.zip.enc`.
+  3. Runs `git add -u` + `git commit` + `git push -u origin HEAD:main` (pushes **only already-tracked files**; never touches `.env`, `data/*.db`, or untracked files—always `git add` new source/doc files explicitly).
+  4. Pushes an orphan single-commit DB snapshot to the private GitHub data repo (`portfolio-data`) when configured.
+- **Pull Latest (`core/server_control.py:pull_online`):**
+  - Fast-forwards code (`git pull --ff-only origin main`) and restores `portfolio.db` from private GitHub data repo or Google Drive (automatically decrypting `portfolio.db.enc` if `BACKUP_PASSPHRASE` is set, after writing a local `.pre_pull_bak`).
+
+---
+
+## 8. Architectural Hardening & Remaining Design Boundaries
+
+All major SRE/correctness edge cases identified in the architecture review have been resolved:
+
+- **Fixed — FX cache key mismatch (`core/market_data.py`):** Unified on `_FX_CACHE_KEY = ("fx", "USDINR=X")` across `get_cached_prices_only()` and `fetch_usdinr_rate()`.
+- **Fixed — Global `_YF_LOCK` head-of-line blocking (`core/market_data.py`):** Replaced with per-symbol locks (`_get_yf_key_lock()`); `_YF_LOCK` now guards only `yf.download()`.
+- **Fixed — Per-symbol baseline cutoff & `SPLIT` ratio (`core/db.py`):** `rebuild_holdings_from_transactions()` tracks `symbol_baseline_dates[sym]` per symbol and supports `extra_data.split_ratio` multiplier on `side='SPLIT'` (keeping additive-share compatibility when absent).
+- **Fixed — Intra-day identical partial fills (`core/db.py`):** `compute_tx_dedup_hash()` includes `trade_id`/`order_id` when present, and `insert_transactions()` assigns deterministic intra-batch occurrence indices for anonymous identical fills while still deduplicating re-imports.
+- **Fixed — Atomic multi-step imports (`ingestion/fivepaisa.py`, `ingestion/cams_cas.py`, `core/db.py`):** Shared caller-managed `conn` wraps tx insert + rebuild (5paisa) and MF upsert + MF tx insert (CAMS CAS) in one SQLite transaction, skipping redundant mid-batch backup copies.
+- **Fixed — Stale-write race & MCP cache visibility (`ui/data_service.py`):** Added `_CACHE_EPOCH` guard on async worker writes and combined manual `data_version` with `(db_mtime_ns, db_size, wal_mtime_ns, wal_size)` so external MCP writes bust Streamlit caches automatically.
+- **Fixed — Two-Mac sync lock, revision & SHA-256 (`core/server_control.py`):** Added non-blocking `fcntl.flock` advisory lock, monotonic `sync_revision` + `db_sha256` inside `.sync_meta.json`, and remote HEAD SHA check before force-pushing the private GitHub data repo.
+- **Fixed — Tax harvesting precision & baseline seeding (`core/tax.py`):** `compute_tax_harvesting_plan()` now seeds `holding_baselines`, handles `BONUS` + `SPLIT` ratios, and uses `Decimal` rounding.
+
+### Remaining Intentional Boundaries
+- **Offline multi-Mac editing:** The sync layer prevents silent overwrites, not CRDT merging — always click `Pull Latest` before switching MacBooks.
+- **Tax estimates:** Pre-31 Jan 2018 Sec 112A grandfathering and corporate demerger cost splits are not yet modeled; verify Tax Pack exports against AIS/26AS/broker Tax P&L.
+- **Undo scope:** `undo_import_log()` rolls back `import_log_id`-tagged `transactions` rows only (not legacy untagged imports or direct `holdings`/`mf_holdings` upserts).

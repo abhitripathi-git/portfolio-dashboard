@@ -8,6 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from core.analytics import compute_fee_drag
 from ui.data_service import get_cached_tab_metadata, get_data_version
 from ui.formatters import (
     GAIN_COLOR,
@@ -445,6 +446,25 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             )
 
     _render_mf_holdings_section()
+
+    # Estimated Annual Fee Drag (MF TER)
+    total_port_val = sum(float(h.get("current_value") or 0.0) for h in all_holdings)
+    mf_only_rows = [h for h in all_holdings if h.get("asset_class") == "MF"]
+    if mf_only_rows:
+        fee_info = compute_fee_drag(mf_only_rows, total_portfolio_value=total_port_val)
+        with st.expander(
+            f"Estimated Annual Fee Drag (MF TER): {format_inr_compact(fee_info['mf_annual_ter_cost'])} / yr ({fee_info['total_drag_pct']:.2f}% of portfolio)",
+            expanded=False,
+        ):
+            st.caption(
+                "Uses custom `extra_data.ter_pct` when set on an MF holding; otherwise defaults to "
+                "0.70% (Direct) / 1.65% (Regular). Advisory/Meru fees are tracked separately on the Tax tab."
+            )
+            f1, f2, f3 = st.columns(3)
+            f1.metric("MF Value Tracked", format_inr_compact(fee_info["mf_total_value"]))
+            f2.metric("Weighted MF TER", f"{fee_info['mf_weighted_ter_pct']:.2f}%")
+            f3.metric("Est. Annual TER Cost", format_inr_compact(fee_info["mf_annual_ter_cost"]))
+            st.dataframe(pd.DataFrame(fee_info["schemes"]), width="stretch", hide_index=True)
 
     st.divider()
 

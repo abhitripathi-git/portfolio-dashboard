@@ -45,19 +45,21 @@ flowchart LR
     end
 
     subgraph Storage["Local-First Persistence (data/portfolio.db)"]
-        DB[("SQLite (10 Tables)\naccounts · holdings · holding_baselines\ntransactions · mf_holdings · other_assets\ncap_allocations · symbol_aliases\nimport_logs · tax_profiles")]
+        DB[("SQLite (13 Tables)\naccounts · holdings · holding_baselines\ntransactions · mf_holdings · other_assets\ncap_allocations · symbol_aliases\nimport_logs · tax_profiles\nmf_stewardship_runs · mf_theses · mf_source_snapshots")]
     end
 
     subgraph Core["Python Engines (core/)"]
-        Market["market_data.py\n(yfinance + AMFI mftool\nin-memory TTL cache)"]
-        Analytics["analytics.py\n(Snapshots, XIRR,\nBaseline-Aware Benchmark)"]
-        Tax["tax.py\n(FY 26-27 New Regime,\nMeru 30%, Advance Tax)"]
+        Market["market_data.py\n(yfinance + AMFI mftool\nin-memory + temp disk cache)"]
+        Analytics["analytics.py\n(Snapshots, XIRR, Peers,\nBenchmark, Fee Drag)"]
+        Tax["tax.py\n(FY 26-27 New Regime, Meru,\nHarvesting, SGB, Tax Pack)"]
         Overlap["overlap.py\n(Stock & MF Overlap)"]
+        Health["health.py\n(Data Health Diagnostics)"]
+        Crypto["backup_crypto.py\n(Opt-in Fernet Encryption)"]
         Gemini["gemini_chat.py\n(Local Digest + Gemini Cloud)"]
     end
 
     subgraph Consumers["Interfaces"]
-        UI["Streamlit App (app.py, 7 Tabs)\nOverview · Benchmarks · Holdings · Alt Assets\nTax & Advance Tax · Upload & Data · Ask Gemini"]
+        UI["Streamlit App (app.py, 8 Tabs)\nOverview · Benchmarks · Holdings · MF Intelligence\nAlt Assets · Tax & Advance Tax · Upload & Data · Ask Gemini"]
         MCP["FastMCP Server (mcp_server.py)\n10 Tools for AI Assistants"]
     end
 
@@ -100,8 +102,18 @@ Always use `core/db.py` functions rather than raw ad-hoc `INSERT`/`UPDATE` SQL s
 | `other_assets` | Static wealth (PPF, EPFO, NPS, Real Estate) included in Net Worth | `(owner, name)` | `query_other_assets()`, `save_other_assets()` |
 | `cap_allocations` | Cached SEBI Large/Mid/Small/Other % weights | `asset_key` | `query_cap_allocations()`, `upsert_cap_allocations()` |
 | `symbol_aliases` | Broker symbol → Yahoo ticker (`.NS`/`.BO`), ISIN, sector | `raw_symbol` | `save_symbol_alias()`, `get_symbol_aliases()` |
-| `import_logs` | Audit trail for every import & holding rebuild | `id` | `get_import_logs()` |
+| `import_logs` | Audit trail for every import & holding rebuild (`undo_import_log()` rolls back tagged `transactions`) | `id` | `get_import_logs()`, `undo_import_log()`, `preview_transaction_dedup()` |
 | `tax_profiles` | Individual annual tax JSON state (`data_json`) per owner & FY | `(owner, fy)` | `get_tax_profile()`, `upsert_tax_profile()` |
+| `mf_stewardship_runs` | MF Intelligence review runs (`ui/tab_stewardship.py`) | `id` | `save_mf_stewardship_run()`, `list_mf_stewardship_runs()` |
+| `mf_theses` | Written MF scheme theses & invalidation triggers | `scheme_key` | `get_mf_theses()`, `upsert_mf_thesis()` |
+| `mf_source_snapshots` | Retrieved MF factsheet/source snapshots | `id` | `save_mf_source_snapshot()`, `get_latest_mf_source_snapshots()` |
+
+### Additive Utilities & Two-Mac Sync Notes
+- **`core/health.py` (`run_data_health_checks()`):** Read-only diagnostics shown in **Upload & Data → Data Health Diagnostics** (SQLite integrity, aliases, AMFI codes, cost basis, baseline reconciliation, tags, SGB maturity, backup freshness).
+- **`core/backup_crypto.py`:** Opt-in PBKDF2-HMAC-SHA256 + Fernet encryption controlled by `BACKUP_PASSPHRASE` in `.env` (keep the passphrase in Apple Passwords / Bitwarden, never in Drive or email).
+- **Two-Mac Sync Guard:** `core/server_control.py` writes `.sync_meta.json` and blocks `Sync Online` if Google Drive holds a newer snapshot than local disk — always click **`Pull Latest`** when switching MacBooks.
+- **New Features to Preserve:** Privacy Mode blur toggle (`ui/sidebar.py`), Import Preview Diff & Undo (`import_log_id`), LTCG ₹1.25L Harvesting & Tax Pack export (`ui/tab_tax.py`), SGB tax-exemption flag, and MF Fee Drag (`ui/tab_holdings.py`).
+- **Known Edge Cases:** See Section 8 of [ARCHITECTURE.md](ARCHITECTURE.md) before modifying `core/market_data.py` (`_YF_LOCK`, FX cache key), `core/db.py` (`SPLIT`, `max_baseline_date`, `dedup_hash`), `ui/data_service.py` (in-flight cache race, MCP staleness), or `core/tax.py` (baseline/corporate-action gaps in FIFO harvesting).
 
 ### Critical DB Invariants
 1. **Depository Baselines (`holding_baselines`)**:

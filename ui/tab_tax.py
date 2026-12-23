@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from datetime import date
+import json
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from core.db import get_tax_profile, upsert_tax_profile
-from core.tax import compute_non_5paisa_realized_cg, compute_tax_summary, default_tax_profile
+from core.tax import (
+    build_tax_pack_export,
+    compute_non_5paisa_realized_cg,
+    compute_tax_harvesting_plan,
+    compute_tax_summary,
+    default_tax_profile,
+)
 from ingestion.tax_statements import (
     parse_ais_or_26as_pdf,
     parse_bank_statement_income,
@@ -513,3 +520,77 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             hide_index=True,
             column_config={"Amount (₹)": st.column_config.NumberColumn("Amount (₹)", format="₹%,.0f")},
         )
+
+    # 7. LTCG Harvesting Planner & Schedule 112A / Tax Pack Export
+    with st.expander("Tax Harvesting (₹1.25L Sec 112A) & Downloadable Tax Pack", expanded=False):
+        st.caption(
+            "Estimate only — verify FIFO lots, AIS, Form 26AS, and broker Tax P&L before filing. "
+            "SGB lots are flagged separately as RBI maturity redemption gains are tax-exempt for individuals."
+        )
+        harvest_plan: dict[str, Any] | None = None
+        if st.button("Scan Open FIFO Lots Using Live Prices", key=f"scan_harvest_{tax_owner}_{tax_fy}"):
+            from ui.data_service import get_enriched_snapshot
+
+            snap = get_enriched_snapshot(owner=tax_owner, account_id=None, db_path=db_path)
+            live_px = {
+                str(h.get("symbol") or "").upper(): float(h["current_price"])
+                for h in snap.get("equity_holdings", [])
+                if h.get("current_price") is not None
+            }
+            realized_lt = float(profile.get("ltcg_equity") or 0.0) + float(non_5p.get("ltcg") or 0.0)
+            harvest_plan = compute_tax_harvesting_plan(
+                owner=tax_owner,
+                live_prices=live_px,
+                realized_ltcg=realized_lt,
+                db_path=db_path,
+            )
+            st.session_state[f"_harvest_plan_{tax_owner}_{tax_fy}"] = harvest_plan
+        else:
+            harvest_plan = st.session_state.get(f"_harvest_plan_{tax_owner}_{tax_fy}")
+
+        if harvest_plan:
+            h1, h2, h3 = st.columns(3)
+            h1.metric("Remaining ₹1.25L LTCG Exemption", format_inr(harvest_plan["remaining_ltcg_exemption"]))
+            h2.metric("Harvestable LTCG (Open Lots)", format_inr(harvest_plan["total_harvestable_ltcg"]))
+            h3.metric(
+                "Unrealized Losses (STCL / LTCL)",
+                format_inr(harvest_plan["total_unrealized_stcl"] + harvest_plan["total_unrealized_ltcl"]),
+            )
+            if harvest_plan["recommended_ltcg_harvest"]:
+                st.markdown("**LTCG Tax-Free Harvesting Candidates**")
+                st.dataframe(pd.DataFrame(harvest_plan["recommended_ltcg_harvest"]), width="stretch", hide_index=True)
+            if harvest_plan["loss_candidates"]:
+                st.markdown("**Tax-Loss Harvesting Candidates**")
+                st.dataframe(pd.DataFrame(harvest_plan["loss_candidates"][:20]), width="stretch", hide_index=True)
+            if harvest_plan["sgb_lots"]:
+                st.markdown("**SGB Lots (Exempt on RBI Maturity Redemption)**")
+                st.dataframe(pd.DataFrame(harvest_plan["sgb_lots"]), width="stretch", hide_index=True)
+
+        tax_pack = build_tax_pack_export(
+            owner=tax_owner,
+            fy=tax_fy,
+            profile=profile,
+            summary=calc,
+            non_5p_cg=non_5p,
+            harvest_plan=harvest_plan,
+        )
+        d1, d2 = st.columns(2)
+        with d1:
+            st.download_button(
+                "Download Full Tax Pack (JSON)",
+                data=json.dumps(tax_pack, indent=2, default=str).encode("utf-8"),
+                file_name=f"tax_pack_{tax_owner.lower()}_{tax_fy}.json",
+                mime="application/json",
+                key=f"dl_tax_pack_json_{tax_owner}_{tax_fy}",
+                width="stretch",
+            )
+        with d2:
+            s112a_csv = pd.DataFrame(tax_pack["schedule_112a"]).to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "Download Schedule 112A Summary (CSV)",
+                data=s112a_csv,
+                file_name=f"schedule_112a_{tax_owner.lower()}_{tax_fy}.csv",
+                mime="text/csv",
+                key=f"dl_112a_csv_{tax_owner}_{tax_fy}",
+                width="stretch",
+            )

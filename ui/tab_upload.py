@@ -14,11 +14,14 @@ from core.db import (
     get_or_create_account,
     get_symbol_aliases,
     list_accounts,
+    preview_transaction_dedup,
     query_holdings,
     query_transactions,
     rebuild_holdings_from_transactions,
     save_symbol_alias,
+    undo_import_log,
 )
+from core.health import run_data_health_checks
 from ingestion import (
     add_manual_trades,
     import_cams_cas,
@@ -102,8 +105,17 @@ def _render_fivepaisa_section(selection: SidebarSelection) -> None:
             if st.button("Preview File", width="stretch", key="fivepaisa_preview_btn"):
                 try:
                     parsed = parse_fivepaisa_file(raw_bytes, filename=up_file.name, kind=kind)
+                    diff_note = ""
+                    if parsed["kind"] == "transactions" and owner_name:
+                        accts = [
+                            a for a in list_accounts(db_path=db_path)
+                            if a["owner"].lower() == owner_name.lower() and a["broker"].lower() == broker.lower()
+                        ]
+                        if accts:
+                            diff = preview_transaction_dedup(int(accts[0]["id"]), parsed["records"], db_path=db_path)
+                            diff_note = f" · Diff: **{diff['new_count']} new** / **{diff['duplicate_count']} duplicate**"
                     st.info(
-                        f"Detected **{parsed['kind']}** · **{len(parsed['records'])}** rows"
+                        f"Detected **{parsed['kind']}** · **{len(parsed['records'])}** rows{diff_note}"
                         + (
                             f" · Extra columns: `{', '.join(parsed['extra_columns'])}`"
                             if parsed.get("extra_columns")
@@ -256,7 +268,16 @@ def _render_manual_delta_section(selection: SidebarSelection) -> None:
             else:
                 try:
                     trades = parse_manual_trades(delta_text)
-                    st.info(f"Parsed **{len(trades)}** trade(s).")
+                    diff_note = ""
+                    if owner_name and trades:
+                        accts = [
+                            a for a in list_accounts(db_path=db_path)
+                            if a["owner"].lower() == owner_name.lower() and a["broker"].lower() == broker.lower()
+                        ]
+                        if accts:
+                            diff = preview_transaction_dedup(int(accts[0]["id"]), trades, db_path=db_path)
+                            diff_note = f" — **{diff['new_count']} new**, **{diff['duplicate_count']} duplicate**"
+                    st.info(f"Parsed **{len(trades)}** trade(s){diff_note}.")
                     if trades:
                         st.dataframe(pd.DataFrame(trades), width="stretch", hide_index=True)
                 except Exception as exc:
@@ -423,8 +444,53 @@ def _render_accounts_aliases_logs(selection: SidebarSelection) -> None:
                 width="stretch",
                 hide_index=True,
             )
+            undoable = [
+                lg for lg in logs
+                if str(lg.get("source_type") or "").startswith("transactions:")
+                and int(lg.get("rows_inserted") or 0) > 0
+                and "[UNDONE]" not in str(lg.get("notes") or "")
+            ]
+            if undoable:
+                with st.expander("Undo Recent Transaction Import", expanded=False):
+                    u_sel = st.selectbox(
+                        "Select import batch to roll back",
+                        options=undoable,
+                        format_func=lambda lg: (
+                            f"#{lg['id']} · {lg.get('imported_at', '')[:16]} · {lg.get('owner', '')} · "
+                            f"{lg.get('source_type', '')} ({lg.get('rows_inserted', 0)} inserted)"
+                        ),
+                        key="undo_import_select",
+                    )
+                    u_rebuild = st.checkbox("Rebuild holdings after undo", value=True, key="undo_import_rebuild")
+                    if st.button("Undo Selected Import", key="undo_import_btn"):
+                        res = undo_import_log(int(u_sel["id"]), rebuild_holdings=u_rebuild, db_path=db_path)
+                        invalidate_all_caches(clear_live_market=False)
+                        if res.get("ok"):
+                            st.success(str(res.get("message", "Undone.")))
+                            st.rerun()
+                        else:
+                            st.warning(str(res.get("message", "Could not undo import.")))
         else:
             st.caption("No import logs recorded yet.")
+
+
+def _render_data_health_section(selection: SidebarSelection) -> None:
+    st.markdown("#### 5. Data Health Diagnostics")
+    health = run_data_health_checks(db_path=selection.db_path)
+    summary = health["summary"]
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Checks OK", summary.get("ok", 0))
+    s2.metric("Warnings", summary.get("warn", 0))
+    s3.metric("Errors", summary.get("error", 0))
+
+    badge_map = {"ok": "✅", "warn": "⚠️", "error": "❌"}
+    for chk in health["checks"]:
+        icon = badge_map.get(chk["severity"], "•")
+        with st.expander(f"{icon} {chk['name']} — {chk['message']}", expanded=chk["severity"] == "error"):
+            if chk["items"]:
+                st.code(", ".join(str(x) for x in chk["items"]), language=None)
+            else:
+                st.caption("No flagged items.")
 
 
 def render_upload_tab(selection: SidebarSelection) -> None:
@@ -437,3 +503,5 @@ def render_upload_tab(selection: SidebarSelection) -> None:
     _render_manual_delta_section(selection)
     st.divider()
     _render_accounts_aliases_logs(selection)
+    st.divider()
+    _render_data_health_section(selection)

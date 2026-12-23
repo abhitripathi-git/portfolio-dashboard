@@ -12,6 +12,7 @@ import pdfplumber
 
 from config import HOLDINGS_COLUMN_ALIASES, TRADEBOOK_COLUMN_ALIASES
 from core.db import (
+    get_connection,
     get_or_create_account,
     init_db,
     insert_transactions,
@@ -397,19 +398,24 @@ def import_fivepaisa_file(
     }
 
     if parsed["kind"] == "transactions":
-        tx_res = insert_transactions(
-            account_id=account["id"],
-            transactions=parsed["records"],
-            source=broker,
-            filename=filename,
-            db_path=db_path,
-        )
-        result.update(tx_res)
-        if rebuild_holdings:
-            result["rebuilt"] = rebuild_holdings_from_transactions(
+        with get_connection(db_path) as conn:
+            tx_res = insert_transactions(
                 account_id=account["id"],
+                transactions=parsed["records"],
+                source=broker,
+                filename=filename,
                 db_path=db_path,
+                conn=conn,
             )
+            result.update(tx_res)
+            if rebuild_holdings:
+                result["rebuilt"] = rebuild_holdings_from_transactions(
+                    account_id=account["id"],
+                    db_path=db_path,
+                    conn=conn,
+                    create_backup=False,
+                )
+            conn.commit()
     else:
         hold_res = upsert_holdings(
             account_id=account["id"],

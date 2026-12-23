@@ -62,9 +62,23 @@ _MFTOOL_LOCK = threading.RLock()
 _MFTOOL_INSTANCE: Any = None
 _HTTP_LOCK = threading.Lock()
 _HTTP_SESSION: Any = None
-_YF_LOCK = threading.RLock()
+_YF_LOCK = threading.RLock()  # Guards yf.download() global state only
+_YF_KEY_LOCKS_GUARD = threading.Lock()
+_YF_KEY_LOCKS: dict[str, threading.RLock] = {}
+_FX_CACHE_KEY = ("fx", "USDINR=X")
 _DISK_PRICE_LOCK = threading.Lock()
 _DISK_PRICE_CACHE_MEM: dict[str, Any] | None = None
+
+
+def _get_yf_key_lock(key: str) -> threading.RLock:
+    """Return a per-ticker lock so unrelated symbols fetch concurrently without head-of-line blocking."""
+    norm = str(key).strip().upper()
+    with _YF_KEY_LOCKS_GUARD:
+        lock = _YF_KEY_LOCKS.get(norm)
+        if lock is None:
+            lock = threading.RLock()
+            _YF_KEY_LOCKS[norm] = lock
+        return lock
 
 try:
     import tempfile as _tempfile
@@ -178,7 +192,7 @@ def get_cached_prices_only(
             else:
                 mf_out[(code, name)] = None
 
-    fx_hit, fx_val = _CACHE.get(("fx", "USDINR"))
+    fx_hit, fx_val = _CACHE.get(_FX_CACHE_KEY)
     fx_rate = float(fx_val) if (fx_hit and fx_val) else disk.get("fx")
     return eq_out, mf_out, (float(fx_rate) if fx_rate else None), saved_at
 
@@ -247,22 +261,21 @@ def _infer_currency(yahoo_symbol: str) -> str:
 
 def fetch_usdinr_rate() -> float | None:
     """Fetch latest USD/INR exchange rate via Yahoo Finance (`USDINR=X`), cached in memory."""
-    cache_key = ("fx", "USDINR=X")
-    hit, cached = _CACHE.get(cache_key)
+    hit, cached = _CACHE.get(_FX_CACHE_KEY)
     if hit:
         return cached
     try:
-        with _YF_LOCK:
+        with _get_yf_key_lock("USDINR=X"):
             hist = yf.Ticker("USDINR=X").history(period="5d", auto_adjust=True)
         if hist is not None and not hist.empty and "Close" in hist.columns:
             valid = pd.to_numeric(hist["Close"], errors="coerce").dropna()
             if not valid.empty:
                 rate = round(float(valid.iloc[-1]), 4)
-                _CACHE.set(cache_key, rate)
+                _CACHE.set(_FX_CACHE_KEY, rate)
                 return rate
     except Exception as exc:
         logger.debug("Failed to fetch USDINR=X: %s", exc)
-    _CACHE.set(cache_key, None, ttl_seconds=120)
+    _CACHE.set(_FX_CACHE_KEY, None, ttl_seconds=120)
     return None
 
 
@@ -394,7 +407,7 @@ def _fetch_nse_equity_directory() -> list[dict[str, str]]:
 def _verify_yahoo_candidate(candidate: str) -> bool:
     """Check whether Yahoo Finance has recent EOD pricing for candidate."""
     try:
-        with _YF_LOCK:
+        with _get_yf_key_lock(f"probe:{candidate}"):
             hist = yf.Ticker(candidate).history(period="5d", auto_adjust=True)
         if hist is not None and not hist.empty and "Close" in hist.columns:
             valid = pd.to_numeric(hist["Close"], errors="coerce").dropna()
@@ -451,7 +464,7 @@ def _search_yahoo_ticker(raw: str) -> str | None:
         if not q:
             continue
         try:
-            with _YF_LOCK:
+            with _get_yf_key_lock(f"search:{q}"):
                 res = yf.Search(q, max_results=6)
             quotes = getattr(res, "quotes", None) or []
             ns_cands = [str(item.get("symbol", "")).strip() for item in quotes if str(item.get("symbol", "")).endswith(".NS")]
@@ -630,7 +643,7 @@ def fetch_latest_prices(
         # Per-ticker fallback if batch missed it
         if series.empty:
             try:
-                with _YF_LOCK:
+                with _get_yf_key_lock(ysym):
                     hist = yf.Ticker(ysym).history(period="5d", auto_adjust=True)
                 if hist is not None and not hist.empty and "Close" in hist.columns:
                     clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
@@ -734,7 +747,7 @@ def fetch_historical_prices(
             if s.empty and (not batch_ok or (len(unique_yahoo) <= 5 and fallback_count < 3)):
                 fallback_count += 1
                 try:
-                    with _YF_LOCK:
+                    with _get_yf_key_lock(ysym):
                         hist = yf.Ticker(ysym).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
                     if hist is not None and not hist.empty and "Close" in hist.columns:
                         clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
@@ -1081,7 +1094,7 @@ def fetch_stock_splits(
         return filtered_cached.copy()
 
     try:
-        with _YF_LOCK:
+        with _get_yf_key_lock(f"splits:{ysym}"):
             splits = yf.Ticker(ysym).splits
         if splits is None or splits.empty:
             empty = pd.Series(dtype=float)
