@@ -24,11 +24,13 @@ from core.db import (
 from core.health import run_data_health_checks
 from ingestion import (
     add_manual_trades,
+    apply_smart_upload_batch,
     import_cams_cas,
     import_fivepaisa_file,
     parse_cams_cas,
     parse_fivepaisa_file,
     parse_manual_trades,
+    parse_smart_upload_batch,
 )
 from ui.components import render_kpi_grid
 from ui.data_service import cached_data_health, get_data_version, invalidate_all_caches
@@ -503,12 +505,214 @@ def _render_data_health_section(selection: SidebarSelection) -> None:
                 st.caption("No flagged items.")
 
 
+_SMART_KIND_LABELS: dict[str, tuple[str, str]] = {
+    "equity_portfolio": ("Equity Holdings", "Full rows → holdings"),
+    "equity_transactions": ("Equity Tradebook", "Full rows → transactions"),
+    "mf_portfolio": ("MF Holdings", "Full rows → mf_holdings"),
+    "mf_transactions": ("MF Transactions", "Full rows → transactions"),
+    "dividend_report": ("Dividend Report", "Full rows + tax summary"),
+    "cams_cas": ("CAMS / KFintech CAS", "Full rows → mf_holdings"),
+    "generic_holdings": ("Broker Holdings", "Full rows → holdings"),
+    "generic_transactions": ("Broker Tradebook", "Full rows → transactions"),
+    "tax_report": ("5paisa Tax Report", "Summary only → tax_profiles"),
+    "booked_pnl": ("Booked P&L", "Summary only (cross-check)"),
+    "derivatives_tx": ("F&O Tradebook", "Summary only (0 raw rows)"),
+    "commodity_tx": ("Commodity Tradebook", "Summary only (0 raw rows)"),
+    "fno_portfolio": ("Open F&O Positions", "Summary only (0 raw rows)"),
+    "commodity_portfolio_pdf": ("Open Commodity (PDF)", "Summary only (0 raw rows)"),
+    "charges_report": ("Charges Report", "Summary only (0 raw rows)"),
+    "ledger_report": ("Cash Ledger", "Summary only (0 raw rows)"),
+    "holding_statement_pdf_locked": ("Locked PDF", "Skipped (password required)"),
+    "holding_statement_pdf": ("Holding PDF", "Skipped"),
+    "pdf_error": ("PDF Error", "Skipped"),
+    "unknown": ("Unrecognized", "Skipped"),
+}
+
+
+def _summarize_smart_report(rep: dict[str, Any]) -> str:
+    kind = rep.get("kind", "")
+    s = rep.get("summary") or {}
+    if kind == "equity_portfolio":
+        return f"{s.get('holdings_count', 0)} stocks · Inv ₹{s.get('invested_value', 0):,.0f}"
+    if kind == "mf_portfolio":
+        return f"{s.get('scheme_count', 0)} schemes · Inv ₹{s.get('invested_value', 0):,.0f}"
+    if kind in {"equity_transactions", "mf_transactions"}:
+        return f"{s.get('row_count', 0)} rows ({s.get('buy_count', 0)}B/{s.get('sell_count', 0)}S)"
+    if kind == "dividend_report":
+        return f"{s.get('row_count', 0)} payouts · ₹{s.get('total_dividend', 0):,.2f}"
+    if kind == "tax_report":
+        p = s.get("tax_profile_patch") or {}
+        return (
+            f"FY {s.get('fy', '?')} · STCG ₹{p.get('stcg_equity', 0):,.0f} · "
+            f"LTCG ₹{p.get('ltcg_equity', 0):,.0f} · F&O ₹{p.get('fno_pnl', 0):,.0f}"
+        )
+    if kind == "booked_pnl":
+        segs = s.get("segments") or {}
+        return ", ".join(f"{k}: {v.get('row_count', 0)}" for k, v in segs.items() if v.get("row_count", 0) > 0)
+    if kind in {"derivatives_tx", "commodity_tx"}:
+        return f"{s.get('row_count', 0):,} rows · {s.get('unique_contracts', 0)} contracts · Tax ₹{s.get('total_tax_charges', 0):,.0f}"
+    if kind == "fno_portfolio":
+        return f"{s.get('open_positions', 0)} open · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+    if kind == "commodity_portfolio_pdf":
+        return f"{s.get('open_positions', 0)} open · Unrel ₹{s.get('unrealized_pnl', 0):,.0f}"
+    if kind == "charges_report":
+        return f"{s.get('row_count', 0)} rows · Net ₹{s.get('net_charges', 0):,.2f}"
+    if kind == "ledger_report":
+        return f"{s.get('row_count', 0)} rows · Close ₹{s.get('closing_balance', 0):,.2f}"
+    if kind == "cams_cas":
+        return f"{s.get('mf_holdings_count', 0)} MF schemes · {s.get('mf_transactions_count', 0)} txns"
+    if kind in {"generic_holdings", "generic_transactions"}:
+        return f"{s.get('row_count', 0)} rows"
+    return str(s.get("note") or s.get("error") or "")
+
+
+def _render_smart_upload_section(selection: SidebarSelection) -> None:
+    st.markdown("#### 1. Smart Auto-Detect Upload (Drop Any File or Batch)")
+    st.caption(
+        "Drop one file or a full batch (5paisa exports, Tax Reports, Dividends, Booked P&L, "
+        "F&O/Commodity, Charges, Ledger, CAMS CAS, or generic broker CSV/Excel/PDF). "
+        "Duplicates are skipped automatically; F&O/Commodity/Tax/Charges/Ledger are saved as **summaries only**."
+    )
+    db_path = selection.db_path
+
+    col_file, col_opts = st.columns([1.3, 1.0])
+    with col_file:
+        up_files = st.file_uploader(
+            "Drag & drop one or more CSV, Excel, or PDF files",
+            type=["xlsx", "xls", "csv", "pdf"],
+            accept_multiple_files=True,
+            key="smart_auto_uploader",
+        )
+    with col_opts:
+        owner_name = _owner_picker("smart", db_path, selection.owner)
+        c_b, c_pw = st.columns(2)
+        with c_b:
+            broker = st.text_input("Broker", value="5paisa", key="smart_broker").strip() or "5paisa"
+        with c_pw:
+            pdf_pw = st.text_input(
+                "PDF Password (opt.)",
+                type="password",
+                placeholder="For CAS / locked PDF",
+                key="smart_pdf_password",
+            )
+        cb1, cb2 = st.columns(2)
+        with cb1:
+            replace_holdings = st.checkbox(
+                "Replace equity holdings",
+                value=False,
+                key="smart_replace_holdings",
+                help="Clears existing equity holdings for this account before importing.",
+            )
+        with cb2:
+            replace_mf = st.checkbox(
+                "Replace MF holdings",
+                value=False,
+                key="smart_replace_mf",
+                help="Clears existing MF holdings for this account before importing.",
+            )
+
+    if not up_files:
+        st.session_state.pop("smart_upload_preview", None)
+        st.session_state.pop("smart_upload_sig", None)
+        return
+
+    file_sig = tuple((f.name, f.size) for f in up_files) + (pdf_pw,)
+    if st.session_state.get("smart_upload_sig") != file_sig:
+        st.session_state.pop("smart_upload_preview", None)
+        st.session_state["smart_upload_sig"] = file_sig
+
+    b_prev, b_imp, _ = st.columns([1.1, 1.3, 1.8])
+    with b_prev:
+        if st.button("Analyze / Preview", width="stretch", key="smart_preview_btn"):
+            with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
+                payload = [(f.name, f.getvalue()) for f in up_files]
+                st.session_state["smart_upload_preview"] = parse_smart_upload_batch(
+                    payload, pdf_password=pdf_pw or None
+                )
+
+    with b_imp:
+        if st.button("Import Recognized Files", type="primary", width="stretch", key="smart_import_btn"):
+            if not owner_name:
+                st.error("Please enter an owner name.")
+            else:
+                preview = st.session_state.get("smart_upload_preview")
+                if preview is None:
+                    with st.spinner(f"Analyzing {len(up_files)} file(s) locally..."):
+                        payload = [(f.name, f.getvalue()) for f in up_files]
+                        preview = parse_smart_upload_batch(payload, pdf_password=pdf_pw or None)
+                        st.session_state["smart_upload_preview"] = preview
+                try:
+                    with st.spinner("Importing core rows & summary-only tax patches..."):
+                        res = apply_smart_upload_batch(
+                            result=preview,
+                            owner=owner_name,
+                            db_path=db_path,
+                            broker=broker,
+                            pdf_password=pdf_pw or None,
+                            replace_holdings=replace_holdings,
+                            replace_mf=replace_mf,
+                            rebuild_holdings=True,
+                        )
+                    invalidate_all_caches(clear_live_market=False)
+                    st.session_state.pop("smart_upload_preview", None)
+                    st.success(
+                        f"Imported batch for **{res['account']['owner']}** "
+                        f"(`{res['account']['account_name']}`) · "
+                        f"{res['duplicates_skipped']} duplicate(s) skipped"
+                        + (f" · Tax FYs updated: {', '.join(res['tax_updated_fys'])}" if res["tax_updated_fys"] else "")
+                    )
+                    with st.expander("Import details", expanded=True):
+                        for act in res["actions"]:
+                            st.caption(f"• {act}")
+                except Exception as exc:
+                    st.error(f"Smart import failed: {exc}")
+
+    preview = st.session_state.get("smart_upload_preview")
+    if preview is not None:
+        render_kpi_grid(
+            [
+                {"label": "Files Uploaded", "value": str(preview["files_scanned"]), "sub": "Batch size", "tone": "neu"},
+                {"label": "Unique Recognized", "value": str(preview["unique_reports"]), "sub": "Ready to process", "tone": "pos" if preview["unique_reports"] else "warn"},
+                {"label": "Duplicates Skipped", "value": str(len(preview["duplicates_skipped"])), "sub": "Exact + summary dedup", "tone": "neu"},
+                {"label": "Tax FYs Detected", "value": str(len(preview["tax_patches_by_fy"])), "sub": ", ".join(sorted(preview["tax_patches_by_fy"].keys())) or "None", "tone": "neu"},
+            ],
+            cols=4,
+        )
+        rows = []
+        for rep in preview["reports"]:
+            label, mode = _SMART_KIND_LABELS.get(rep["kind"], (rep["kind"], "Skipped"))
+            rows.append(
+                {
+                    "File": rep["filename"],
+                    "Size (KB)": rep.get("size_kb", 0.0),
+                    "Detected Type": label,
+                    "Import Mode": mode,
+                    "Summary": _summarize_smart_report(rep),
+                }
+            )
+        if rows:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+        if preview["duplicates_skipped"]:
+            with st.expander(f"Skipped Duplicates ({len(preview['duplicates_skipped'])})", expanded=False):
+                st.dataframe(pd.DataFrame(preview["duplicates_skipped"]), width="stretch", hide_index=True)
+
+        if preview["tax_patches_by_fy"]:
+            with st.expander("Tax Profile Patches (Summary Only)", expanded=False):
+                st.json(preview["tax_patches_by_fy"])
+
+        for w in preview.get("warnings") or []:
+            st.caption(f"Warning: {w}")
+
+
 def render_upload_tab(selection: SidebarSelection) -> None:
     """Render the Upload & Refresh tab."""
     st.subheader(f"Upload, Manual Trades & Data Manager (`{selection.db_path.name}`)")
-    _render_fivepaisa_section(selection)
-    st.divider()
-    _render_cams_section(selection)
+    _render_smart_upload_section(selection)
+    with st.expander("Manual Single-File Uploaders (5paisa / CAMS CAS)", expanded=False):
+        _render_fivepaisa_section(selection)
+        st.divider()
+        _render_cams_section(selection)
     st.divider()
     _render_manual_delta_section(selection)
     st.divider()

@@ -25,7 +25,9 @@ Heavy/non-equity reports (SUMMARIES ONLY):
 from __future__ import annotations
 
 import hashlib
+import io
 import re
+import tempfile
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +51,16 @@ _FOOTER_MARKERS = (
     "regd.office",
     "regd. office",
     "sun infotech",
+    "sebi registration",
+    "amfi regn",
+    "nse member",
+    "bse member",
+    "mcx member",
+    "grievance",
+    "compliance officer",
+    "disclaimer",
+    "please note",
+    "note:",
 )
 
 
@@ -795,6 +807,57 @@ def _parse_commodity_portfolio_pdf(path: Path, password: str | None = None) -> d
 # Dispatcher & folder batch parser
 # ---------------------------------------------------------------------------
 
+_COMMODITY_PREFIXES = (
+    "CRUDEOIL", "NATURALGAS", "GOLD", "SILVER", "COPPER", "ZINC",
+    "ALUMINIUM", "LEAD", "NICKEL", "MENTHAOIL", "COTTON",
+)
+
+
+def _sniff_portfolioreport_is_fno(ws: Any) -> bool:
+    """Detect F&O vs Equity PortfolioReport from contract notation if filename is renamed."""
+    for i, r in enumerate(ws.iter_rows(values_only=True)):
+        if i > 25:
+            break
+        first = _cell_str(r[0]) if r else ""
+        if "~O:" in first or "~F:" in first or re.search(r":(CE|PE):\d+", first):
+            return True
+    return False
+
+
+def _sniff_transactionreport_kind(ws: Any, lower_filename: str) -> str:
+    """Classify a 5paisa TransactionReport sheet by filename first, then column headers/values."""
+    if "derivatives" in lower_filename or "fno" in lower_filename:
+        return "derivatives_tx"
+    if "commodity" in lower_filename:
+        return "commodity_tx"
+    if "mutualfund" in lower_filename or "mf_" in lower_filename:
+        return "mf_transactions"
+    if "equity" in lower_filename:
+        return "equity_transactions"
+
+    # Content-based fallback (works even if user renamed the file)
+    saw_contract = False
+    sample_contracts: list[str] = []
+    for i, r in enumerate(ws.iter_rows(values_only=True)):
+        if i > 20:
+            break
+        joined = " ".join(_cell_str(c).lower() for c in r if c is not None)
+        if "scheme name" in joined and "transaction date" in joined:
+            return "mf_transactions"
+        if "contract" in joined and "expiry date" in joined:
+            saw_contract = True
+            continue
+        if saw_contract and r and len(r) > 1:
+            sample_contracts.append(_cell_str(r[1]).upper())
+        if "company name" in joined and "exchange" in joined:
+            return "equity_transactions"
+    if saw_contract:
+        if any(any(c.startswith(pfx) for pfx in _COMMODITY_PREFIXES) for c in sample_contracts):
+            return "commodity_tx"
+        return "derivatives_tx"
+    return "equity_transactions"
+
+
 def parse_fivepaisa_report_file(path: Path, pdf_password: str | None = None) -> dict[str, Any]:
     """Classify and parse a single 5paisa xlsx/pdf file."""
     path = Path(path)
@@ -806,16 +869,20 @@ def parse_fivepaisa_report_file(path: Path, pdf_password: str | None = None) -> 
         if "commodity_portfolio" in lower:
             res = _parse_commodity_portfolio_pdf(path, password=pdf_password)
         else:
-            # Check if password-protected holding statement
+            # Check if password-protected holding statement or commodity PDF by content
             try:
                 with pdfplumber.open(path, password=pdf_password or "") as pdf:
                     pages = len(pdf.pages)
-                res = {
-                    "kind": "holding_statement_pdf",
-                    "client_code": "",
-                    "summary": {"pages": pages, "note": "Skipped (redundant with Equity/MF xlsx unless needed)"},
-                    "records": [],
-                }
+                    first_txt = (pdf.pages[0].extract_text() or "").lower() if pages else ""
+                if "commodity portfolio" in first_txt:
+                    res = _parse_commodity_portfolio_pdf(path, password=pdf_password)
+                else:
+                    res = {
+                        "kind": "holding_statement_pdf",
+                        "client_code": "",
+                        "summary": {"pages": pages, "note": "Skipped (not a Commodity Portfolio report)"},
+                        "records": [],
+                    }
             except Exception as exc:
                 res = {
                     "kind": "holding_statement_pdf_locked",
@@ -842,17 +909,17 @@ def parse_fivepaisa_report_file(path: Path, pdf_password: str | None = None) -> 
         elif "mf portfolio" in sheet_names:
             res = _parse_mf_portfolio(wb[wb.sheetnames[0]])
         elif "portfolioreport" in sheet_names:
-            if "fno" in lower or "derivative" in lower:
-                res = _parse_fno_portfolio_summary(wb[wb.sheetnames[0]])
+            ws = wb[wb.sheetnames[0]]
+            if "fno" in lower or "derivative" in lower or _sniff_portfolioreport_is_fno(ws):
+                res = _parse_fno_portfolio_summary(ws)
             else:
-                res = _parse_equity_portfolio(wb[wb.sheetnames[0]])
+                res = _parse_equity_portfolio(ws)
         elif "transactionreport" in sheet_names:
             ws = wb[wb.sheetnames[0]]
-            if "derivatives" in lower or "fno" in lower:
-                res = _parse_derivative_or_commodity_tx_summary(ws, "derivatives_tx")
-            elif "commodity" in lower:
-                res = _parse_derivative_or_commodity_tx_summary(ws, "commodity_tx")
-            elif "mutualfund" in lower or "mf_" in lower:
+            tx_kind = _sniff_transactionreport_kind(ws, lower)
+            if tx_kind in {"derivatives_tx", "commodity_tx"}:
+                res = _parse_derivative_or_commodity_tx_summary(ws, tx_kind)
+            elif tx_kind == "mf_transactions":
                 res = _parse_mf_transactions(ws)
             else:
                 res = _parse_equity_transactions(ws)
@@ -868,6 +935,93 @@ def parse_fivepaisa_report_file(path: Path, pdf_password: str | None = None) -> 
 
     res.update({"filename": path.name, "size_kb": size_kb, "md5": md5})
     return res
+
+
+def _is_cams_cas_candidate(filename: str, raw_bytes: bytes) -> bool:
+    """Heuristic check for CAMS / KFintech CAS exports."""
+    lower = filename.lower()
+    if any(k in lower for k in ("cams", "kfintech", "kfin", "cas")):
+        return True
+    if lower.endswith(".pdf"):
+        try:
+            with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+                if pdf.pages:
+                    txt = (pdf.pages[0].extract_text() or "").lower()
+                    if any(k in txt for k in ("consolidated account statement", "cams", "kfintech", "folio no")):
+                        return True
+        except Exception:
+            return False
+    return False
+
+
+def _finalize_batch_result(
+    source_label: str,
+    files_scanned: int,
+    parsed_reports: list[dict[str, Any]],
+    duplicates_skipped: list[dict[str, str]],
+    warnings: list[str],
+    client_code_filter: str = "",
+) -> dict[str, Any]:
+    """Assemble FY-keyed tax_profiles patches across deduplicated reports."""
+    tax_patches_by_fy: dict[str, dict[str, Any]] = {}
+    for rep in parsed_reports:
+        if rep["kind"] == "tax_report":
+            fy = rep.get("fy") or "unknown"
+            tax_patches_by_fy[fy] = dict(rep["summary"]["tax_profile_patch"])
+
+    for rep in parsed_reports:
+        if rep["kind"] == "dividend_report":
+            d_to = rep["summary"].get("date_to", "")
+            if d_to and len(d_to) >= 4:
+                yr, mo = int(d_to[:4]), int(d_to[5:7])
+                fy_start = yr if mo >= 4 else yr - 1
+                div_fy = f"{fy_start}-{str(fy_start + 1)[-2:]}"
+                if div_fy not in tax_patches_by_fy:
+                    tax_patches_by_fy[div_fy] = {"fy": div_fy}
+                tax_patches_by_fy[div_fy]["dividend_income"] = rep["summary"]["total_dividend"]
+
+    return {
+        "folder": source_label,
+        "client_code_filter": client_code_filter,
+        "files_scanned": files_scanned,
+        "unique_reports": len(parsed_reports),
+        "duplicates_skipped": duplicates_skipped,
+        "warnings": warnings,
+        "tax_patches_by_fy": tax_patches_by_fy,
+        "reports": parsed_reports,
+    }
+
+
+def _dedup_and_append(
+    rep: dict[str, Any],
+    seen_tax_sig: dict[str, str],
+    seen_booked_sig: dict[str, str],
+    parsed_reports: list[dict[str, Any]],
+    duplicates_skipped: list[dict[str, str]],
+    warnings: list[str],
+) -> None:
+    kind = rep["kind"]
+    fname = rep.get("filename", "")
+    if kind == "tax_report":
+        patch = rep["summary"].get("tax_profile_patch", {})
+        sig = f"{rep.get('fy')}|{patch}"
+        if sig in seen_tax_sig:
+            duplicates_skipped.append(
+                {"file": fname, "duplicate_of": seen_tax_sig[sig], "reason": f"identical FY {rep.get('fy')} summary"}
+            )
+            return
+        seen_tax_sig[sig] = fname
+    elif kind == "booked_pnl":
+        sig = f"{rep.get('fy')}|{rep['summary'].get('segments')}"
+        if sig in seen_booked_sig:
+            duplicates_skipped.append(
+                {"file": fname, "duplicate_of": seen_booked_sig[sig], "reason": "identical BookedPnl summary"}
+            )
+            return
+        seen_booked_sig[sig] = fname
+    elif kind in {"holding_statement_pdf_locked", "holding_statement_pdf", "pdf_error", "unknown"}:
+        warnings.append(f"{fname}: {rep['summary'].get('note') or rep['summary'].get('error') or kind}")
+    parsed_reports.append(rep)
 
 
 def parse_fivepaisa_folder(
@@ -896,57 +1050,330 @@ def parse_fivepaisa_folder(
             duplicates_skipped.append({"file": p.name, "duplicate_of": seen_md5[md5], "reason": "identical bytes"})
             continue
         seen_md5[md5] = p.name
-
         rep = parse_fivepaisa_report_file(p, pdf_password=pdf_password)
+        _dedup_and_append(rep, seen_tax_sig, seen_booked_sig, parsed_reports, duplicates_skipped, warnings)
+
+    return _finalize_batch_result(
+        source_label=str(folder),
+        files_scanned=len(candidates),
+        parsed_reports=parsed_reports,
+        duplicates_skipped=duplicates_skipped,
+        warnings=warnings,
+        client_code_filter=client_code_filter or "",
+    )
+
+
+def parse_smart_upload_batch(
+    files: list[tuple[str, bytes]],
+    pdf_password: str | None = None,
+) -> dict[str, Any]:
+    """Auto-detect and parse any uploaded batch of broker, 5paisa, CAMS CAS, CSV/XLSX/PDF files.
+
+    Processes files one at a time using temporary disk files where needed (for streaming
+    openpyxl read-only and pdfplumber) so large F&O/Commodity exports stay lightweight.
+    """
+    from ingestion.cams_cas import parse_cams_cas
+    from ingestion.fivepaisa import parse_fivepaisa_file
+
+    seen_md5: dict[str, str] = {}
+    seen_tax_sig: dict[str, str] = {}
+    seen_booked_sig: dict[str, str] = {}
+    parsed_reports: list[dict[str, Any]] = []
+    duplicates_skipped: list[dict[str, str]] = []
+    warnings: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="smart_upload_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, (filename, raw_bytes) in enumerate(files):
+            md5 = hashlib.md5(raw_bytes).hexdigest()
+            if md5 in seen_md5:
+                duplicates_skipped.append({"file": filename, "duplicate_of": seen_md5[md5], "reason": "identical bytes"})
+                continue
+            seen_md5[md5] = filename
+
+            ext = Path(filename).suffix.lower()
+            size_kb = round(len(raw_bytes) / 1024.0, 1)
+            rep: dict[str, Any] | None = None
+
+            # 1. Try 5paisa suite classifier for .xlsx / .pdf
+            if ext in {".xlsx", ".pdf"}:
+                tmp_path = tmp_root / f"{idx}_{Path(filename).name}"
+                tmp_path.write_bytes(raw_bytes)
+                candidate = parse_fivepaisa_report_file(tmp_path, pdf_password=pdf_password)
+                candidate["filename"] = filename
+                candidate["md5"] = md5
+                candidate["size_kb"] = size_kb
+                if candidate["kind"] not in {"unknown", "holding_statement_pdf"}:
+                    rep = candidate
+                elif candidate["kind"] == "holding_statement_pdf_locked":
+                    # Could be a password-protected CAMS CAS PDF if user supplied password
+                    rep = candidate
+
+            # 2. Fallback: CAMS / KFintech CAS detector
+            if rep is None and ext in {".pdf", ".xlsx", ".xls", ".csv"} and _is_cams_cas_candidate(filename, raw_bytes):
+                try:
+                    cas = parse_cams_cas(raw_bytes, filename=filename, password=pdf_password or "")
+                    mf_h = cas.get("mf_holdings") or []
+                    mf_tx = cas.get("mf_transactions") or []
+                    if mf_h or mf_tx:
+                        rep = {
+                            "kind": "cams_cas",
+                            "filename": filename,
+                            "size_kb": size_kb,
+                            "md5": md5,
+                            "client_code": "",
+                            "summary": {
+                                "mf_holdings_count": len(mf_h),
+                                "mf_transactions_count": len(mf_tx),
+                                "warnings": cas.get("warnings") or [],
+                            },
+                            "records": [],
+                            "_raw_bytes": raw_bytes,
+                        }
+                except Exception as exc:
+                    warnings.append(f"{filename}: CAS parse failed ({exc})")
+
+            # 3. Fallback: generic broker tradebook / holdings (CSV, XLS, XLSX, PDF)
+            if rep is None and ext in {".csv", ".xlsx", ".xls", ".pdf"}:
+                try:
+                    gen = parse_fivepaisa_file(raw_bytes, filename=filename, kind="auto")
+                    recs = gen.get("records") or []
+                    if recs:
+                        rep = {
+                            "kind": f"generic_{gen['kind']}",
+                            "filename": filename,
+                            "size_kb": size_kb,
+                            "md5": md5,
+                            "client_code": "",
+                            "summary": {
+                                "detected_kind": gen["kind"],
+                                "row_count": len(recs),
+                                "extra_columns": gen.get("extra_columns") or [],
+                                "warnings": gen.get("warnings") or [],
+                            },
+                            "records": recs,
+                            "_raw_bytes": raw_bytes,
+                        }
+                except Exception as exc:
+                    warnings.append(f"{filename}: Unrecognized format ({exc})")
+
+            if rep is None:
+                rep = {
+                    "kind": "unknown",
+                    "filename": filename,
+                    "size_kb": size_kb,
+                    "md5": md5,
+                    "client_code": "",
+                    "summary": {"note": "Could not auto-recognize file format"},
+                    "records": [],
+                }
+
+            _dedup_and_append(rep, seen_tax_sig, seen_booked_sig, parsed_reports, duplicates_skipped, warnings)
+
+    return _finalize_batch_result(
+        source_label="streamlit_upload",
+        files_scanned=len(files),
+        parsed_reports=parsed_reports,
+        duplicates_skipped=duplicates_skipped,
+        warnings=warnings,
+    )
+
+
+def apply_smart_upload_batch(
+    result: dict[str, Any],
+    owner: str,
+    db_path: Path,
+    broker: str = "5paisa",
+    client_code: str = "",
+    pdf_password: str | None = None,
+    replace_holdings: bool = False,
+    replace_mf: bool = False,
+    rebuild_holdings: bool = True,
+) -> dict[str, Any]:
+    """Persist core full-row records + summary-only tax patches into SQLite.
+
+    Never writes raw F&O/Commodity/Charges/Ledger rows into `transactions`.
+    """
+    from core.db import (
+        get_or_create_account,
+        get_tax_profile,
+        init_db,
+        insert_transactions,
+        rebuild_holdings_from_transactions,
+        upsert_holdings,
+        upsert_mf_holdings,
+        upsert_tax_profile,
+    )
+    from core.tax import default_tax_profile
+    from ingestion.cams_cas import import_cams_cas
+    from ingestion.fivepaisa import import_fivepaisa_file
+
+    init_db(db_path)
+    # Infer client code from parsed reports if not explicitly passed
+    detected_code = client_code.strip()
+    if not detected_code:
+        for rep in result.get("reports") or []:
+            if rep.get("client_code"):
+                detected_code = str(rep["client_code"]).strip()
+                break
+
+    account = get_or_create_account(
+        owner=owner,
+        broker=broker or "5paisa",
+        account_name=f"{broker} ({detected_code})" if detected_code else None,
+        account_code=detected_code,
+        db_path=db_path,
+    )
+    acct_id = int(account["id"])
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+
+    actions: list[str] = []
+    touched_equity_tx = False
+
+    for rep in result.get("reports") or []:
         kind = rep["kind"]
+        fname = rep.get("filename", "")
+        recs = rep.get("records") or []
 
-        # Semantic dedup for TaxReport copies (5paisa exports rows in random SQL order)
-        if kind == "tax_report":
-            patch = rep["summary"].get("tax_profile_patch", {})
-            sig = f"{rep.get('fy')}|{patch}"
-            if sig in seen_tax_sig:
-                duplicates_skipped.append(
-                    {"file": p.name, "duplicate_of": seen_tax_sig[sig], "reason": f"identical FY {rep.get('fy')} summary"}
+        if kind == "equity_portfolio" and recs:
+            rows = [
+                {
+                    "symbol": r["symbol"],
+                    "company_name": r["company_name"],
+                    "exchange": r["exchange"],
+                    "asset_type": "EQUITY",
+                    "quantity": r["quantity"],
+                    "avg_price": r["avg_price"],
+                    "invested_value": r["invested_value"],
+                    "as_of_date": today_iso,
+                }
+                for r in recs
+            ]
+            out = upsert_holdings(
+                acct_id,
+                rows,
+                replace_account_holdings=replace_holdings,
+                source="fivepaisa_suite",
+                filename=fname,
+                db_path=db_path,
+            )
+            actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} equity holdings")
+
+        elif kind == "mf_portfolio" and recs:
+            rows = [
+                {
+                    "folio_number": "",
+                    "scheme_name": r["scheme_name"],
+                    "units": r["units"],
+                    "avg_nav": r["avg_nav"],
+                    "invested_value": r["invested_value"],
+                    "as_of_date": today_iso,
+                }
+                for r in recs
+            ]
+            out = upsert_mf_holdings(
+                acct_id,
+                rows,
+                replace_account_mf=replace_mf,
+                source="fivepaisa_suite",
+                filename=fname,
+                db_path=db_path,
+            )
+            actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} MF holdings")
+
+        elif kind in {"equity_transactions", "mf_transactions", "dividend_report"} and recs:
+            rows = [
+                {
+                    "trade_date": r["trade_date"],
+                    "symbol": r["symbol"],
+                    "exchange": r["exchange"],
+                    "asset_type": r["asset_type"],
+                    "side": r["side"],
+                    "quantity": r["quantity"],
+                    "price": r["price"],
+                    "amount": r["amount"],
+                    "fees": r["fees"],
+                }
+                for r in recs
+            ]
+            out = insert_transactions(
+                acct_id,
+                rows,
+                source=kind,
+                filename=fname,
+                db_path=db_path,
+            )
+            if kind == "equity_transactions" and out.get("inserted", 0) > 0:
+                touched_equity_tx = True
+            actions.append(
+                f"{fname}: inserted {out.get('inserted', 0)} / skipped {out.get('skipped', 0)} ({kind})"
+            )
+
+        elif kind == "cams_cas" and rep.get("_raw_bytes"):
+            out = import_cams_cas(
+                rep["_raw_bytes"],
+                filename=fname,
+                owner=owner,
+                password=pdf_password or "",
+                replace_mf=replace_mf,
+                db_path=db_path,
+            )
+            actions.append(f"{fname}: CAMS CAS upserted {out.get('upserted', 0)} MF holdings")
+
+        elif kind in {"generic_transactions", "generic_holdings"} and rep.get("_raw_bytes"):
+            g_kind = "transactions" if kind == "generic_transactions" else "holdings"
+            out = import_fivepaisa_file(
+                rep["_raw_bytes"],
+                filename=fname,
+                owner=owner,
+                kind=g_kind,
+                broker=broker or "5paisa",
+                replace_holdings=replace_holdings,
+                rebuild_holdings=rebuild_holdings,
+                db_path=db_path,
+            )
+            if g_kind == "transactions":
+                actions.append(
+                    f"{fname}: inserted {out.get('inserted', 0)} / skipped {out.get('skipped', 0)} generic tx"
                 )
-                continue
-            seen_tax_sig[sig] = p.name
-        elif kind == "booked_pnl":
-            sig = f"{rep.get('fy')}|{rep['summary'].get('segments')}"
-            if sig in seen_booked_sig:
-                duplicates_skipped.append(
-                    {"file": p.name, "duplicate_of": seen_booked_sig[sig], "reason": "identical BookedPnl summary"}
-                )
-                continue
-            seen_booked_sig[sig] = p.name
-        elif kind in {"holding_statement_pdf_locked", "pdf_error", "unknown"}:
-            warnings.append(f"{p.name}: {rep['summary'].get('note') or rep['summary'].get('error') or kind}")
+            else:
+                actions.append(f"{fname}: upserted {out.get('upserted', 0)} generic holdings")
 
-        parsed_reports.append(rep)
+        elif kind in {
+            "tax_report", "booked_pnl", "derivatives_tx", "commodity_tx",
+            "fno_portfolio", "commodity_portfolio_pdf", "charges_report", "ledger_report",
+        }:
+            actions.append(f"{fname}: summary only (0 raw rows written to transactions)")
 
-    # Assemble FY-keyed tax profile patches (merging Dividend total into matching FY when applicable)
-    tax_patches_by_fy: dict[str, dict[str, Any]] = {}
-    for rep in parsed_reports:
-        if rep["kind"] == "tax_report":
-            fy = rep.get("fy") or "unknown"
-            tax_patches_by_fy[fy] = dict(rep["summary"]["tax_profile_patch"])
+    if touched_equity_tx and rebuild_holdings and not any(r["kind"] == "equity_portfolio" for r in result.get("reports") or []):
+        rb = rebuild_holdings_from_transactions(acct_id, db_path=db_path)
+        actions.append(f"Rebuilt {rb.get('upserted', 0)} equity holdings from transactions")
 
-    for rep in parsed_reports:
-        if rep["kind"] == "dividend_report":
-            d_to = rep["summary"].get("date_to", "")
-            if d_to and len(d_to) >= 4:
-                yr, mo = int(d_to[:4]), int(d_to[5:7])
-                fy_start = yr if mo >= 4 else yr - 1
-                div_fy = f"{fy_start}-{str(fy_start + 1)[-2:]}"
-                if div_fy in tax_patches_by_fy:
-                    tax_patches_by_fy[div_fy]["dividend_income"] = rep["summary"]["total_dividend"]
+    # Merge summary-only tax profiles (preserving manual salary, challans, Meru invoices, etc.)
+    tax_keys = (
+        "stcg_equity", "ltcg_equity", "intraday_pnl", "fno_pnl",
+        "commodity_pnl", "fno_comm_charges", "dividend_income", "mf_realized_gain_loss",
+    )
+    tax_updated_fys: list[str] = []
+    for fy, patch in sorted((result.get("tax_patches_by_fy") or {}).items()):
+        if not fy or fy == "unknown":
+            continue
+        merged = default_tax_profile(owner=owner, fy=fy)
+        existing = get_tax_profile(owner=owner, fy=fy, db_path=db_path)
+        if existing:
+            merged.update(existing)
+        for k in tax_keys:
+            if k in patch:
+                merged[k] = patch[k]
+        merged["last_5paisa_file"] = f"smart_upload ({detected_code or broker}, {today_iso})"
+        upsert_tax_profile(owner=owner, fy=fy, data=merged, db_path=db_path)
+        tax_updated_fys.append(fy)
+        actions.append(f"Merged FY {fy} tax summary into tax_profiles for {owner}")
 
     return {
-        "folder": str(folder),
-        "client_code_filter": client_code_filter or "",
-        "files_scanned": len(candidates),
-        "unique_reports": len(parsed_reports),
-        "duplicates_skipped": duplicates_skipped,
-        "warnings": warnings,
-        "tax_patches_by_fy": tax_patches_by_fy,
-        "reports": parsed_reports,
+        "account": account,
+        "actions": actions,
+        "tax_updated_fys": tax_updated_fys,
+        "duplicates_skipped": len(result.get("duplicates_skipped") or []),
+        "warnings": list(result.get("warnings") or []),
     }

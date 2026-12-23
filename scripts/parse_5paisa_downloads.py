@@ -133,16 +133,7 @@ def _print_compact_summary(result: dict[str, Any], owner: str) -> None:
 
 def _apply_to_db(result: dict[str, Any], owner: str, db_path: Path, client_code: str) -> None:
     """Apply parsed core records + summary-only tax patches to SQLite (with automatic backup)."""
-    from core.db import (
-        get_or_create_account,
-        get_tax_profile,
-        init_db,
-        insert_transactions,
-        upsert_holdings,
-        upsert_mf_holdings,
-        upsert_tax_profile,
-    )
-    from core.tax import default_tax_profile
+    from ingestion.fivepaisa_suite import apply_smart_upload_batch
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     if db_path.exists():
@@ -150,85 +141,19 @@ def _apply_to_db(result: dict[str, Any], owner: str, db_path: Path, client_code:
         shutil.copy2(db_path, backup)
         print(f"\nBacked up DB -> {backup}")
 
-    init_db(db_path)
-    account = get_or_create_account(
+    out = apply_smart_upload_batch(
+        result=result,
         owner=owner,
-        broker="5paisa",
-        account_name=f"5paisa ({client_code})" if client_code else "5paisa",
-        account_code=client_code or "",
         db_path=db_path,
+        broker="5paisa",
+        client_code=client_code,
+        replace_holdings=False,
+        replace_mf=False,
+        rebuild_holdings=True,
     )
-    acct_id = int(account["id"])
-    today_iso = datetime.now().strftime("%Y-%m-%d")
-
-    for rep in result["reports"]:
-        kind = rep["kind"]
-        recs = rep.get("records") or []
-        if kind == "equity_portfolio" and recs:
-            rows = [
-                {
-                    "symbol": r["symbol"],
-                    "company_name": r["company_name"],
-                    "exchange": r["exchange"],
-                    "asset_type": "EQUITY",
-                    "quantity": r["quantity"],
-                    "avg_price": r["avg_price"],
-                    "invested_value": r["invested_value"],
-                    "as_of_date": today_iso,
-                    "source": rep["filename"],
-                }
-                for r in recs
-            ]
-            out = upsert_holdings(acct_id, rows, replace=False, db_path=db_path)
-            print(f"Upserted equity holdings: {out}")
-        elif kind == "mf_portfolio" and recs:
-            rows = [
-                {
-                    "folio_number": "",
-                    "scheme_name": r["scheme_name"],
-                    "units": r["units"],
-                    "avg_nav": r["avg_nav"],
-                    "invested_value": r["invested_value"],
-                    "as_of_date": today_iso,
-                    "source": rep["filename"],
-                }
-                for r in recs
-            ]
-            out = upsert_mf_holdings(acct_id, rows, replace=False, db_path=db_path)
-            print(f"Upserted MF holdings: {out}")
-        elif kind in {"equity_transactions", "mf_transactions", "dividend_report"} and recs:
-            rows = [
-                {
-                    "trade_date": r["trade_date"],
-                    "symbol": r["symbol"],
-                    "exchange": r["exchange"],
-                    "asset_type": r["asset_type"],
-                    "side": r["side"],
-                    "quantity": r["quantity"],
-                    "price": r["price"],
-                    "amount": r["amount"],
-                    "fees": r["fees"],
-                    "source": rep["filename"],
-                }
-                for r in recs
-            ]
-            out = insert_transactions(acct_id, rows, db_path=db_path)
-            print(f"Inserted {kind}: {out}")
-
-    # Merge summary-only tax profiles (preserving manual salary, challans, Meru invoices, etc.)
-    for fy, patch in sorted(result["tax_patches_by_fy"].items()):
-        if fy == "unknown":
-            continue
-        merged = default_tax_profile(owner=owner, fy=fy)
-        existing = get_tax_profile(owner=owner, fy=fy, db_path=db_path)
-        if existing:
-            merged.update(existing)
-        for k, v in patch.items():
-            if k in {"stcg_equity", "ltcg_equity", "intraday_pnl", "fno_pnl", "commodity_pnl", "fno_comm_charges", "dividend_income"}:
-                merged[k] = v
-        merged["last_5paisa_file"] = f"5paisa_suite ({client_code}, {today_iso})"
-        upsert_tax_profile(owner=owner, fy=fy, data=merged, db_path=db_path)
-        print(f"Updated tax_profiles for {owner} FY {fy} (summaries only).")
+    print(f"Account: {out['account']['account_name']} (id={out['account']['id']})")
+    for line in out["actions"]:
+        print(f"  - {line}")
 
 
 def main() -> int:
