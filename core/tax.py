@@ -58,6 +58,8 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "cf_spec_loss": 0.0,
         # 5. Other Income (HDFC Bank / AIS Statements)
         "dividend_income": 0.0,
+        "dividend_source": "",
+        "dividend_by_source": {},
         "bank_interest": 0.0,
         "epf_interest": 0.0,
         "other_income": 0.0,
@@ -73,6 +75,57 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "last_5paisa_file": "",
         "last_bank_file": "",
     }
+
+
+DIVIDEND_SOURCE_PRIORITY: dict[str, int] = {
+    "ais": 4,
+    "5paisa": 3,
+    "26as": 2,
+    "bank": 1,
+}
+
+
+def merge_dividend_income(profile: dict[str, Any], new_amount: float, source: str) -> str:
+    """Merge dividend income across AIS / 5paisa / Form 26AS / Bank without double-counting.
+
+    Priority:
+      - AIS always wins (gross payouts across all brokers/RTAs).
+      - If AIS is already saved, other sources are recorded for comparison but do not overwrite it.
+      - Re-uploading the same source refreshes its figure cleanly.
+      - Between non-AIS sources (5paisa / 26AS / Bank / manual), keeps max(existing, new).
+    """
+    src = (source or "").strip().lower()
+    val = round(float(new_amount or 0.0), 2)
+    if val <= 0.0:
+        return "dividend skipped (₹0)"
+
+    by_src = dict(profile.get("dividend_by_source") or {})
+    by_src[src] = val
+    profile["dividend_by_source"] = by_src
+
+    cur_val = round(float(profile.get("dividend_income") or 0.0), 2)
+    cur_src = str(profile.get("dividend_source") or "").strip().lower()
+    mismatch = f" (diff vs {cur_src or 'DB'} ₹{cur_val:,.2f})" if cur_val > 0 and abs(cur_val - val) > 1.0 else ""
+
+    if src == "ais":
+        profile["dividend_income"] = val
+        profile["dividend_source"] = "ais"
+        return f"dividend set to AIS ₹{val:,.2f}{mismatch}"
+
+    if cur_src == "ais" and cur_val > 0.0:
+        return f"kept AIS dividend ₹{cur_val:,.2f}; saved {src} ₹{val:,.2f}{mismatch}"
+
+    if cur_val <= 0.0 or cur_src == src:
+        profile["dividend_income"] = val
+        profile["dividend_source"] = src
+        return f"dividend set to {src} ₹{val:,.2f}"
+
+    if val >= cur_val:
+        profile["dividend_income"] = val
+        profile["dividend_source"] = src
+        return f"dividend updated to {src} ₹{val:,.2f} (higher than {cur_src or 'DB'} ₹{cur_val:,.2f})"
+
+    return f"kept {cur_src or 'DB'} dividend ₹{cur_val:,.2f}; saved {src} ₹{val:,.2f}{mismatch}"
 
 
 def _compute_slab_tax(income: float) -> float:

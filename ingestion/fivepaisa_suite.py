@@ -1590,7 +1590,7 @@ def apply_smart_upload_batch(
         upsert_mf_holdings,
         upsert_tax_profile,
     )
-    from core.tax import default_tax_profile
+    from core.tax import default_tax_profile, merge_dividend_income
     from ingestion.cams_cas import import_cams_cas
     from ingestion.fivepaisa import import_fivepaisa_file
 
@@ -1790,7 +1790,7 @@ def apply_smart_upload_batch(
     # Merge summary-only tax profiles (preserving manual salary, challans, Meru invoices, etc.)
     tax_keys = (
         "stcg_equity", "ltcg_equity", "mf_stcg", "mf_ltcg", "intraday_pnl",
-        "fno_pnl", "commodity_pnl", "fno_comm_charges", "dividend_income", "mf_realized_gain_loss",
+        "fno_pnl", "commodity_pnl", "fno_comm_charges", "mf_realized_gain_loss",
     )
     tax_updated_fys: list[str] = []
     for fy, patch in sorted((result.get("tax_patches_by_fy") or {}).items()):
@@ -1803,10 +1803,13 @@ def apply_smart_upload_batch(
         for k in tax_keys:
             if k in patch:
                 merged[k] = patch[k]
+        div_note = ""
+        if "dividend_income" in patch:
+            div_note = " · " + merge_dividend_income(merged, patch["dividend_income"], source="5paisa")
         merged["last_5paisa_file"] = f"smart_upload ({detected_code or broker}, {today_iso})"
         upsert_tax_profile(owner=owner, fy=fy, data=merged, db_path=db_path)
         tax_updated_fys.append(fy)
-        actions.append(f"Merged FY {fy} tax summary into tax_profiles for {owner}")
+        actions.append(f"Merged FY {fy} tax summary into tax_profiles for {owner}{div_note}")
 
     return {
         "account": account,

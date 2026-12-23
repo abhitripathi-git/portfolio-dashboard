@@ -16,6 +16,7 @@ from core.tax import (
     compute_tax_harvesting_plan,
     compute_tax_summary,
     default_tax_profile,
+    merge_dividend_income,
 )
 from ingestion.tax_statements import (
     parse_ais_or_26as_pdf,
@@ -174,8 +175,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 profile["commodity_pnl"] = parsed["commodity_pnl"]
                 profile["intraday_pnl"] = parsed["intraday_pnl"]
                 profile["fno_comm_charges"] = parsed["fno_comm_charges"]
-                if parsed["dividend_found"] > 0 and profile.get("dividend_income", 0.0) == 0.0:
-                    profile["dividend_income"] = parsed["dividend_found"]
+                if parsed["dividend_found"] > 0:
+                    merge_dividend_income(profile, parsed["dividend_found"], source="5paisa")
                 profile["last_5paisa_file"] = fp_file.name
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                 st.success(f"Applied 5paisa Tax P&L ({fp_file.name}): " + "; ".join(parsed["notes"]))
@@ -224,7 +225,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                         st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
                 if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}", width="stretch"):
                     if scan["dividend_total"] > 0.0:
-                        profile["dividend_income"] = max(float(profile.get("dividend_income") or 0.0), scan["dividend_total"])
+                        merge_dividend_income(profile, scan["dividend_total"], source="bank")
                     profile["bank_interest"] = scan["interest_total"]
                     profile["last_bank_file"] = bk_file.name
                     upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
@@ -253,9 +254,17 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     f"Salary YTD seen in PDF: {format_inr(ais_prev['salary_ytd_info'])} "
                     f"(TDS: {format_inr(ais_prev['salary_tds_ytd_info'])}) — annual Salary setting preserved."
                 )
-            st.caption("Safe-merge: non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`.")
+            cur_div_src = str(profile.get("dividend_source") or "").upper()
+            src_note = f" (active dividend source: `{cur_div_src}`)" if cur_div_src else ""
+            st.caption(
+                f"Safe-merge: priority is **AIS > 5paisa / 26AS > Bank**{src_note}; "
+                "non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`."
+            )
             if st.button("Confirm & Safe-Apply PDF", type="primary", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
-                for key in ("dividend_income", "tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
+                pdf_src = "26as" if "26as" in str(ais_prev.get("doc_type") or "").lower() else "ais"
+                if float(ais_prev.get("dividend_income") or 0.0) > 0.0:
+                    merge_dividend_income(profile, float(ais_prev["dividend_income"]), source=pdf_src)
+                for key in ("tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
                     val = float(ais_prev.get(key) or 0.0)
                     if val > 0.0:
                         profile[key] = val
