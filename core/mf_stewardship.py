@@ -22,7 +22,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -813,6 +813,101 @@ def _schemes_from_cached_snapshots(
     return schemes, skipped, missing_any
 
 
+def build_fund_monitor_rows(
+    schemes: list[dict[str, Any]],
+    diff_funds: dict[str, dict[str, Any]],
+    theses_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a priority-sorted Manager Exception Board (Review -> Watch -> On Track)."""
+    rows: list[dict[str, Any]] = []
+    priority_order = {"Review": 0, "Watch": 1, "On Track": 2}
+    for s in schemes:
+        sname = s["scheme_name"]
+        short = sname.split(" - ")[0].replace(" Fund", "").strip()
+        fd = diff_funds.get(sname) or {}
+        det = _build_deterministic_fund_signals(s, fd)
+        flags = det["structural_flags"]
+
+        has_mgr_chg = bool(fd.get("managers_added") or fd.get("managers_removed"))
+        large_delta = abs(float(fd.get("large_delta_pct") or 0.0))
+        small_delta = abs(float(fd.get("small_delta_pct") or 0.0))
+        stock_delta = abs(int(fd.get("stock_count_delta") or 0))
+        aum = float(s.get("aum_cr") or 0.0)
+        stk = int(s.get("stock_count") or 0)
+        turn_raw = s.get("portfolio_turnover")
+        turn_val: float | None = None
+        if turn_raw is not None:
+            try:
+                turn_val = float(turn_raw)
+            except (TypeError, ValueError):
+                turn_val = None
+
+        # Classify status strictly by material behavioral/structural change (ignore small-AUM TER noise)
+        if has_mgr_chg or stk >= 100 or large_delta >= 7.0 or small_delta >= 7.0:
+            status = "Review"
+        elif (
+            aum >= 12000.0
+            or (turn_val is not None and turn_val >= 80.0)
+            or large_delta >= 4.0
+            or small_delta >= 4.0
+            or stock_delta >= 5
+            or bool(fd.get("has_new_source_data") and fd.get("has_prior_snapshot"))
+        ):
+            status = "Watch"
+        else:
+            status = "On Track"
+
+        if not fd.get("has_prior_snapshot"):
+            delta_txt = "Baseline saved"
+        elif not fd.get("has_new_source_data"):
+            delta_txt = "No change"
+        else:
+            d_bits: list[str] = []
+            if has_mgr_chg:
+                d_bits.append("Manager change")
+            if large_delta >= 2.0:
+                d_bits.append(f"Large {fd.get('large_delta_pct', 0):+.1f}%")
+            if small_delta >= 2.0:
+                d_bits.append(f"Small {fd.get('small_delta_pct', 0):+.1f}%")
+            if stock_delta >= 3:
+                d_bits.append(f"Stocks {fd.get('stock_count_delta', 0):+d}")
+            if fd.get("top10_entries"):
+                d_bits.append(f"Top-10 +{len(fd['top10_entries'])} new")
+            delta_txt = " · ".join(d_bits) if d_bits else "Minor shift"
+
+        cs = s.get("cap_split") or {}
+        ret = s.get("returns") or {}
+        ret_parts = [f"{lbl} {ret[k]:+.1f}%" for k, lbl in (("6m", "6M"), ("1y", "1Y"), ("3y", "3Y")) if ret.get(k) is not None]
+        thesis = theses_map.get(sname.upper()) or {}
+        t_status = str(thesis.get("status") or "none").lower()
+
+        rows.append(
+            {
+                "scheme_name": sname,
+                "short_name": short,
+                "status": status,
+                "_priority": priority_order.get(status, 2),
+                "weight_pct": float(s.get("portfolio_weight_pct") or 0.0),
+                "aum_cr": aum,
+                "stock_count": stk,
+                "top10_pct": float(s.get("top10_weight_pct") or 0.0),
+                "turnover_pct": turn_val,
+                "cap_str": f"{cs.get('large', 0):.0f}/{cs.get('mid', 0):.0f}/{cs.get('small', 0):.0f}/{cs.get('cash', 0):.0f}",
+                "returns_str": " · ".join(ret_parts) if ret_parts else "Short history",
+                "delta_summary": delta_txt,
+                "signal_summary": " · ".join(flags[:2]) if flags else "No material anomaly",
+                "thesis_status": t_status,
+                "thesis_role": str(thesis.get("role") or ""),
+                "thesis_triggers": str(thesis.get("invalidation_triggers") or ""),
+                "doc_date": str(s.get("doc_date") or "N/A"),
+                "portfolio_date": str(s.get("portfolio_date") or "N/A"),
+                "is_flagged": status in ("Review", "Watch"),
+            }
+        )
+    rows.sort(key=lambda r: (r["_priority"], -r["weight_pct"]))
+    return rows
+
+
 def _build_dry_pulse_prompt(
     owner_scope: str,
     review_dt: str,
@@ -822,8 +917,9 @@ def _build_dry_pulse_prompt(
     xray: dict[str, Any],
     diff_funds: dict[str, dict[str, Any]],
     theses_map: dict[str, dict[str, Any]],
+    monitor_rows: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build an ultra-dry ~180–260 word 30,000-ft CIO Pulse prompt (zero textbook filler, zero redundant dumps)."""
+    """Build a razor-sharp ~220–320 word Exception Pulse prompt focused strictly on what changed, drifted, or lagged."""
     mf_total_cr = float(xray.get("total_value_inr") or 0.0) / 1e7
     cap = xray.get("look_through_cap") or {}
     sectors_txt = ", ".join(
@@ -837,55 +933,126 @@ def _build_dry_pulse_prompt(
         if float(p.get("overlap_pct") or 0.0) >= 15.0
     ]
 
+    m_rows = monitor_rows if monitor_rows is not None else build_fund_monitor_rows(schemes, diff_funds, theses_map)
     flagged_lines: list[str] = []
-    unchanged_compact: list[str] = []
-    for s in schemes:
-        sname = s["scheme_name"]
-        short = sname.split(" - ")[0].replace(" Fund", "").strip()
-        wt = f"{s.get('portfolio_weight_pct', 0):.0f}%"
-        fd = diff_funds.get(sname) or {}
-        det = _build_deterministic_fund_signals(s, fd)
-        has_real_delta = bool(fd.get("has_prior_snapshot") and fd.get("has_new_source_data") and "No material" not in det["facts_summary"])
-        has_alert = any(
-            kw in f
-            for f in det["structural_flags"]
-            for kw in ("Large AUM", "Extreme tail", "Hyperchurn")
-        )
-        if has_real_delta or has_alert:
-            bits = []
-            if has_real_delta:
-                bits.append(det["facts_summary"])
-            if has_alert:
-                bits.extend(det["structural_flags"])
-            thesis = theses_map.get(sname.upper())
-            if thesis and str(thesis.get("status") or "").lower() == "approved" and thesis.get("invalidation_triggers"):
-                bits.append(f"trigger: {thesis['invalidation_triggers']}")
-            flagged_lines.append(f"- {short} ({wt}): " + " | ".join(bits))
+    steady_lines: list[str] = []
+    for r in m_rows:
+        wt = f"{r['weight_pct']:.0f}%"
+        turn_s = f" | Turn {r['turnover_pct']:.0f}%" if r["turnover_pct"] is not None else ""
+        if r["is_flagged"]:
+            bits = [
+                f"{r['status']}",
+                f"AUM ₹{r['aum_cr']:,.0f} Cr",
+                f"{r['stock_count']} stk (Top10 {r['top10_pct']:.0f}%)",
+                f"L/M/S/C {r['cap_str']}",
+                f"Ret: {r['returns_str']}",
+                f"Δ: {r['delta_summary']}",
+            ]
+            if r["signal_summary"]:
+                bits.append(r["signal_summary"])
+            if r["thesis_triggers"]:
+                bits.append(f"My red line: {r['thesis_triggers']}")
+            flagged_lines.append(f"- **{r['short_name']} ({wt}):** " + " | ".join(bits) + turn_s)
         else:
-            unchanged_compact.append(f"{short} {wt}")
+            steady_lines.append(f"{r['short_name']} ({wt}, {r['returns_str']})")
 
     lines = [
-        f"Indian active equity MF book ({owner_scope}, {review_dt}): ₹{mf_total_cr:.2f} Cr across {len(schemes)} core funds"
-        + (f" ({skipped_count} liquid/index/<₹2L excluded)." if skipped_count else "."),
+        f"I already know why I own each of these Indian active equity MFs ({owner_scope}, {review_dt}, ₹{mf_total_cr:.2f} Cr across {len(schemes)} core {'fund' if len(schemes) == 1 else 'funds'}"
+        + (f", {skipped_count} liquid/index/<₹2L excluded" if skipped_count else "")
+        + ").",
         f"Rest of equity: {_summarize_direct_equity_context(direct_holdings)}.",
-        "Rebalance cadence: annual. Do NOT explain fund strategies, repeat stats below, or suggest buy/sell/trim actions.",
+        "My question is simple: **has anything MATERIALLY changed, drifted, or lagged in a worrying way?**",
+        "Rules: Annual rebalance only. NO philosophy lectures, NO buy/sell/trim recommendations, NO repeating stats below.",
         "",
-        f"Pre-computed look-through (all active MFs): L/M/S/Cash = {cap.get('large', 0):.0f}/{cap.get('mid', 0):.0f}/{cap.get('small', 0):.0f}/{cap.get('cash', 0):.0f}% | Top sectors: {sectors_txt}.",
+        f"Book look-through: L/M/S/Cash = {cap.get('large', 0):.0f}/{cap.get('mid', 0):.0f}/{cap.get('small', 0):.0f}/{cap.get('cash', 0):.0f}% | Top sectors: {sectors_txt}.",
         f"Structural overlap >=15%" + (f" (excl. rapid-churn {', '.join(excl_names)})" if excl_names else "") + ": " + ("; ".join(overlaps) if overlaps else "None."),
     ]
     if flagged_lines:
-        lines.append("Changed / flagged funds:")
+        lines.append("\nFlagged / changed funds to scrutinize:")
         lines.extend(flagged_lines)
-    if unchanged_compact:
-        lines.append("Unchanged core funds (name wt): " + ", ".join(unchanged_compact) + ".")
+    if steady_lines:
+        lines.append("\nSteady funds (verify nothing broke on the live web): " + "; ".join(steady_lines) + ".")
 
     lines.extend(
         [
             "",
-            "Write a blunt 300–400 word 30,000-ft CIO memo:",
-            "1. **Hidden Bet:** What single macro, factor, or style exposure is this whole book unknowingly concentrating in?",
-            "2. **Blind Spot:** One non-obvious crowding or manager-behavior risk I'm likely missing." + (" (Check latest factsheets/commentary for the flagged funds above only.)" if flagged_lines else ""),
-            "3. **Pre-Mortem:** 2 specific reasons this MF sleeve trails Nifty 500 by >6% over the next 12 months (skip generic 'market crash').",
+            "Use live web search if available and write a blunt **300–450 word exception memo**:",
+            "1. **Bottom Line (2 lines):** Did anything materially change or break since last quarter? Call it cleanly.",
+            "2. **Flagged / Lagging Funds Only:** For each fund with a real anomaly, lag, cap-drift, turnover spike, AUM/tail bloat, or manager shift — tell me what the manager is **saying vs. actually doing**, and whether any lag is **honest regime pain** or **execution/selection drag**.",
+            "3. **Verdict Label per Fund:** `No Change — Ignore` | `Watch Next Quarter` | `Escalate for Annual Review`.",
+            "4. **One Blind Spot:** The single macro/factor bet or behavioral risk across the combined book I'm most likely missing right now.",
+        ]
+    )
+    return "\n".join(lines).strip()
+
+
+def _build_single_fund_prompt(
+    scheme: dict[str, Any],
+    owner_scope: str,
+    review_dt: str,
+    diff_info: dict[str, Any],
+    thesis: dict[str, Any] | None,
+    xray: dict[str, Any],
+) -> str:
+    """Build a laser-focused single-fund Say-vs-Do, Drift & Lag-Attribution prompt."""
+    sname = scheme["scheme_name"]
+    short = sname.split(" - ")[0].replace(" Fund", "").strip()
+    det = _build_deterministic_fund_signals(scheme, diff_info)
+    cs = scheme.get("cap_split") or {}
+    ret = scheme.get("returns") or {}
+    mgrs = ", ".join(
+        f"{m.get('name')} (since {str(m.get('since'))[:7]})" if m.get("since") else str(m.get("name") or "")
+        for m in (scheme.get("managers") or [])
+    ) or "N/A"
+    sectors = ", ".join(f"{sec.get('sector')} {sec.get('weight_pct')}%" for sec in (scheme.get("top_sectors") or [])[:5]) or "N/A"
+    top_h = ", ".join(f"{h.get('company_name')} ({h.get('weight_pct', 0):.1f}%)" for h in (scheme.get("top_holdings") or [])[:10]) or "N/A"
+    ret_str = " · ".join(f"{lbl} {ret[k]:+.1f}%" for k, lbl in (("6m", "6M"), ("1y", "1Y"), ("3y", "3Y")) if ret.get(k) is not None) or "Short history"
+    turn = scheme.get("portfolio_turnover")
+    turn_str = f"{turn}%" if turn is not None else "N/A"
+    ter_note = " *(small AUM <₹1,000 Cr: ignore high early TER)*" if scheme.get("ter_note") == "early_small_fund_ignore_high_ter" else ""
+
+    lines = [
+        f"# SINGLE-FUND MANAGER CHECK: {short} ({owner_scope} · {review_dt})",
+        "",
+        "I already know this fund's core philosophy and why I own it. **Skip any textbook explanation of what the fund is.**",
+        "I want to know: **are they doing what they claim, has anything materially changed, and if lagging/winning — why right now?**",
+        "",
+        "## CURRENT VERIFIED SNAPSHOT",
+        f"- **Scheme:** {sname} (`{scheme.get('portfolio_weight_pct', 0):.1f}%` of my active MF book)",
+        f"- **AUM:** `₹{scheme.get('aum_cr', 0):,.0f} Cr`{ter_note} · **Stocks:** `{scheme.get('stock_count', 0)}` (Top-10 `{scheme.get('top10_weight_pct', 0):.1f}%`) · **Turnover:** `{turn_str}`",
+        f"- **Cap / Cash:** `Large {cs.get('large', 0):.0f}% / Mid {cs.get('mid', 0):.0f}% / Small {cs.get('small', 0):.0f}% / Cash {cs.get('cash', 0):.0f}%`",
+        f"- **Top Sectors:** {sectors}",
+        f"- **Top 10 Holdings:** {top_h}",
+        f"- **NAV Returns:** `{ret_str}` · **Managers:** {mgrs}",
+        f"- **Disclosure Dates:** Pub `{scheme.get('doc_date') or 'N/A'}` · As-Of `{scheme.get('portfolio_date') or 'N/A'}`",
+        f"- **Diff vs Prior Snapshot:** {det['facts_summary']}",
+    ]
+    if det["structural_flags"]:
+        lines.append("- **Pre-Flagged Signals:** " + " · ".join(det["structural_flags"]))
+    if thesis and (thesis.get("role") or thesis.get("invalidation_triggers")):
+        lines.append(
+            f"- **My Stated Role & Red Lines:** Role: {thesis.get('role', 'N/A')} | Watch-outs: {thesis.get('invalidation_triggers', 'N/A')}"
+        )
+
+    wi = scheme.get("web_intel") or {}
+    headlines = [
+        h.get("title", "")
+        for bucket in ("news_and_commentary", "strategy_articles")
+        for h in (wi.get(bucket) or [])[:3]
+        if h.get("title")
+    ][:4]
+    if headlines:
+        lines.append("- **Recent Web Leads:** " + " ; ".join(headlines))
+
+    lines.extend(
+        [
+            "",
+            "## SEARCH THE LIVE WEB & ANSWER THESE 5 QUESTIONS (400–600 WORDS, NO FLUFF)",
+            "1. **Material Changes (Last 2 Quarters):** Any manager change, mandate/process tweak, AUM capacity signal, unexpected cash build, cap-curve drift, or turnover jump? Cite latest AMC factsheet/letter dates.",
+            "2. **Say vs. Do Audit:** Compare what the manager has publicly said in recent interviews/letters/commentary against what the actual holdings, sectors, and churn above show.",
+            "3. **Lag / Outperformance Attribution:** Versus category peers and its benchmark over 6M/1Y/3Y — is recent performance **honest regime pain/tailwind** (style in or out of favor) or **stock-selection / sizing / execution drag**?",
+            "4. **Red Flags & Disconfirming View:** Search ValuePickr / investor forums / analyst critiques — what is the sharpest *bear case* against staying invested with this manager right now?",
+            "5. **Verdict (NO buy/sell/trim advice — annual rebalance only):** Label strictly as `No Change — Ignore` | `Watch Next Quarter` | `Escalate for Annual Review`, plus the **1 concrete metric/event** I should watch next quarter.",
         ]
     )
     return "\n".join(lines).strip()
@@ -902,8 +1069,9 @@ def build_mf_intelligence_prompt_packet(
     use_cached_snapshots: bool = False,
     max_snapshot_age_days: int = 21,
     include_web_intel: bool | None = None,
+    focus_schemes: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build either a super-dry 30k-ft `pulse` prompt or full `deep` CIO prompt.
+    """Build an Exception `pulse` prompt, full `deep` CIO audit, or `single` fund check.
 
     When `use_cached_snapshots=True`, serves saved `mf_source_snapshots` in <15ms if fresh
     (<= `max_snapshot_age_days`) without hitting Groww or Google News RSS.
@@ -921,13 +1089,13 @@ def build_mf_intelligence_prompt_packet(
         cand_schemes, cand_skipped, missing_any = _schemes_from_cached_snapshots(
             mf_holdings, prev_snapshots, exclude_noise=exclude_noise
         )
-        # Check freshness of oldest retrieved snapshot
-        now_dt = datetime.now()
+        # Check freshness of oldest retrieved snapshot using UTC date consistently
+        now_utc_date = datetime.now(timezone.utc).date()
         stale = False
         for cs in cand_schemes:
             raw_ts = str(cs.get("retrieved_at") or "")[:10]
             try:
-                if (now_dt.date() - datetime.fromisoformat(raw_ts).date()).days > max_snapshot_age_days:
+                if (now_utc_date - datetime.fromisoformat(raw_ts).date()).days > max_snapshot_age_days:
                     stale = True
                     break
             except ValueError:
@@ -982,9 +1150,45 @@ def build_mf_intelligence_prompt_packet(
 
     cap = xray.get("look_through_cap") or {}
     diff_funds = diff.get("fund_diffs") or {}
-    review_dt = datetime.now().strftime("%Y-%m-%d")
+    review_dt = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    monitor_rows = build_fund_monitor_rows(schemes, diff_funds, theses_map)
+
+    if prompt_mode == "single":
+        target_set = {x.strip().upper() for x in (focus_schemes or []) if x and x.strip()}
+        target_scheme = next(
+            (s for s in schemes if s["scheme_name"].upper() in target_set),
+            schemes[0],
+        )
+        t_name = target_scheme["scheme_name"]
+        prompt_text = _build_single_fund_prompt(
+            scheme=target_scheme,
+            owner_scope=owner_scope,
+            review_dt=review_dt,
+            diff_info=diff_funds.get(t_name) or {},
+            thesis=theses_map.get(t_name.upper()),
+            xray=xray,
+        )
+        return {
+            "prompt_text": prompt_text,
+            "prompt_mode": "single",
+            "focus_scheme": t_name,
+            "used_cached_snapshots": used_cache,
+            "char_count": len(prompt_text),
+            "word_count": len(prompt_text.split()),
+            "approx_tokens": max(1, len(prompt_text) // 4),
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "owner_scope": owner_scope,
+            "schemes": schemes,
+            "monitor_rows": monitor_rows,
+            "skipped": skipped,
+            "xray": xray,
+            "diff": diff,
+        }
 
     if prompt_mode == "pulse":
+        target_set = {x.strip().upper() for x in (focus_schemes or []) if x and x.strip()}
+        scoped_monitor = [r for r in monitor_rows if not target_set or r["scheme_name"].upper() in target_set]
         prompt_text = _build_dry_pulse_prompt(
             owner_scope=owner_scope,
             review_dt=review_dt,
@@ -994,17 +1198,20 @@ def build_mf_intelligence_prompt_packet(
             xray=xray,
             diff_funds=diff_funds,
             theses_map=theses_map,
+            monitor_rows=scoped_monitor,
         )
         return {
             "prompt_text": prompt_text,
             "prompt_mode": "pulse",
             "used_cached_snapshots": used_cache,
             "char_count": len(prompt_text),
+            "word_count": len(prompt_text.split()),
             "approx_tokens": max(1, len(prompt_text) // 4),
             "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "owner_scope": owner_scope,
             "schemes": schemes,
+            "monitor_rows": monitor_rows,
             "skipped": skipped,
             "xray": xray,
             "diff": diff,
@@ -1137,13 +1344,17 @@ def build_mf_intelligence_prompt_packet(
     elapsed_sec = round(time.perf_counter() - t0, 2)
     return {
         "prompt_text": prompt_text,
+        "prompt_mode": "deep",
+        "used_cached_snapshots": used_cache,
         "char_count": len(prompt_text),
+        "word_count": len(prompt_text.split()),
         "approx_tokens": max(1, len(prompt_text) // 4),
         "elapsed_sec": elapsed_sec,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "owner_scope": owner_scope,
         "schemes": schemes,
-        "skipped": disclosures["skipped"],
+        "monitor_rows": monitor_rows,
+        "skipped": skipped,
         "xray": xray,
         "diff": diff,
     }

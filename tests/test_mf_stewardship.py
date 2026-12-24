@@ -274,7 +274,7 @@ def test_build_mf_intelligence_prompt_packet(tmp_path: Path, monkeypatch) -> Non
     assert pulse_pkt["used_cached_snapshots"] is True
     assert pulse_pkt["prompt_mode"] == "pulse"
     assert pulse_pkt["char_count"] < pkt["char_count"]
-    assert "Hidden Bet" in pulse_pkt["prompt_text"]
+    assert "One Blind Spot" in pulse_pkt["prompt_text"]
     assert "Old Bridge" not in pulse_pkt["prompt_text"]
 
 

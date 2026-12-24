@@ -311,3 +311,106 @@ def test_smart_sync_3way_state_machine_and_local_ahead_tables(tmp_path: Path, mo
     assert r4["status"] == "conflict" and r4["ok"] is False
     assert "tax" in str(r4["local_summary"])
     assert "alt" in str(r4["remote_summary"])
+
+
+def test_mf_monitor_rows_and_single_fund_prompt_and_ui_imports(tmp_path: Path) -> None:
+    import ast
+    import builtins
+    import importlib
+    from core.db import save_mf_source_snapshot
+    from core.mf_stewardship import build_fund_monitor_rows, build_mf_intelligence_prompt_packet
+
+    # 1. Verify every ui/*.py module imports cleanly and references no missing top-level imports like get_data_version
+    for mod_name in (
+        "ui.tab_overview",
+        "ui.tab_holdings",
+        "ui.tab_benchmark",
+        "ui.tab_stewardship",
+        "ui.tab_alt_assets",
+        "ui.tab_tax",
+        "ui.tab_upload",
+        "ui.tab_gemini",
+        "ui.sidebar",
+        "ui.components",
+        "ui.formatters",
+    ):
+        mod = importlib.import_module(mod_name)
+        assert mod is not None
+    # Verify tab_stewardship explicitly binds get_data_version
+    import ui.tab_stewardship as ts_mod
+    assert callable(ts_mod.get_data_version)
+
+    # 2. Verify monitor row sorting (Review -> Watch -> On Track)
+    schemes = [
+        {
+            "scheme_name": "Steady Fund - Direct Growth",
+            "portfolio_weight_pct": 40.0,
+            "aum_cr": 3000.0,
+            "stock_count": 35,
+            "top10_weight_pct": 45.0,
+            "portfolio_turnover": 30.0,
+            "cap_split": {"large": 50, "mid": 30, "small": 15, "cash": 5},
+            "returns": {"6m": 5.0, "1y": 14.0, "3y": 18.0},
+        },
+        {
+            "scheme_name": "Capitalmind Flexi Cap Fund - Direct Growth",
+            "portfolio_weight_pct": 30.0,
+            "aum_cr": 900.0,
+            "stock_count": 32,
+            "top10_weight_pct": 40.0,
+            "portfolio_turnover": 110.0,
+            "cap_split": {"large": 35, "mid": 35, "small": 25, "cash": 5},
+            "returns": {"6m": 3.0, "1y": 11.0},
+        },
+        {
+            "scheme_name": "Bloated Fund - Direct Growth",
+            "portfolio_weight_pct": 30.0,
+            "aum_cr": 15000.0,
+            "stock_count": 112,
+            "top10_weight_pct": 22.0,
+            "portfolio_turnover": 40.0,
+            "cap_split": {"large": 60, "mid": 25, "small": 10, "cash": 5},
+            "returns": {"6m": -2.0, "1y": 4.0},
+        },
+    ]
+    rows = build_fund_monitor_rows(schemes, {}, {})
+    assert [r["status"] for r in rows] == ["Review", "Watch", "On Track"]
+
+    # 3. Verify Single Fund prompt builds cleanly from cached DB snapshots
+    db_path = tmp_path / "mf_mon.db"
+    init_db(db_path=db_path, seed_default_owners=False)
+    save_mf_source_snapshot(
+        scheme_name="Capitalmind Flexi Cap Fund - Direct Plan - Growth",
+        source_url="https://groww.in",
+        doc_date="2026-12-01",
+        portfolio_as_of_date="2026-11-30",
+        content_hash="abc123",
+        metrics={
+            "category": "Flexi Cap",
+            "aum_cr": 950.0,
+            "portfolio_turnover": 115.0,
+            "stock_count": 33,
+            "top10_weight_pct": 41.0,
+            "cap_split": {"large": 35.0, "mid": 35.0, "small": 25.0, "cash": 5.0},
+            "top_sectors": [{"sector": "Financials", "weight_pct": 22.0}],
+            "managers": [{"name": "Anoop Vijaykumar", "since": "2025-07-01"}],
+            "returns": {"6m": 4.2, "1y": 11.5},
+            "top_holdings": [{"company_name": "ICICI Bank", "weight_pct": 6.2, "sector": "Financials", "cap_bucket": "large"}],
+            "all_holdings": [{"company_name": "ICICI Bank", "weight_pct": 6.2, "sector": "Financials", "cap_bucket": "large"}],
+        },
+        db_path=db_path,
+    )
+    pkt = build_mf_intelligence_prompt_packet(
+        mf_holdings=[{"scheme_name": "Capitalmind Flexi Cap Fund - Direct Plan - Growth", "current_value": 5_000_000, "invested_value": 4_500_000}],
+        owner_scope="Combined",
+        db_path=db_path,
+        prompt_mode="single",
+        use_cached_snapshots=True,
+        focus_schemes=["Capitalmind Flexi Cap Fund - Direct Plan - Growth"],
+    )
+    assert pkt["prompt_mode"] == "single"
+    assert "Say vs. Do Audit" in pkt["prompt_text"]
+    assert "Lag / Outperformance Attribution" in pkt["prompt_text"]
+    assert "Capitalmind" in pkt["prompt_text"]
+    assert pkt["used_cached_snapshots"] is True
+
