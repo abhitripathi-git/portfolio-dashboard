@@ -125,7 +125,8 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
 
         st_cols = [c for c in headers if "short term" in c or c == "stcg"]
         lt_cols = [c for c in headers if "long term" in c or c == "ltcg"]
-        pnl_cols = [c for c in headers if any(k in c for k in ("net p&l", "realised p&l", "realized p&l", "profit/loss", "profit / loss", "gross p&l", "p&l", "pnl"))]
+        # Prefer gross P&L before net P&L so charges aren't double-subtracted
+        pnl_cols = [c for c in headers if any(k in c for k in ("gross p&l", "gross pnl", "realised p&l", "realized p&l", "profit/loss", "profit / loss", "net p&l", "p&l", "pnl"))]
         chg_cols = [c for c in headers if any(k in c for k in ("stt", "ctt", "brokerage", "total charges", "other charges", "expenses"))]
 
         if st_cols or lt_cols:

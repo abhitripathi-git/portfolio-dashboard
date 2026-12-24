@@ -44,7 +44,10 @@ def render_stewardship_tab(
     )
 
     mf_holdings = (snapshot or {}).get("mf_holdings") or []
-    direct_holdings = (snapshot or {}).get("holdings") or []
+    direct_holdings = (snapshot or {}).get("equity_holdings") or [
+        h for h in ((snapshot or {}).get("holdings") or [])
+        if str(h.get("asset_class") or "EQUITY").strip().upper() == "EQUITY"
+    ]
     if not mf_holdings:
         st.info("No mutual fund holdings found for the current scope. Switch owner or load portfolio data first.")
         return
@@ -89,7 +92,7 @@ def render_stewardship_tab(
 
     _render_thesis_baseline_editor(preview_active, selection.db_path)
 
-    packet_key = f"steward_packet::{selection.owner_label}::{mode_key}"
+    packet_key = f"steward_packet::{selection.owner_label}::{mode_key}::excl_{int(bool(exclude_noise))}"
     packet = st.session_state.get(packet_key)
     # Instant zero-spinner build from saved monthly factsheets on Pulse mode when tab opens
     if build_clicked or (packet is None and mode_key == "pulse"):

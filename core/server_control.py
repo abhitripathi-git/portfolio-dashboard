@@ -74,7 +74,7 @@ python_exe = {python_exe!r}
 app_path = {target_app!r}
 cwd = {str(BASE_DIR)!r}
 log_path = {str(target_log)!r}
-clean_env = {clean_env!r}
+child_env = os.environ.copy()
 
 time.sleep(delay)
 
@@ -113,7 +113,7 @@ with open(log_path, "ab") as lf:
             "--server.headless", "true",
         ],
         cwd=cwd,
-        env=clean_env,
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=lf,
         stderr=subprocess.STDOUT,
@@ -126,6 +126,7 @@ with open(log_path, "ab") as lf:
         subprocess.Popen(
             [python_exe, "-c", helper_script],
             cwd=str(BASE_DIR),
+            env=clean_env,
             stdin=subprocess.DEVNULL,
             stdout=lf,
             stderr=subprocess.STDOUT,
@@ -320,6 +321,10 @@ def sync_backup_to_cloud(
     else:
         db_dest = dest_dir / "portfolio.db"
         tmp_db.replace(db_dest)
+        try:
+            os.chmod(db_dest, 0o600)
+        except OSError:
+            pass
         encrypted = False
 
     # 2. Run package_backup.sh if available and overwrite a single latest zip (prune old timestamped zips)
@@ -330,10 +335,14 @@ def sync_backup_to_cloud(
             subprocess.run(["bash", str(pkg_script)], cwd=str(BASE_DIR), check=False, capture_output=True, timeout=45)
         except subprocess.TimeoutExpired:
             pass
-        zips = sorted(BASE_DIR.parent.glob("portfolio-dashboard-backup-*.zip"))
+        zips = sorted(BASE_DIR.parent.glob("portfolio-dashboard-backup-*.zip*"))
         if zips:
             latest_zip = zips[-1]
-            if effective_pass:
+            if latest_zip.name.endswith(".enc"):
+                zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip.enc"
+                shutil.copy2(latest_zip, zip_dest)
+                (dest_dir / "portfolio-dashboard-backup-latest.zip").unlink(missing_ok=True)
+            elif effective_pass:
                 zip_dest = dest_dir / "portfolio-dashboard-backup-latest.zip.enc"
                 encrypt_file(latest_zip, zip_dest, effective_pass)
                 (dest_dir / "portfolio-dashboard-backup-latest.zip").unlink(missing_ok=True)
@@ -604,7 +613,12 @@ def sync_online(db_path: Path, backup_dir: Path | None = None, force: bool = Fal
     else:
         data_note = f" (Data Repo failed: {data_git_res.get('message')})"
 
-    if git_res.get("ok"):
+    all_ok = (
+        bool(drive_res.get("ok"))
+        and bool(git_res.get("ok"))
+        and (bool(data_git_res.get("ok")) or bool(data_git_res.get("skipped")))
+    )
+    if all_ok:
         return {
             "ok": True,
             "drive": drive_res,
@@ -617,7 +631,7 @@ def sync_online(db_path: Path, backup_dir: Path | None = None, force: bool = Fal
         "drive": drive_res,
         "github": git_res,
         "data_repo": data_git_res,
-        "message": f"{drive_res['mode']} synced at {ts} · GitHub: {git_res.get('message', 'push skipped')}{data_note}",
+        "message": f"{drive_res['mode']}: {drive_res.get('message', 'ok')} · GitHub: {git_res.get('message', 'push skipped')}{data_note}",
     }
 
 

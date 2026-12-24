@@ -454,7 +454,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         _render_cap_distribution_fragment()
 
         if get_cap_split_status(selection.owner, db_path).get("state") == "running":
-            @st.fragment(run_every="0.5s")
+            @st.fragment(run_every="1.0s")
             def _poll_cap_split() -> None:
                 if get_cap_split_status(selection.owner, db_path).get("state") != "running":
                     st.rerun(scope="app")

@@ -34,6 +34,8 @@ from core.market_data import clear_market_cache
 logger = logging.getLogger(__name__)
 
 _BG_TTL_SECONDS = 900.0
+_BG_ERR_BACKOFF_SECONDS = 45.0
+_BG_MAX_ENTRIES = 128
 _BG_LOCK = threading.Lock()
 _CACHE_EPOCH = 0
 _BG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-warm")
@@ -43,8 +45,24 @@ _CAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cap-split"
 _BG_BENCH_RESULTS: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _BG_INFLIGHT_FUTURES: dict[tuple[Any, ...], Future[dict[str, Any]]] = {}
 _BG_TASK_ERRORS: dict[tuple[Any, ...], str] = {}
+_BG_TASK_ERR_TS: dict[tuple[Any, ...], float] = {}
 _CAP_JOBS: dict[tuple[Any, ...], dict[str, Any]] = {}
 DEFAULT_WARMUP_BENCHMARK = "NIFTY_MIDCAP_150"
+
+
+def _prune_bg_caches_unlocked() -> None:
+    """Drop expired or excess background cache entries to keep RAM bounded."""
+    now = time.monotonic()
+    stale_res = [k for k, (ts, _) in _BG_BENCH_RESULTS.items() if (now - ts) >= _BG_TTL_SECONDS]
+    for k in stale_res:
+        _BG_BENCH_RESULTS.pop(k, None)
+    while len(_BG_BENCH_RESULTS) > _BG_MAX_ENTRIES:
+        oldest_k = min(_BG_BENCH_RESULTS.keys(), key=lambda k: _BG_BENCH_RESULTS[k][0])
+        _BG_BENCH_RESULTS.pop(oldest_k, None)
+    stale_err = [k for k, ts in _BG_TASK_ERR_TS.items() if (now - ts) >= _BG_ERR_BACKOFF_SECONDS * 4]
+    for k in stale_err:
+        _BG_TASK_ERR_TS.pop(k, None)
+        _BG_TASK_ERRORS.pop(k, None)
 
 
 def _db_file_signature(db_path: Path | str | None = None) -> tuple[int, int, int, int]:
@@ -83,6 +101,7 @@ def invalidate_all_caches(clear_live_market: bool = False) -> None:
         _BG_BENCH_RESULTS.clear()
         _BG_INFLIGHT_FUTURES.clear()
         _BG_TASK_ERRORS.clear()
+        _BG_TASK_ERR_TS.clear()
     st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
     st.cache_data.clear()
 
@@ -105,6 +124,7 @@ def _ensure_bg_future(
         fut = _BG_INFLIGHT_FUTURES.get(bg_key)
         if fut is None:
             _BG_TASK_ERRORS.pop(bg_key, None)
+            _BG_TASK_ERR_TS.pop(bg_key, None)
             captured_epoch = _CACHE_EPOCH
 
             def _wrapped() -> dict[str, Any]:
@@ -119,6 +139,7 @@ def _ensure_bg_future(
                     with _BG_LOCK:
                         if _CACHE_EPOCH == captured_epoch:
                             _BG_TASK_ERRORS[bg_key] = str(exc) or type(exc).__name__
+                            _BG_TASK_ERR_TS[bg_key] = time.monotonic()
                     logger.warning("Benchmark task failed for %s: %s", bg_key[:3], exc)
                     raise
                 finally:
@@ -616,11 +637,32 @@ def get_enriched_snapshot_progressive(
     """Return `(snapshot, is_live_refreshing)`: paints instant cached/DB snapshot on cold start while refreshing live prices."""
     version = get_data_version(db_path)
     snap_key = ("snap", owner, True, str(db_path), version)
+    now = time.monotonic()
     with _BG_LOCK:
+        _prune_bg_caches_unlocked()
         cached = _BG_BENCH_RESULTS.get(snap_key)
-        is_ready = cached is not None and (time.monotonic() - cached[0]) < _BG_TTL_SECONDS
+        is_ready = cached is not None and (now - cached[0]) < _BG_TTL_SECONDS
+        last_err = _BG_TASK_ERRORS.get(snap_key)
+        err_ts = _BG_TASK_ERR_TS.get(snap_key, 0.0)
+        # If a live snapshot recently failed, back off instead of triggering an infinite 0.9s rerun loop!
+        if last_err and (now - err_ts) < _BG_ERR_BACKOFF_SECONDS:
+            is_backed_off = True
+        else:
+            is_backed_off = False
+            if last_err and snap_key in _BG_TASK_ERRORS:
+                _BG_TASK_ERRORS.pop(snap_key, None)
+                _BG_TASK_ERR_TS.pop(snap_key, None)
     if is_ready:
         return get_enriched_snapshot(owner, account_id, db_path), False
+    if is_backed_off:
+        fast_raw = get_portfolio_snapshot(
+            owner=owner,
+            include_mf=True,
+            db_path=db_path,
+            include_xirr=False,
+            live_prices=False,
+        )
+        return _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version), False
 
     _run_or_join_single_flight(
         snap_key,

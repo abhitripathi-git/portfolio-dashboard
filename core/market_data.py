@@ -26,13 +26,15 @@ from core.db import get_symbol_aliases, save_symbol_alias
 logger = logging.getLogger(__name__)
 
 DEFAULT_CACHE_TTL_SECONDS = 900  # 15 minutes
+DEFAULT_CACHE_MAX_SIZE = 2048
 
 
 class _TTLCache:
-    """Thread-safe in-memory TTL cache."""
+    """Thread-safe bounded in-memory TTL cache with LRU-like eviction."""
 
-    def __init__(self, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS) -> None:
+    def __init__(self, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS, max_size: int = DEFAULT_CACHE_MAX_SIZE) -> None:
         self._ttl = ttl_seconds
+        self._max_size = max_size
         self._store: dict[Any, tuple[float, Any]] = {}
         self._lock = threading.RLock()
 
@@ -45,12 +47,26 @@ class _TTLCache:
             if time.monotonic() > expires_at:
                 del self._store[key]
                 return False, None
+            # Touch key order for approximate LRU eviction
+            del self._store[key]
+            self._store[key] = entry
             return True, value
 
     def set(self, key: Any, value: Any, ttl_seconds: int | None = None) -> None:
         ttl = self._ttl if ttl_seconds is None else ttl_seconds
+        now = time.monotonic()
         with self._lock:
-            self._store[key] = (time.monotonic() + ttl, value)
+            if key in self._store:
+                del self._store[key]
+            elif len(self._store) >= self._max_size:
+                # Prune expired entries first, then drop oldest inserted/accessed
+                expired = [k for k, (exp, _) in self._store.items() if now > exp]
+                for k in expired:
+                    del self._store[k]
+                while len(self._store) >= self._max_size:
+                    oldest_key = next(iter(self._store))
+                    del self._store[oldest_key]
+            self._store[key] = (now + ttl, value)
 
     def clear(self) -> None:
         with self._lock:
@@ -60,25 +76,26 @@ class _TTLCache:
 _CACHE = _TTLCache(ttl_seconds=DEFAULT_CACHE_TTL_SECONDS)
 _MFTOOL_LOCK = threading.RLock()
 _MFTOOL_INSTANCE: Any = None
-_HTTP_LOCK = threading.Lock()
-_HTTP_SESSION: Any = None
+_HTTP_THREAD_LOCAL = threading.local()
 _YF_LOCK = threading.RLock()  # Guards yf.download() global state only
-_YF_KEY_LOCKS_GUARD = threading.Lock()
-_YF_KEY_LOCKS: dict[str, threading.RLock] = {}
+_YF_STRIPE_LOCKS = tuple(threading.RLock() for _ in range(64))
 _FX_CACHE_KEY = ("fx", "USDINR=X")
 _DISK_PRICE_LOCK = threading.Lock()
 _DISK_PRICE_CACHE_MEM: dict[str, Any] | None = None
 
 
+def _latest_price_key(symbol: str, db_path: Path | str | None = None) -> tuple[str, str, str]:
+    return ("latest_price", str(symbol).strip().upper(), str(db_path or ""))
+
+
+def _mf_nav_key(amfi_code: str = "", scheme_name: str = "") -> tuple[str, str, str]:
+    return ("mf_nav", str(amfi_code or "").strip(), str(scheme_name or "").strip().lower())
+
+
 def _get_yf_key_lock(key: str) -> threading.RLock:
-    """Return a per-ticker lock so unrelated symbols fetch concurrently without head-of-line blocking."""
+    """Return a striped lock (fixed 64-slot pool) to avoid unbounded memory growth."""
     norm = str(key).strip().upper()
-    with _YF_KEY_LOCKS_GUARD:
-        lock = _YF_KEY_LOCKS.get(norm)
-        if lock is None:
-            lock = threading.RLock()
-            _YF_KEY_LOCKS[norm] = lock
-        return lock
+    return _YF_STRIPE_LOCKS[hash(norm) % len(_YF_STRIPE_LOCKS)]
 
 try:
     import tempfile as _tempfile
@@ -174,7 +191,14 @@ def get_cached_prices_only(
     eq_out: dict[str, dict[str, Any]] = {}
     for sym in symbols:
         s = str(sym).strip().upper()
-        hit, val = _CACHE.get(("latest", s))
+        hit, val = _CACHE.get(_latest_price_key(s))
+        if not hit:
+            # Also scan any db_path-scoped key for this symbol
+            with _CACHE._lock:
+                for ck, (exp, cv) in list(_CACHE._store.items()):
+                    if isinstance(ck, tuple) and len(ck) == 3 and ck[0] == "latest_price" and ck[1] == s and time.monotonic() <= exp:
+                        hit, val = True, cv
+                        break
         if hit and isinstance(val, dict) and val.get("price") is not None:
             eq_out[s] = val
         elif s in disk_eq:
@@ -182,7 +206,7 @@ def get_cached_prices_only(
 
     mf_out: dict[tuple[str, str], dict[str, Any] | None] = {}
     for code, name in mf_keys:
-        hit, val = _CACHE.get(("mf_nav", code or name))
+        hit, val = _CACHE.get(_mf_nav_key(code, name))
         if hit and isinstance(val, dict) and val.get("nav") is not None:
             mf_out[(code, name)] = val
         else:
@@ -198,19 +222,18 @@ def get_cached_prices_only(
 
 
 def _get_http_session() -> Any:
-    """Return a shared requests.Session with connection pooling for parallel mfapi.in calls."""
-    global _HTTP_SESSION
-    with _HTTP_LOCK:
-        if _HTTP_SESSION is None:
-            import requests
-            from requests.adapters import HTTPAdapter
+    """Return a thread-local requests.Session with connection pooling for parallel HTTP calls."""
+    sess = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if sess is None:
+        import requests
+        from requests.adapters import HTTPAdapter
 
-            sess = requests.Session()
-            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-            sess.mount("https://", adapter)
-            sess.mount("http://", adapter)
-            _HTTP_SESSION = sess
-        return _HTTP_SESSION
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _HTTP_THREAD_LOCAL.session = sess
+    return sess
 
 
 def clear_market_cache() -> None:
@@ -606,7 +629,7 @@ def fetch_latest_prices(
         pool = ThreadPoolExecutor(max_workers=min(6, len(uncached)))
         timed_out = False
         try:
-            futs = {sym: pool.submit(resolve_yahoo_symbol, sym, db_path) for sym in uncached}
+            futs = {sym: pool.submit(resolve_yahoo_symbol, sym, "", db_path) for sym in uncached}
             for sym, fut in futs.items():
                 try:
                     sym_to_yahoo[sym] = fut.result(timeout=12)
@@ -710,7 +733,23 @@ def fetch_historical_prices(
         symbols_to_fetch.append(sym)
 
     if symbols_to_fetch:
-        sym_to_yahoo = {sym: resolve_yahoo_symbol(sym, db_path=db_path) for sym in symbols_to_fetch}
+        sym_to_yahoo: dict[str, str] = {}
+        if len(symbols_to_fetch) > 1:
+            rpool = ThreadPoolExecutor(max_workers=min(6, len(symbols_to_fetch)))
+            r_timed_out = False
+            try:
+                rfuts = {sym: rpool.submit(resolve_yahoo_symbol, sym, "", db_path) for sym in symbols_to_fetch}
+                for sym, fut in rfuts.items():
+                    try:
+                        sym_to_yahoo[sym] = fut.result(timeout=10)
+                    except Exception:
+                        r_timed_out = True
+                        sym_to_yahoo[sym] = f"{sym}.NS"
+            finally:
+                rpool.shutdown(wait=not r_timed_out, cancel_futures=r_timed_out)
+        else:
+            for sym in symbols_to_fetch:
+                sym_to_yahoo[sym] = resolve_yahoo_symbol(sym, db_path=db_path)
         unique_yahoo = sorted(set(sym_to_yahoo.values()))
 
         batch_df: pd.DataFrame | None = None
@@ -763,6 +802,9 @@ def fetch_historical_prices(
                 prev_hit, prev_span = _CACHE.get(("hist_sym_span", sym, db_str))
                 if not prev_hit or not isinstance(prev_span, tuple) or start_iso <= prev_span[0]:
                     _CACHE.set(("hist_sym_span", sym, db_str), (start_iso, end_iso_eff, s.copy()))
+            elif s.empty:
+                # Brief negative cache (60s) to avoid immediately re-fetching dead tickers
+                _CACHE.set(("hist_sym_span", sym, db_str), (start_iso, end_iso_eff, pd.Series(dtype=float)), ttl_seconds=60)
 
     if not series_map:
         return pd.DataFrame(columns=clean_symbols)
@@ -1286,6 +1328,27 @@ def fetch_real_cap_allocations(
             )
             resolved_keys.add(ukey)
             continue
+        sym_upper = ukey.upper()
+        name_upper = str(meta.get("name") or "").upper()
+        # Explicit non-equity / ETF / SIF / foreign routing before defaulting
+        if any(tok in sym_upper or tok in name_upper for tok in ("LIQUID", "GOLD", "SILVER", "GILT", "SGB", "BOND", "SIF", "REIT", "INVIT", "MON100", "NASDAQ", "MAFANG", "N100")):
+            rows_to_save.append(
+                {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 0.0, "mid_pct": 0.0, "small_pct": 0.0, "other_pct": 100.0}
+            )
+            resolved_keys.add(ukey)
+            continue
+        if any(tok in sym_upper for tok in ("NIFTYBEES", "JUNIORBEES", "SETFNIF50", "SENSEX", "BANKBEES")):
+            rows_to_save.append(
+                {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 100.0, "mid_pct": 0.0, "small_pct": 0.0, "other_pct": 0.0}
+            )
+            resolved_keys.add(ukey)
+            continue
+        if any(tok in sym_upper for tok in ("MID150", "RELETFNM150", "MIDCAP")):
+            rows_to_save.append(
+                {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 0.0, "mid_pct": 100.0, "small_pct": 0.0, "other_pct": 0.0}
+            )
+            resolved_keys.add(ukey)
+            continue
         if not universe:
             continue
         ysym = resolve_yahoo_symbol(meta["symbol"], isin=meta.get("isin", ""), db_path=db_path)
@@ -1295,7 +1358,7 @@ def fetch_real_cap_allocations(
             or by_sym.get(nse_code)
             or by_sym.get(ukey)
             or by_name.get(_strip_futures_company_name(meta.get("name", "")).lower())
-            or "small"
+            or "other"
         )
         rows_to_save.append(
             {
@@ -1304,7 +1367,7 @@ def fetch_real_cap_allocations(
                 "large_pct": 100.0 if bucket == "large" else 0.0,
                 "mid_pct": 100.0 if bucket == "mid" else 0.0,
                 "small_pct": 100.0 if bucket == "small" else 0.0,
-                "other_pct": 0.0,
+                "other_pct": 100.0 if bucket == "other" else 0.0,
             }
         )
         resolved_keys.add(ukey)
@@ -1335,8 +1398,16 @@ def fetch_real_cap_allocations(
                     if b_name and (b_name in clean_nm or clean_nm in b_name):
                         bucket = b_cls
                         break
-            # Any listed Indian equity with a search_id outside Top 250 is Small Cap
-            buckets[bucket or ("small" if (sid or "futures" not in cname.lower()) else "other")] += w
+            # Do not blindly misclassify foreign mega-caps or index futures as Indian Small Cap
+            is_foreign_like = any(tok in clean_nm for tok in ("inc", "corp", "plc", "adr", "alphabet", "microsoft", "meta ", "amazon", "apple", "nvidia"))
+            if bucket is None:
+                if is_foreign_like or "futures" in cname.lower():
+                    bucket = "other"
+                elif sid:
+                    bucket = "small"
+                else:
+                    bucket = "other"
+            buckets[bucket] += w
 
         tot = sum(buckets.values())
         if tot > 0:

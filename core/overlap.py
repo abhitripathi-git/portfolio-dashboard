@@ -40,7 +40,8 @@ _NSE_INDEX_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 _NON_EQUITY_RE = re.compile(
     r"\b(liquid|overnight|money market|gilt|corporate bond|banking\s*&?\s*psu|"
     r"dynamic bond|short duration|medium duration|long duration|ultra short|"
-    r"low duration|credit risk|floater|debt|gold|silver|target maturity)\b",
+    r"low duration|credit risk|floater|debt|gold|silver|target maturity|"
+    r"arbitrage|equity savings|multi asset|nasdaq|international|global|overseas|fof|reit|invit|sif)\b",
     re.I,
 )
 
@@ -280,7 +281,7 @@ def analyze_mf_stock_overlap(
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Analyze Direct Stock vs. Mutual Fund overlap and MF-vs-MF overlap matrix."""
-    snapshot = get_portfolio_snapshot(owner=owner, include_mf=True, db_path=db_path)
+    snapshot = get_portfolio_snapshot(owner=owner, include_mf=True, include_xirr=False, db_path=db_path)
     raw_mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
 
     # Build map of extra_data from raw DB rows keyed by (amfi_code, scheme_name)

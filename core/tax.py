@@ -176,14 +176,23 @@ def _compute_surcharge_with_caps(
         + (basic_div_tax + basic_stcg_tax + basic_ltcg_tax) * capped_rate
     )
 
-    # Marginal relief check at 50L, 1Cr, 2Cr thresholds
+    # Marginal relief check at 50L, 1Cr, 2Cr thresholds using actual tax at threshold
     total_basic = basic_slab_non_div_tax + basic_div_tax + basic_stcg_tax + basic_ltcg_tax
+    special_tax = basic_div_tax + basic_stcg_tax + basic_ltcg_tax
     for thresh, prev_rate in ((20_000_000.0, 0.15), (10_000_000.0, 0.10), (5_000_000.0, 0.0)):
         if total_income > thresh:
             excess_income = total_income - thresh
-            # Approximate tax at threshold with prev_rate (conservative upper-bound relief)
-            ratio = thresh / total_income if total_income > 0 else 1.0
-            tax_at_thresh = (total_basic * ratio) * (1.0 + prev_rate)
+            # Reduce normal slab income first, then special-rate bucket, to approximate tax at threshold
+            rem_special = max(0.0, special_tax)
+            tax_at_thresh_basic = max(0.0, total_basic - excess_income * 0.30)
+            if total_basic > special_tax:
+                slab_part = total_basic - special_tax
+                # Exact cap: basic tax at threshold cannot exceed slab_part - reduction + special_tax
+                tax_at_thresh_basic = max(rem_special, min(total_basic, slab_part + rem_special))
+            if total_income > 0:
+                ratio_basic = total_basic * (thresh / total_income)
+                tax_at_thresh_basic = min(tax_at_thresh_basic, ratio_basic) if prev_rate == 0.0 else ratio_basic
+            tax_at_thresh = tax_at_thresh_basic * (1.0 + prev_rate)
             max_total_tax = tax_at_thresh + excess_income
             if total_basic + raw_surcharge > max_total_tax:
                 raw_surcharge = max(0.0, max_total_tax - total_basic)
@@ -305,12 +314,21 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     cf_out_fno_loss = 0.0
     taxable_fno_comm = max(0.0, fno_comm_net)
     taxable_other_cg_slab = max(0.0, other_cg_slab)
+    if other_cg_slab < 0.0:
+        # Allow slab-rate capital loss (e.g. debt/gold MF) to offset STCG/LTCG (Sec 70)
+        rem_ocg_loss = -other_cg_slab
+        u_st = min(rem_ocg_loss, max(0.0, net_stcg))
+        net_stcg -= u_st
+        rem_ocg_loss -= u_st
+        u_lt = min(rem_ocg_loss, max(0.0, net_ltcg))
+        net_ltcg -= u_lt
     taxable_bank_other = bank_int + epf_int + other_inc
     taxable_div = div_income
 
     if fno_comm_net < 0.0:
         bus_loss = -fno_comm_net
-        for bucket in ("taxable_other_cg_slab", "taxable_bank_other", "net_stcg", "taxable_div", "net_ltcg"):
+        # Prefer offsetting highest-taxed eligible slab heads (intraday, bank/other, dividend) before 20% STCG / 12.5% LTCG
+        for bucket in ("taxable_other_cg_slab", "taxable_bank_other", "taxable_intraday", "taxable_div", "net_stcg", "net_ltcg"):
             if bus_loss <= 0.0:
                 break
             if bucket == "taxable_other_cg_slab":
@@ -321,13 +339,17 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
                 u = min(bus_loss, taxable_bank_other)
                 taxable_bank_other -= u
                 bus_loss -= u
-            elif bucket == "net_stcg":
-                u = min(bus_loss, net_stcg)
-                net_stcg -= u
+            elif bucket == "taxable_intraday":
+                u = min(bus_loss, max(0.0, taxable_intraday))
+                taxable_intraday -= u
                 bus_loss -= u
             elif bucket == "taxable_div":
                 u = min(bus_loss, taxable_div)
                 taxable_div -= u
+                bus_loss -= u
+            elif bucket == "net_stcg":
+                u = min(bus_loss, net_stcg)
+                net_stcg -= u
                 bus_loss -= u
             elif bucket == "net_ltcg":
                 u = min(bus_loss, net_ltcg)
@@ -353,12 +375,20 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
 
     total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
 
-    # Sec 87A rebate under New Regime (up to ₹12L normal income, excluding special rate CG)
-    if total_slab_income <= 1_200_000.0 and total_taxable_income <= 1_200_000.0:
+    # Sec 87A rebate under New Regime (Finance Act 2025: up to ₹12L normal slab income, excluding special-rate 111A/112A CG)
+    if total_slab_income <= 1_200_000.0:
         rebate = min(slab_tax_total, 60_000.0)
         slab_tax_total -= rebate
         basic_slab_non_div_tax = max(0.0, basic_slab_non_div_tax - rebate)
         total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
+    elif total_slab_income > 1_200_000.0:
+        # Sec 87A marginal relief: tax on normal slab income cannot exceed income over ₹12L
+        excess_over_12l = total_slab_income - 1_200_000.0
+        if slab_tax_total > excess_over_12l:
+            relief = slab_tax_total - excess_over_12l
+            slab_tax_total -= relief
+            basic_slab_non_div_tax = max(0.0, basic_slab_non_div_tax - relief)
+            total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
 
     # 7. Surcharge (capped at 15% for STCG, LTCG, Dividend) + 4% Cess
     surcharge, uncapped_sr, capped_sr = _compute_surcharge_with_caps(
@@ -478,19 +508,50 @@ def compute_non_5paisa_realized_cg(
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT t.account_id, t.symbol, t.trade_date, t.side, t.quantity, t.amount, t.fees
+            SELECT t.account_id, t.symbol, t.trade_date, t.side, t.quantity, t.amount, t.fees,
+                   t.asset_type, t.region, t.extra_data
             FROM transactions t
             JOIN accounts a ON t.account_id = a.id
             WHERE LOWER(a.owner) = LOWER(?)
               AND LOWER(a.broker) NOT LIKE '%5paisa%'
-              AND t.side IN ('BUY', 'SELL')
+              AND UPPER(COALESCE(t.asset_type, 'EQUITY')) != 'MF'
+              AND t.side IN ('BUY', 'SELL', 'BONUS', 'SPLIT')
               AND t.trade_date <= ?
             ORDER BY t.trade_date ASC, t.id ASC
             """,
             (owner.strip(), fy_end),
         ).fetchall()
+        base_rows = conn.execute(
+            """
+            SELECT b.account_id, b.symbol, b.as_of_date, b.quantity, b.avg_price, b.invested_value,
+                   b.asset_type, b.region
+            FROM holding_baselines b
+            JOIN accounts a ON b.account_id = a.id
+            WHERE LOWER(a.owner) = LOWER(?)
+              AND LOWER(a.broker) NOT LIKE '%5paisa%'
+              AND UPPER(COALESCE(b.asset_type, 'EQUITY')) != 'MF'
+              AND b.quantity > 0
+            ORDER BY b.as_of_date ASC
+            """,
+            (owner.strip(),),
+        ).fetchall()
 
     lots: dict[tuple[int, str], deque[list[Any]]] = defaultdict(deque)
+    tx_min_dt: dict[tuple[int, str], str] = {}
+    for r in rows:
+        k = (int(r["account_id"]), str(r["symbol"]))
+        d = str(r["trade_date"])[:10]
+        if k not in tx_min_dt or d < tx_min_dt[k]:
+            tx_min_dt[k] = d
+    for b in base_rows:
+        k = (int(b["account_id"]), str(b["symbol"]))
+        b_dt = str(b["as_of_date"])[:10]
+        if k not in tx_min_dt or tx_min_dt[k] >= b_dt:
+            bq = float(b["quantity"] or 0.0)
+            b_cost = float(b["invested_value"] or (bq * float(b["avg_price"] or 0.0)))
+            if bq > 1e-9:
+                lots[k].append([bq, b_cost / bq, date.fromisoformat(b_dt), str(b["region"] or "India")])
+
     stcg = 0.0
     ltcg = 0.0
     breakdown: dict[str, dict[str, float]] = {}
@@ -501,25 +562,49 @@ def compute_non_5paisa_realized_cg(
         amt = abs(float(r["amount"] or 0.0))
         fees = max(0.0, float(r["fees"] or 0.0))
         dt_str = str(r["trade_date"])[:10]
+        side = str(r["side"]).strip().upper()
+        region = str(r["region"] or "India").strip()
         if qty <= 1e-9:
             continue
 
-        if r["side"] == "BUY":
+        if side == "BUY":
             unit_cost = (amt + fees) / qty
-            lots[key].append([qty, unit_cost, date.fromisoformat(dt_str)])
+            lots[key].append([qty, unit_cost, date.fromisoformat(dt_str), region])
+            continue
+        if side == "BONUS":
+            lots[key].append([qty, 0.0, date.fromisoformat(dt_str), region])
+            continue
+        if side == "SPLIT":
+            # Adjust existing lots proportionally when explicit split_ratio is provided
+            import json as _json
+            try:
+                ex = _json.loads(r["extra_data"] or "{}") if isinstance(r["extra_data"], str) else (r["extra_data"] or {})
+            except Exception:
+                ex = {}
+            sr = float(ex.get("split_ratio") or 0.0) if ex.get("split_ratio") else 0.0
+            if sr > 0:
+                for lot in lots[key]:
+                    lot[0] *= sr
+                    lot[1] /= sr
+            else:
+                lots[key].append([qty, 0.0, date.fromisoformat(dt_str), region])
             continue
 
-        # SELL: FIFO consume available lots; only accumulate gains if sell is within target FY
+        # SELL: FIFO consume available lots; skip SGB RBI maturity; use 24m for foreign/unlisted
         sell_dt = date.fromisoformat(dt_str)
         unit_proceeds = amt / qty
         rem = qty
         in_fy = fy_start <= dt_str <= fy_end
+        is_sgb = "SGB" in key[1].upper()
         while rem > 1e-9 and lots[key]:
             lot = lots[key][0]
             take = min(rem, lot[0])
             gain = take * (unit_proceeds - lot[1])
-            if in_fy:
-                is_lt = (sell_dt - lot[2]).days > 365
+            lot_region = str(lot[3] if len(lot) > 3 else region)
+            if in_fy and not (is_sgb and (sell_dt - lot[2]).days >= 1825):
+                # Use 24 months (730d) for foreign equities vs 12 months (365d) for listed Indian equity
+                lt_days = 730 if lot_region.lower() == "foreign" else 365
+                is_lt = (sell_dt - lot[2]).days > lt_days
                 sym = key[1]
                 entry = breakdown.setdefault(sym, {"stcg": 0.0, "ltcg": 0.0})
                 if is_lt:
@@ -736,10 +821,19 @@ def build_tax_pack_export(
         {
             "section": "112A",
             "source": "5paisa / Uploaded Profile",
-            "description": "Listed Equity & Equity MF LTCG",
+            "description": "Listed Equity LTCG",
             "gross_gain": round(float(profile.get("ltcg_equity") or 0.0), 2),
         }
     ]
+    if abs(float(profile.get("mf_ltcg") or 0.0)) > 0.01:
+        schedule_112a.append(
+            {
+                "section": "112A",
+                "source": "Mutual Funds",
+                "description": "Equity Mutual Fund LTCG",
+                "gross_gain": round(float(profile.get("mf_ltcg") or 0.0), 2),
+            }
+        )
     for sym, vals in (non_5p_cg or {}).get("symbols", {}).items():
         if abs(float(vals.get("ltcg") or 0.0)) > 0.01:
             schedule_112a.append(

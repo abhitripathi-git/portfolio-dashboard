@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Iterator
 from config import DATA_DIR, DB_PATH, DEFAULT_OWNERS
 
 _INITIALIZED_DB_KEYS: set[tuple[str, bool]] = set()
+_INIT_LOCK = threading.Lock()
 _ALLOWED_MIGRATION_TABLES = frozenset({"transactions", "holdings", "mf_holdings", "holding_baselines"})
 
 
@@ -29,6 +31,7 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA cache_size = -16000;")
         yield conn
@@ -46,8 +49,9 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
     """Initialize SQLite tables and indexes if they do not exist."""
     path = Path(db_path) if db_path else DB_PATH
     cache_key = (str(path.resolve()), bool(seed_default_owners))
-    if cache_key in _INITIALIZED_DB_KEYS and path.exists():
-        return path
+    with _INIT_LOCK:
+        if cache_key in _INITIALIZED_DB_KEYS and path.exists():
+            return path
     with get_connection(path) as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
@@ -265,6 +269,7 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
         tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
         if "import_log_id" not in tx_cols:
             conn.execute("ALTER TABLE transactions ADD COLUMN import_log_id INTEGER")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_import_log_id ON transactions(import_log_id)")
         if seed_default_owners:
             now = _utc_now()
             for owner in DEFAULT_OWNERS:
@@ -276,7 +281,8 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                     (owner, f"{owner} - 5paisa", now),
                 )
         conn.commit()
-    _INITIALIZED_DB_KEYS.add(cache_key)
+    with _INIT_LOCK:
+        _INITIALIZED_DB_KEYS.add(cache_key)
     return path
 
 
@@ -568,17 +574,22 @@ def undo_import_log(
             }
         new_notes = f"{notes} [UNDONE: deleted {deleted} row(s) at {_utc_now()}]".strip()
         conn.execute("UPDATE import_logs SET notes = ? WHERE id = ?", (new_notes, int(import_log_id)))
-        conn.commit()
 
-    result: dict[str, Any] = {
-        "ok": True,
-        "deleted": deleted,
-        "account_id": account_id,
-        "message": f"Undid import #{import_log_id}: deleted {deleted} transaction(s).",
-    }
-    if rebuild_holdings and account_id is not None:
-        rebuilt = rebuild_holdings_from_transactions(int(account_id), db_path=db_path)
-        result["rebuilt"] = rebuilt
+        result: dict[str, Any] = {
+            "ok": True,
+            "deleted": deleted,
+            "account_id": account_id,
+            "message": f"Undid import #{import_log_id}: deleted {deleted} transaction(s).",
+        }
+        if rebuild_holdings and account_id is not None:
+            rebuilt = rebuild_holdings_from_transactions(
+                int(account_id),
+                db_path=db_path,
+                create_backup=False,
+                conn=conn,
+            )
+            result["rebuilt"] = rebuilt
+        conn.commit()
     return result
 
 
@@ -718,16 +729,27 @@ def upsert_mf_holdings(
 
     def _run(c: sqlite3.Connection) -> None:
         nonlocal upserted
+        preserved_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
         if replace_account_mf:
+            for prev_row in c.execute(
+                "SELECT folio_number, scheme_name, region, advisory_source, advisory_notes FROM mf_holdings WHERE account_id = ?",
+                (account_id,),
+            ).fetchall():
+                preserved_meta[(str(prev_row["folio_number"] or "").strip(), str(prev_row["scheme_name"] or "").strip().lower())] = (
+                    str(prev_row["region"] or "India").strip(),
+                    str(prev_row["advisory_source"] or "Self").strip(),
+                    str(prev_row["advisory_notes"] or "").strip(),
+                )
             c.execute("DELETE FROM mf_holdings WHERE account_id = ?", (account_id,))
         for mf in mf_holdings:
             units = float(mf.get("units", 0.0))
             avg_nav = float(mf.get("avg_nav", 0.0))
             invested = float(mf.get("invested_value", round(units * avg_nav, 2)))
             as_of = str(mf.get("as_of_date") or datetime.now().date().isoformat())
-            reg_val = str(mf.get("region") or "India").strip()
-            adv_src = str(mf.get("advisory_source") or "Self").strip()
-            adv_notes = str(mf.get("advisory_notes") or "").strip()
+            prev_m = preserved_meta.get((str(mf.get("folio_number", "")).strip(), str(mf["scheme_name"]).strip().lower()))
+            reg_val = str(mf.get("region") or (prev_m[0] if prev_m else "India")).strip()
+            adv_src = str(mf.get("advisory_source") or (prev_m[1] if prev_m else "Self")).strip()
+            adv_notes = str(mf.get("advisory_notes") or (prev_m[2] if prev_m else "")).strip()
             c.execute(
                 """
                 INSERT INTO mf_holdings (
@@ -1135,7 +1157,7 @@ def rebuild_holdings_from_transactions(
 
         if side == "BUY":
             pos["quantity"] += qty
-            pos["cost_basis"] += qty * price
+            pos["cost_basis"] += qty * price + float(tx.get("fees") or 0.0)
         elif side == "BONUS":
             # Bonus adds free shares, lowering average cost per share
             pos["quantity"] += qty
@@ -1187,17 +1209,19 @@ def rebuild_holdings_from_transactions(
         bak3 = DATA_DIR / "portfolio.pre_rebuild.3.bak"
         bak2 = DATA_DIR / "portfolio.pre_rebuild.2.bak"
         bak1 = DATA_DIR / "portfolio.pre_rebuild.1.bak"
-        if bak2.exists():
-            bak2.replace(bak3)
-        if bak1.exists():
-            bak1.replace(bak2)
+        bak_tmp = DATA_DIR / "portfolio.pre_rebuild.tmp.bak"
         src_conn = sqlite3.connect(str(target_path), timeout=15.0)
-        dst_conn = sqlite3.connect(str(bak1), timeout=15.0)
+        dst_conn = sqlite3.connect(str(bak_tmp), timeout=15.0)
         try:
             src_conn.backup(dst_conn)
         finally:
             dst_conn.close()
             src_conn.close()
+        if bak2.exists():
+            bak2.replace(bak3)
+        if bak1.exists():
+            bak1.replace(bak2)
+        bak_tmp.replace(bak1)
     return _upsert_equity_table(
         table="holdings",
         account_id=account_id,

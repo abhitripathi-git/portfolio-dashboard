@@ -434,7 +434,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             gross_salary = st.number_input("Gross Annual Salary (₹)", min_value=0.0, value=float(profile["gross_salary"]), step=50000.0)
             employer_nps = st.number_input("Employer NPS 80CCD(2) (₹)", min_value=0.0, value=float(profile["employer_nps"]), step=10000.0)
             stcg_equity = st.number_input("STCG Listed Equity/MF @ 20% (₹)", value=float(profile["stcg_equity"]), step=25000.0)
-            ltcg_equity = st.number_input("LTCG Listed Equity/MF @ 12.5% (>₹1.25L, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
+            ltcg_equity = st.number_input("Gross LTCG Listed Equity/MF @ 12.5% (before ₹1.25L exemption, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
 
         with col_b:
             st.markdown("**F&O, Commodity, Dividends & Interest**")
@@ -556,7 +556,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 for h in snap.get("equity_holdings", [])
                 if h.get("current_price") is not None
             }
-            realized_lt = float(profile.get("ltcg_equity") or 0.0) + float(non_5p.get("ltcg") or 0.0)
+            # profile["ltcg_equity"] already includes non_5p["ltcg"] when merged at tab load — do not double-add
+            realized_lt = float(profile.get("ltcg_equity") or 0.0) + float(profile.get("mf_ltcg") or 0.0)
             harvest_plan = compute_tax_harvesting_plan(
                 owner=tax_owner,
                 live_prices=live_px,

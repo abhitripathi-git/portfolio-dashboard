@@ -258,7 +258,10 @@ def _classify_scheme_holdings(
 
         sid = str(h.get("stock_search_id") or "").strip()
         clean_name = _strip_futures_company_name(cname).lower()
-        bucket = by_sid.get(sid) or by_name.get(clean_name) or "small"
+        is_foreign_like = any(tok in clean_name for tok in ("inc", "corp", "plc", "adr", "alphabet", "microsoft", "meta ", "amazon", "apple", "nvidia"))
+        bucket = by_sid.get(sid) or by_name.get(clean_name)
+        if bucket is None:
+            bucket = "cash" if (is_foreign_like or "futures" in cname.lower() or not sid) else "small"
         cap_totals[bucket] += w
 
         sector = str(h.get("sector_name") or "Other").strip() or "Other"
@@ -355,7 +358,11 @@ def fetch_mf_deep_disclosures(
                 payloads[sname] = fut.result(timeout=12) or ({}, "")
             except Exception:
                 payloads[sname] = ({}, "")
-        market_regime_hits = regime_fut.result(timeout=10) if regime_fut else []
+        try:
+            market_regime_hits = regime_fut.result(timeout=10) if regime_fut else []
+        except Exception as exc:
+            logger.debug("Market regime RSS fetch failed: %s", exc)
+            market_regime_hits = []
     t_disclosures = round(time.perf_counter() - t0, 2)
 
     t1 = time.perf_counter()
@@ -523,6 +530,8 @@ def compute_portfolio_xray(
     total_direct_eq_val = 0.0
     for dh in direct_holdings or []:
         if not isinstance(dh, dict):
+            continue
+        if str(dh.get("asset_class") or "EQUITY").strip().upper() != "EQUITY":
             continue
         if str(dh.get("region") or "India").strip().lower() == "foreign":
             continue
@@ -736,6 +745,8 @@ def _summarize_direct_equity_context(direct_holdings: list[dict[str, Any]] | Non
     foreign_val = 0.0
     for dh in direct_holdings or []:
         if not isinstance(dh, dict):
+            continue
+        if str(dh.get("asset_class") or "EQUITY").strip().upper() != "EQUITY":
             continue
         val = float(dh.get("current_value") or 0.0)
         if val <= 0:

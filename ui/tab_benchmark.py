@@ -511,18 +511,32 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     mf_options.append((key, label))
             mf_options.append(("NONE", "Hide Mutual Fund Comparison"))
 
-            mf_choice = st.selectbox(
-                "Select Mutual Fund",
-                options=mf_options,
-                index=0,
-                format_func=lambda item: item[1],
-                key="bench_mf_select",
-            )
+            c_sel, c_mode = st.columns([2.2, 1.8], vertical_alignment="bottom")
+            with c_sel:
+                mf_choice = st.selectbox(
+                    "Select Mutual Fund",
+                    options=mf_options,
+                    index=0,
+                    format_func=lambda item: item[1],
+                    key="bench_mf_select",
+                )
+            with c_mode:
+                mf_mode_label = st.segmented_control(
+                    "Replay Mode",
+                    options=["Actual Deployment (incl. sold)", "Current Holdings Backcast"],
+                    default="Actual Deployment (incl. sold)",
+                    key="bench_mf_mode",
+                    help=(
+                        "Actual Deployment replays BUY/SELL transactions (keeping redeemed funds like WhiteOak "
+                        "during the period you held them). Current Holdings Backcast replays today's units backward."
+                    ),
+                ) or "Actual Deployment (incl. sold)"
+            mf_mode = "transactions" if "Actual" in mf_mode_label else "holdings"
             mf_key, mf_label = mf_choice
             if mf_key == "NONE":
                 return False
 
-            mf_bg_key = ("mf", selection.owner, bench_key, start_iso, end_iso, mf_key, str(db_path), version)
+            mf_bg_key = ("mf", selection.owner, bench_key, start_iso, end_iso, mf_key, mf_mode, str(db_path), version)
             mf_res, mf_err, mf_running = request_or_peek_bg_task(
                 mf_bg_key,
                 lambda: compare_mf_vs_benchmark(
@@ -532,6 +546,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     end_date=end_iso,
                     scheme_filter=mf_key,
                     db_path=db_path,
+                    mode=mf_mode,
                 ),
                 quick_wait=0.35,
             )
@@ -546,12 +561,19 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             mf_ts = mf_res.get("timeseries", [])
             mf_warns = mf_res.get("warnings", [])
 
+            mf_sub_xirr = f"XIRR: {format_xirr(mf_sum.get('portfolio_xirr'))}"
+            if mf_sum.get("xirr_caution"):
+                mf_sub_xirr = f"Simple: {format_pct(mf_sum.get('portfolio_simple_return_pct'))} (switched)"
+            mf_end_sub = f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
+            if mf_sum.get("total_gain_inr") is not None:
+                mf_end_sub = f"Gain: {format_inr(mf_sum.get('total_gain_inr'))} · Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
+
             render_kpi_grid(
                 [
                     {
                         "label": "MF Return (TWR)",
                         "value": format_pct(mf_sum.get("portfolio_twr_pct")),
-                        "sub": f"XIRR: {format_xirr(mf_sum.get('portfolio_xirr'))}",
+                        "sub": mf_sub_xirr,
                         "tone": "pos" if (mf_sum.get("portfolio_twr_pct") or 0) > 0 else ("neg" if (mf_sum.get("portfolio_twr_pct") or 0) < 0 else "neu"),
                     },
                     {
@@ -569,13 +591,15 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     {
                         "label": "MF End Value",
                         "value": format_inr(mf_sum.get("portfolio_end_value")),
-                        "sub": f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}",
+                        "sub": mf_end_sub,
                         "tone": "neu",
                     },
                 ],
                 cols=4,
             )
 
+            if mf_sum.get("xirr_caution"):
+                st.caption(f"ℹ️ {mf_sum['xirr_caution']}")
             if mf_warns:
                 for w in mf_warns:
                     st.caption(f"• {w}")
@@ -855,7 +879,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         _run_section_with_live_poll("_poll_mf_peer", _sec3_body)
 
     if pending_bg_keys:
-        @st.fragment(run_every="0.4s")
+        @st.fragment(run_every="1.0s")
         def _poll_sec1_benchmark() -> None:
             if all(is_bg_task_finished(k) for k in pending_bg_keys):
                 st.rerun(scope="app")
