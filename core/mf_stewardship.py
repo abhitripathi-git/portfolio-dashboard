@@ -258,7 +258,7 @@ def _classify_scheme_holdings(
 
         sid = str(h.get("stock_search_id") or "").strip()
         clean_name = _strip_futures_company_name(cname).lower()
-        is_foreign_like = any(tok in clean_name for tok in ("inc", "corp", "plc", "adr", "alphabet", "microsoft", "meta ", "amazon", "apple", "nvidia"))
+        is_foreign_like = bool(re.search(r"\b(inc|corp|plc|adr|alphabet|microsoft|meta|amazon|apple|nvidia)\b", clean_name))
         bucket = by_sid.get(sid) or by_name.get(clean_name)
         if bucket is None:
             bucket = "cash" if (is_foreign_like or "futures" in cname.lower() or not sid) else "small"

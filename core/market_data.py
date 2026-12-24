@@ -1358,7 +1358,7 @@ def fetch_real_cap_allocations(
             or by_sym.get(nse_code)
             or by_sym.get(ukey)
             or by_name.get(_strip_futures_company_name(meta.get("name", "")).lower())
-            or "other"
+            or "small"
         )
         rows_to_save.append(
             {
@@ -1367,7 +1367,7 @@ def fetch_real_cap_allocations(
                 "large_pct": 100.0 if bucket == "large" else 0.0,
                 "mid_pct": 100.0 if bucket == "mid" else 0.0,
                 "small_pct": 100.0 if bucket == "small" else 0.0,
-                "other_pct": 100.0 if bucket == "other" else 0.0,
+                "other_pct": 0.0,
             }
         )
         resolved_keys.add(ukey)
@@ -1399,7 +1399,7 @@ def fetch_real_cap_allocations(
                         bucket = b_cls
                         break
             # Do not blindly misclassify foreign mega-caps or index futures as Indian Small Cap
-            is_foreign_like = any(tok in clean_nm for tok in ("inc", "corp", "plc", "adr", "alphabet", "microsoft", "meta ", "amazon", "apple", "nvidia"))
+            is_foreign_like = bool(re.search(r"\b(inc|corp|plc|adr|alphabet|microsoft|meta|amazon|apple|nvidia)\b", clean_nm))
             if bucket is None:
                 if is_foreign_like or "futures" in cname.lower():
                     bucket = "other"
