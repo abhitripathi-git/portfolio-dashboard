@@ -8,6 +8,7 @@ import html
 import streamlit as st
 
 from core.db import init_db
+from core.server_control import trigger_startup_smart_sync
 from ui import (
     render_alt_assets_tab,
     render_benchmark_tab,
@@ -37,7 +38,12 @@ _PERSISTENT_WIDGET_KEYS = (
     "bench_segment_select",
     "bench_overlay_overall",
     "bench_mf_select",
+    "bench_mf_mode",
+    "bench_custom_start",
+    "bench_custom_end",
     "mf_peer_win",
+    "mf_peer_chart_mode",
+    "mf_peer_line_picks",
     "bench_exclude_scrips",
     "bench_adjust_splits",
     "bench_chart_mode",
@@ -80,6 +86,7 @@ def main() -> None:
 
     selection = render_sidebar()
     _sync_tab_widget_state((selection.owner, selection.account_id))
+    trigger_startup_smart_sync(selection.db_path)
 
     _prog_fn = getattr(_data_service, "get_enriched_snapshot_progressive", None)
     if get_enriched_snapshot is not _ORIG_GET_ENRICHED_SNAPSHOT or _prog_fn is None:
@@ -116,9 +123,13 @@ def main() -> None:
     if cost_cnt:
         fresh_parts.append(f"{cost_cnt} cost-valued")
     fetched_at = str(snapshot.get("fetched_at") or datetime.now().strftime("%H:%M"))
+    is_fallback = bool(snapshot.get("is_fallback"))
     if is_live_refreshing:
-        freshness_str = f"cached · updating live…"
+        freshness_str = "cached · updating live…"
         sync_pill = '<span class="owner-pill">Updating live…</span>'
+    elif is_fallback:
+        freshness_str = f"fallback · {' · '.join(fresh_parts)}"
+        sync_pill = f'<span class="owner-pill" title="{html.escape(str(snapshot.get("fallback_reason") or "Live quote fetch failed"))}">⚠ Cached · {html.escape(fetched_at)}</span>'
     else:
         freshness_str = " · ".join(fresh_parts)
         sync_pill = f'<span class="live-pill">● Live · {html.escape(fetched_at)}</span>'

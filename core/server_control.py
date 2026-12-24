@@ -136,7 +136,7 @@ with open(log_path, "ab") as lf:
     return target_log
 
 
-def _find_google_drive_backup_dir() -> Path | None:
+def find_google_drive_backup_dir() -> Path | None:
     """Return a Google Drive sync folder on macOS if Google Drive for Desktop is mounted."""
     cloud_root = Path.home() / "Library" / "CloudStorage"
     if not cloud_root.exists():
@@ -147,6 +147,24 @@ def _find_google_drive_backup_dir() -> Path | None:
             base = my_drive if my_drive.exists() else entry
             return base / "Portfolio-Dashboard-Backup"
     return None
+
+
+def _find_google_drive_backup_dir() -> Path | None:
+    return find_google_drive_backup_dir()
+
+
+def _sqlite_backup(src_path: Path, dst_path: Path) -> None:
+    """Atomically back up SQLite database `src_path` into `dst_path`."""
+    import sqlite3
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    src_conn = sqlite3.connect(str(src_path), timeout=15)
+    dst_conn = sqlite3.connect(str(dst_path), timeout=15)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
 
 
 def _file_sha256(path: Path) -> str:
@@ -303,13 +321,7 @@ def sync_backup_to_cloud(
 
     # 1. Atomic online SQLite backup (safe even with WAL active)
     tmp_db = dest_dir / ".portfolio.db.snapshot.tmp"
-    src_conn = sqlite3.connect(str(db_path))
-    dst_conn = sqlite3.connect(str(tmp_db))
-    try:
-        src_conn.backup(dst_conn)
-    finally:
-        dst_conn.close()
-        src_conn.close()
+    _sqlite_backup(Path(db_path), tmp_db)
 
     if effective_pass:
         db_dest = dest_dir / "portfolio.db.enc"
@@ -369,8 +381,8 @@ def sync_backup_to_cloud(
     }
 
 
-def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
-    """Stage, commit (if dirty), and push code changes to GitHub (`origin`), never touching DB/.env."""
+def sync_code_to_github(repo_dir: Path | None = None, commit_dirty: bool = False) -> dict[str, object]:
+    """Push already-committed code changes to GitHub (`origin`), never auto-committing dirty files unless requested."""
     from datetime import datetime
 
     root = Path(repo_dir or BASE_DIR)
@@ -379,17 +391,16 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
     if not (root / ".git").exists():
         return {"ok": False, "message": "Git repository not initialized in project root."}
 
-    # Stage updates to already-tracked files only (never auto-adds stray untracked exports)
-    add_res = subprocess.run(["git", "add", "-u"], cwd=str(root), env=env, capture_output=True, text=True)
-    if add_res.returncode != 0:
-        return {"ok": False, "message": f"git add failed: {add_res.stderr.strip()}"}
-
     status_res = subprocess.run(
         ["git", "status", "--porcelain", "-uno"], cwd=str(root), env=env, capture_output=True, text=True
     )
+    is_dirty = bool(status_res.stdout.strip())
     committed = False
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-    if status_res.stdout.strip():
+    if is_dirty and commit_dirty:
+        add_res = subprocess.run(["git", "add", "-u"], cwd=str(root), env=env, capture_output=True, text=True)
+        if add_res.returncode != 0:
+            return {"ok": False, "message": f"git add failed: {add_res.stderr.strip()}"}
         cmt_res = subprocess.run(
             ["git", "commit", "-m", f"Sync portfolio dashboard ({ts})"],
             cwd=str(root),
@@ -400,6 +411,24 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
         if cmt_res.returncode != 0:
             return {"ok": False, "message": f"git commit failed: {cmt_res.stderr.strip() or cmt_res.stdout.strip()}"}
         committed = True
+        is_dirty = False
+
+    # Check if local HEAD is ahead of origin/main before pushing
+    ahead_res = subprocess.run(
+        ["git", "rev-list", "--count", "origin/main..HEAD"],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        ahead_cnt = int((ahead_res.stdout or "0").strip()) if ahead_res.returncode == 0 else 1
+    except ValueError:
+        ahead_cnt = 1
+
+    if ahead_cnt <= 0:
+        note = "Uncommitted code kept local" if is_dirty else "Code already up-to-date"
+        return {"ok": True, "committed": False, "dirty_skipped": is_dirty, "message": note}
 
     try:
         push_res = subprocess.run(
@@ -416,8 +445,9 @@ def sync_code_to_github(repo_dir: Path | None = None) -> dict[str, object]:
         err = (push_res.stderr or push_res.stdout or "").strip()
         return {"ok": False, "committed": committed, "message": f"git push failed: {err}"}
 
-    note = "Committed & pushed" if committed else "Already up-to-date; pushed"
-    return {"ok": True, "committed": committed, "message": f"{note} to GitHub at {ts}"}
+    dirty_note = " (uncommitted edits kept local)" if is_dirty else ""
+    note = f"Committed & pushed" if committed else f"Pushed {ahead_cnt} committed change(s){dirty_note}"
+    return {"ok": True, "committed": committed, "dirty_skipped": is_dirty, "message": f"{note} to GitHub at {ts}"}
 
 
 DEFAULT_DATA_REPO_URL = "https://github.com/abhitripathi-git/portfolio-data.git"
@@ -447,6 +477,29 @@ def _resolve_data_repo_url(repo_dir: Path | None = None) -> str:
     return DEFAULT_DATA_REPO_URL
 
 
+def _check_data_repo_remote_newer(work_dir: Path, target_url: str, state_file: Path, env: dict[str, str]) -> tuple[bool, str]:
+    """Return (is_remote_newer, remote_sha) without modifying local or remote."""
+    import json
+
+    try:
+        ls_res = subprocess.run(
+            ["git", "ls-remote", "origin", "refs/heads/main"],
+            cwd=str(work_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        remote_sha = (ls_res.stdout.split()[0] if ls_res.returncode == 0 and ls_res.stdout.strip() else "")
+        if remote_sha and state_file.exists():
+            last_sha = str(json.loads(state_file.read_text(encoding="utf-8")).get("last_pushed_sha") or "")
+            if last_sha and remote_sha != last_sha:
+                return True, remote_sha
+        return False, remote_sha
+    except Exception:
+        return False, ""
+
+
 def sync_data_to_github_private_repo(
     db_path: Path,
     repo_url: str | None = None,
@@ -455,7 +508,6 @@ def sync_data_to_github_private_repo(
 ) -> dict[str, object]:
     """Push an atomic portfolio.db snapshot to a private GitHub repo using a single orphan commit (no history bloat)."""
     import json
-    import sqlite3
     from datetime import datetime
 
     target_url = (_resolve_data_repo_url() if repo_url is None else repo_url).strip()
@@ -479,26 +531,13 @@ def sync_data_to_github_private_repo(
 
     # Guard against blindly overwriting a newer commit pushed by the other MacBook
     if not force:
-        try:
-            ls_res = subprocess.run(
-                ["git", "ls-remote", "origin", "refs/heads/main"],
-                cwd=str(work_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            remote_sha = (ls_res.stdout.split()[0] if ls_res.returncode == 0 and ls_res.stdout.strip() else "")
-            if remote_sha and state_file.exists():
-                last_sha = str(json.loads(state_file.read_text(encoding="utf-8")).get("last_pushed_sha") or "")
-                if last_sha and remote_sha != last_sha:
-                    return {
-                        "ok": False,
-                        "blocked_remote_newer": True,
-                        "message": "Private GitHub data repo was updated by another machine — click 'Pull Latest' first.",
-                    }
-        except Exception:
-            pass
+        rem_newer, _ = _check_data_repo_remote_newer(work_dir, target_url, state_file, env)
+        if rem_newer:
+            return {
+                "ok": False,
+                "blocked_remote_newer": True,
+                "message": "Private GitHub data repo was updated by another machine — Sync/Pull first.",
+            }
 
     subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
 
@@ -506,13 +545,7 @@ def sync_data_to_github_private_repo(
     from core.backup_crypto import encrypt_file, get_backup_passphrase
 
     tmp_plain = work_dir / ".portfolio.db.snapshot.tmp"
-    src_conn = sqlite3.connect(str(db_path))
-    dst_conn = sqlite3.connect(str(tmp_plain))
-    try:
-        src_conn.backup(dst_conn)
-    finally:
-        dst_conn.close()
-        src_conn.close()
+    _sqlite_backup(Path(db_path), tmp_plain)
 
     effective_pass = get_backup_passphrase()
     plain_dest = work_dir / "portfolio.db"
@@ -587,12 +620,36 @@ def sync_data_to_github_private_repo(
 
 
 def sync_online(db_path: Path, backup_dir: Path | None = None, force: bool = False) -> dict[str, object]:
-    """Single-click online sync guarded by an advisory file lock against concurrent runs."""
+    """Online sync guarded by an advisory file lock and preflight checks on both remotes."""
     from datetime import datetime
 
     with _acquire_sync_lock() as acquired:
         if not acquired:
             return {"ok": False, "busy": True, "message": "Another sync/pull is already running — wait a moment and retry."}
+        # Preflight both Drive and Data Repo before writing to either to avoid drift
+        if not force:
+            drive_dir = backup_dir or find_google_drive_backup_dir()
+            if drive_dir is not None and drive_dir.exists():
+                fresh = check_remote_backup_freshness(db_path, backup_dir=drive_dir)
+                if fresh.get("remote_newer"):
+                    host_note = f" from {fresh['remote_host']}" if fresh.get("remote_host") else ""
+                    return {
+                        "ok": False,
+                        "blocked_remote_newer": True,
+                        "message": f"Blocked overwrite: Google Drive backup{host_note} is newer — run Sync/Pull first.",
+                    }
+            target_url = _resolve_data_repo_url().strip()
+            work_dir = BASE_DIR / "data" / ".data_repo_sync"
+            state_file = work_dir.parent / ".data_repo_state.json"
+            if target_url and (work_dir / ".git").exists():
+                env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
+                rem_newer, _ = _check_data_repo_remote_newer(work_dir, target_url, state_file, env)
+                if rem_newer:
+                    return {
+                        "ok": False,
+                        "blocked_remote_newer": True,
+                        "message": "Blocked overwrite: Private GitHub data repo was updated by another machine — run Sync/Pull first.",
+                    }
         drive_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir, force=force)
         if drive_res.get("blocked_remote_newer"):
             return {
@@ -671,13 +728,66 @@ def pull_code_from_github(repo_dir: Path | None = None) -> dict[str, object]:
     return {"ok": True, "updated": updated, "message": note}
 
 
+_SYNC_TRACKED_TABLES: tuple[str, ...] = (
+    "accounts",
+    "transactions",
+    "holding_baselines",
+    "holdings",
+    "mf_holdings",
+    "symbol_aliases",
+    "other_assets",
+    "tax_profiles",
+    "cap_allocations",
+    "mf_theses",
+    "import_logs",
+)
+
+
+def compute_db_content_hash(db_path: Path) -> str:
+    """Compute a deterministic logical content hash across all user tables (independent of SQLite page layout/mtime)."""
+    import hashlib
+    import json
+    import sqlite3
+
+    p = Path(db_path)
+    if not p.exists() or p.stat().st_size == 0:
+        return ""
+    h = hashlib.sha256()
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=15)
+    try:
+        existing = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        for tbl in _SYNC_TRACKED_TABLES:
+            if tbl not in existing:
+                continue
+            cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+            if not cols:
+                continue
+            h.update(f"TABLE:{tbl}:{','.join(cols)}\n".encode("utf-8"))
+            rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+            encoded = sorted(json.dumps(list(r), default=str, ensure_ascii=True, separators=(",", ":")) for r in rows)
+            for line in encoded:
+                h.update(line.encode("utf-8"))
+                h.update(b"\n")
+    finally:
+        conn.close()
+    return h.hexdigest()
+
+
 def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label: str) -> str | None:
-    """Return a block reason if local_db contains rows absent from remote_db."""
+    """Return a block reason if local_db contains rows/updates absent from remote_db."""
+    import json
     import sqlite3
 
     def _safe_set(conn: sqlite3.Connection, sql: str) -> set[str]:
         try:
             return {str(r[0]) for r in conn.execute(sql).fetchall() if r and r[0] is not None}
+        except sqlite3.Error:
+            return set()
+
+    def _safe_rows_sig(conn: sqlite3.Connection, tbl: str) -> set[str]:
+        try:
+            rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+            return {json.dumps(list(r), default=str, ensure_ascii=True, separators=(",", ":")) for r in rows}
         except sqlite3.Error:
             return set()
 
@@ -688,8 +798,8 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
         except sqlite3.Error:
             return None
 
-    loc_conn = sqlite3.connect(f"file:{local_db}?mode=ro", uri=True)
-    rem_conn = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True)
+    loc_conn = sqlite3.connect(f"file:{local_db}?mode=ro", uri=True, timeout=15)
+    rem_conn = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True, timeout=15)
     try:
         reasons: list[str] = []
 
@@ -704,6 +814,17 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
         extra_aliases = len(local_aliases - remote_aliases)
         if extra_aliases > 0:
             reasons.append(f"{extra_aliases} symbol mapping(s)")
+
+        # Check mutable user-edited tables previously missed by local-ahead protection
+        for tbl, label in (
+            ("other_assets", "alt asset edits"),
+            ("tax_profiles", "tax profile edits"),
+            ("cap_allocations", "cap allocation edits"),
+            ("mf_theses", "MF thesis edits"),
+        ):
+            extra_rows = len(_safe_rows_sig(loc_conn, tbl) - _safe_rows_sig(rem_conn, tbl))
+            if extra_rows > 0:
+                reasons.append(f"{extra_rows} {label}")
 
         if not reasons:
             local_log_max = _safe_scalar(loc_conn, "SELECT MAX(imported_at) FROM import_logs")
@@ -722,26 +843,75 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
         rem_conn.close()
 
 
-def pull_data_from_cloud(
+def _summarize_db_diff(db_a: Path, db_b: Path) -> str:
+    """Return short human-readable summary of rows in `db_a` that differ from `db_b`."""
+    import json
+    import sqlite3
+
+    p_a, p_b = Path(db_a), Path(db_b)
+    if not p_a.exists() or not p_b.exists():
+        return "missing DB"
+    conn_a = sqlite3.connect(f"file:{p_a}?mode=ro", uri=True, timeout=15)
+    conn_b = sqlite3.connect(f"file:{p_b}?mode=ro", uri=True, timeout=15)
+    parts: list[str] = []
+    try:
+        for tbl, short in (
+            ("transactions", "tx"),
+            ("tax_profiles", "tax"),
+            ("other_assets", "alt"),
+            ("mf_theses", "theses"),
+            ("cap_allocations", "caps"),
+            ("symbol_aliases", "aliases"),
+        ):
+            try:
+                sa = {json.dumps(list(r), default=str, separators=(",", ":")) for r in conn_a.execute(f"SELECT * FROM {tbl}").fetchall()}
+                sb = {json.dumps(list(r), default=str, separators=(",", ":")) for r in conn_b.execute(f"SELECT * FROM {tbl}").fetchall()}
+                diff = len(sa - sb)
+                if diff:
+                    parts.append(f"+{diff} {short}")
+            except sqlite3.Error:
+                continue
+    finally:
+        conn_a.close()
+        conn_b.close()
+    return ", ".join(parts) if parts else "no row diff"
+
+
+def _fetch_remote_db_candidates(
     db_path: Path,
     repo_url: str | None = None,
     stage_dir: Path | None = None,
     backup_dir: Path | None = None,
-    force: bool = False,
-) -> dict[str, object]:
-    """Restore latest portfolio.db from private GitHub data repo (preferred) or Google Drive fallback."""
-    import sqlite3
-    from datetime import datetime
+) -> tuple[Path | None, str, list[Path], dict[str, str]]:
+    """Fetch remote DB from both Private GitHub Data Repo and Google Drive, returning the freshest valid one."""
+    import json
+    from datetime import datetime, timezone
 
     target_url = (_resolve_data_repo_url() if repo_url is None else repo_url).strip()
     work_dir = Path(stage_dir or (BASE_DIR / "data" / ".data_repo_sync"))
     work_dir.mkdir(parents=True, exist_ok=True)
     env = {**_clean_subprocess_env(), "GIT_TERMINAL_PROMPT": "0"}
 
-    source_db: Path | None = None
-    source_label = ""
+    tmp_files: list[Path] = []
+    candidates: list[tuple[float, Path, str]] = []
+    meta_out: dict[str, str] = {"remote_sha": "", "drive_sha": "", "error": ""}
 
-    decrypted_tmp: Path | None = None
+    def _decrypt_to_tmp(enc_path: Path, tag: str) -> tuple[Path | None, str | None]:
+        from core.backup_crypto import decrypt_file, get_backup_passphrase
+
+        passphrase = get_backup_passphrase()
+        if not passphrase:
+            return None, f"Found encrypted {tag} backup (portfolio.db.enc), but BACKUP_PASSPHRASE is not set in .env."
+        tmp = Path(db_path).parent / f".portfolio.{tag}.decrypted.tmp"
+        try:
+            decrypt_file(enc_path, tmp, passphrase)
+        except ValueError as exc:
+            tmp.unlink(missing_ok=True)
+            return None, str(exc)
+        tmp_files.append(tmp)
+        return tmp, None
+
+    # 1. Private GitHub Data Repo candidate
     if target_url:
         if not (work_dir / ".git").exists():
             subprocess.run(["git", "init"], cwd=str(work_dir), env=env, capture_output=True, text=True)
@@ -754,109 +924,360 @@ def pull_data_from_cloud(
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=45,
+                timeout=25,
             )
             if fetch_res.returncode == 0:
                 subprocess.run(["git", "checkout", "-B", "main", "FETCH_HEAD"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+                sha = (
+                    subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(work_dir), env=env, capture_output=True, text=True).stdout or ""
+                ).strip()
+                meta_out["remote_sha"] = sha
+                ts_res = subprocess.run(
+                    ["git", "log", "-1", "--format=%ct"],
+                    cwd=str(work_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                try:
+                    git_epoch = float((ts_res.stdout or "0").strip())
+                except ValueError:
+                    git_epoch = 0.0
                 enc_cand = work_dir / "portfolio.db.enc"
                 cand = work_dir / "portfolio.db"
                 if enc_cand.exists() and enc_cand.stat().st_size > 0:
-                    from core.backup_crypto import decrypt_file, get_backup_passphrase
-
-                    passphrase = get_backup_passphrase()
-                    if not passphrase:
-                        return {
-                            "ok": False,
-                            "message": "Found encrypted GitHub data repo backup (portfolio.db.enc), but BACKUP_PASSPHRASE is not set in .env.",
-                        }
-                    decrypted_tmp = Path(db_path).parent / ".portfolio.db.decrypted.tmp"
-                    try:
-                        decrypt_file(enc_cand, decrypted_tmp, passphrase)
-                    except ValueError as exc:
-                        decrypted_tmp.unlink(missing_ok=True)
-                        return {"ok": False, "message": str(exc)}
-                    source_db = decrypted_tmp
-                    source_label = "Private GitHub Data Repo (encrypted)"
+                    dec, err = _decrypt_to_tmp(enc_cand, "github")
+                    if err:
+                        meta_out["error"] = err
+                    elif dec is not None:
+                        candidates.append((git_epoch or enc_cand.stat().st_mtime, dec, "Private GitHub Data Repo (encrypted)"))
                 elif cand.exists() and cand.stat().st_size > 0:
-                    source_db = cand
-                    source_label = "Private GitHub Data Repo"
+                    candidates.append((git_epoch or cand.stat().st_mtime, cand, "Private GitHub Data Repo"))
         except subprocess.TimeoutExpired:
-            pass
+            meta_out["error"] = "GitHub data repo fetch timed out."
 
-    if source_db is None:
-        drive_dir = backup_dir or _find_google_drive_backup_dir()
-        if drive_dir:
-            enc_cand = drive_dir / "portfolio.db.enc"
-            plain_cand = drive_dir / "portfolio.db"
-            if enc_cand.exists():
-                from core.backup_crypto import decrypt_file, get_backup_passphrase
+    # 2. Google Drive candidate
+    drive_dir = backup_dir or find_google_drive_backup_dir()
+    if drive_dir and drive_dir.exists():
+        drive_epoch = 0.0
+        meta_path = drive_dir / ".sync_meta.json"
+        if meta_path.exists():
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta_out["drive_sha"] = str(m.get("db_sha256") or "")
+                iso = str(m.get("synced_at_utc") or "")
+                if iso:
+                    drive_epoch = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
+                else:
+                    drive_epoch = float(m.get("updated_at_epoch") or 0.0)
+            except Exception:
+                drive_epoch = 0.0
+        enc_cand = drive_dir / "portfolio.db.enc"
+        plain_cand = drive_dir / "portfolio.db"
+        if enc_cand.exists() and enc_cand.stat().st_size > 0:
+            dec, err = _decrypt_to_tmp(enc_cand, "drive")
+            if err and not candidates:
+                meta_out["error"] = err
+            elif dec is not None:
+                candidates.append((drive_epoch or enc_cand.stat().st_mtime, dec, "Google Drive (encrypted)"))
+        elif plain_cand.exists() and plain_cand.stat().st_size > 0:
+            candidates.append((drive_epoch or plain_cand.stat().st_mtime, plain_cand, "Google Drive"))
 
-                passphrase = get_backup_passphrase()
-                if not passphrase:
-                    return {
-                        "ok": False,
-                        "message": "Found encrypted Google Drive backup (portfolio.db.enc), but BACKUP_PASSPHRASE is not set in .env.",
-                    }
-                decrypted_tmp = Path(db_path).parent / ".portfolio.db.decrypted.tmp"
-                try:
-                    decrypt_file(enc_cand, decrypted_tmp, passphrase)
-                except ValueError as exc:
-                    decrypted_tmp.unlink(missing_ok=True)
-                    return {"ok": False, "message": str(exc)}
-                source_db = decrypted_tmp
-                source_label = "Google Drive (encrypted)"
-            elif plain_cand.exists():
-                source_db = plain_cand
-                source_label = "Google Drive"
+    if not candidates:
+        return None, "", tmp_files, meta_out
 
-    if source_db is None:
-        return {"ok": False, "message": "No remote DB found in Private Data Repo or Google Drive."}
+    # Prefer whichever source has the newer commit/sync timestamp (tie-break: GitHub Data Repo)
+    candidates.sort(key=lambda item: (item[0], 1 if "GitHub" in item[2] else 0), reverse=True)
+    _, best_db, best_label = candidates[0]
+    return best_db, best_label, tmp_files, meta_out
 
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if not force and db_path.exists() and db_path.stat().st_size > 0:
-        block_reason = _detect_local_ahead_of_remote(db_path, source_db, source_label)
-        if block_reason:
-            if decrypted_tmp is not None:
-                decrypted_tmp.unlink(missing_ok=True)
-            return {
-                "ok": False,
-                "blocked": True,
-                "source": source_label,
-                "message": block_reason,
-            }
 
-    # Safety local backup before overwriting active DB
-    if db_path.exists():
-        pre_bak = db_path.with_suffix(".db.pre_pull_bak")
-        s_old = sqlite3.connect(str(db_path))
-        d_old = sqlite3.connect(str(pre_bak))
+def pull_data_from_cloud(
+    db_path: Path,
+    repo_url: str | None = None,
+    stage_dir: Path | None = None,
+    backup_dir: Path | None = None,
+    force: bool = False,
+) -> dict[str, object]:
+    """Restore freshest portfolio.db comparing Private GitHub Data Repo and Google Drive."""
+    from datetime import datetime
+
+    source_db, source_label, tmp_files, meta_out = _fetch_remote_db_candidates(
+        db_path=db_path, repo_url=repo_url, stage_dir=stage_dir, backup_dir=backup_dir
+    )
+    try:
+        if source_db is None:
+            err = meta_out.get("error") or "No remote DB found in Private Data Repo or Google Drive."
+            return {"ok": False, "message": err}
+
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not force and db_path.exists() and db_path.stat().st_size > 0:
+            block_reason = _detect_local_ahead_of_remote(db_path, source_db, source_label)
+            if block_reason:
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "source": source_label,
+                    "message": block_reason,
+                }
+
+        # Safety local backup before overwriting active DB
+        if db_path.exists():
+            pre_bak = db_path.with_suffix(".db.pre_pull_bak")
+            _sqlite_backup(db_path, pre_bak)
+            try:
+                os.chmod(pre_bak, 0o600)
+            except OSError:
+                pass
+
+        _sqlite_backup(source_db, db_path)
         try:
-            s_old.backup(d_old)
-        finally:
-            d_old.close()
-            s_old.close()
-        try:
-            os.chmod(pre_bak, 0o600)
+            os.chmod(db_path, 0o600)
         except OSError:
             pass
 
-    src_conn = sqlite3.connect(str(source_db))
-    dst_conn = sqlite3.connect(str(db_path))
-    try:
-        src_conn.backup(dst_conn)
+        ts = datetime.now().strftime("%H:%M")
+        return {"ok": True, "source": source_label, "meta": meta_out, "message": f"Restored DB from {source_label} at {ts}"}
     finally:
-        dst_conn.close()
-        src_conn.close()
+        for tf in tmp_files:
+            tf.unlink(missing_ok=True)
+
+
+def _sync_receipt_path(db_path: Path) -> Path:
+    return Path(db_path).parent / ".sync_state.json"
+
+
+def _load_sync_receipt(db_path: Path) -> dict[str, object]:
+    import json
+
+    p = _sync_receipt_path(db_path)
+    if p.exists():
+        try:
+            return dict(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_sync_receipt(db_path: Path, db_hash: str, remote_sha: str = "", drive_sha: str = "") -> None:
+    import json
+    from datetime import datetime, timezone
+
+    p = _sync_receipt_path(db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "last_synced_db_hash": db_hash,
+        "last_remote_sha": remote_sha,
+        "last_drive_sha": drive_sha,
+        "last_synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
     try:
-        os.chmod(db_path, 0o600)
+        p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     except OSError:
         pass
-    if decrypted_tmp is not None:
-        decrypted_tmp.unlink(missing_ok=True)
 
+
+def smart_sync(
+    db_path: Path,
+    backup_dir: Path | None = None,
+    repo_url: str | None = None,
+    stage_dir: Path | None = None,
+    force_direction: str | None = None,  # None | "push" | "pull"
+    sync_code: bool = True,
+) -> dict[str, object]:
+    """3-way Smart Sync: auto-pushes local changes, auto-pulls cloud changes, or hard-stops on conflict.
+
+    - Never auto-commits dirty/uncommitted code edits.
+    - When `sync_code=True`, runs `git pull --ff-only` if clean and pushes already-committed `main` commits.
+    """
+    from datetime import datetime
+
+    db_path = Path(db_path)
     ts = datetime.now().strftime("%H:%M")
-    return {"ok": True, "source": source_label, "message": f"Restored DB from {source_label} at {ts}"}
+
+    with _acquire_sync_lock() as acquired:
+        if not acquired:
+            return {"ok": False, "status": "busy", "busy": True, "code_updated": False, "message": "Sync already running — try again shortly."}
+
+        code_res: dict[str, object] = {"ok": True, "updated": False, "message": ""}
+        if sync_code:
+            code_res = pull_code_from_github()
+            if code_res.get("ok"):
+                push_code_res = sync_code_to_github(commit_dirty=False)
+                if not push_code_res.get("ok"):
+                    code_res = {**code_res, "push_warning": str(push_code_res.get("message", ""))}
+                elif push_code_res.get("dirty_skipped"):
+                    code_res = {**code_res, "message": f"{code_res.get('message', '')} (dirty edits kept local)".strip()}
+
+        local_hash = compute_db_content_hash(db_path)
+        receipt = _load_sync_receipt(db_path)
+        base_hash = str(receipt.get("last_synced_db_hash") or "")
+
+        remote_db, remote_label, tmp_files, meta_out = _fetch_remote_db_candidates(
+            db_path=db_path, repo_url=repo_url, stage_dir=stage_dir, backup_dir=backup_dir
+        )
+        try:
+            remote_hash = compute_db_content_hash(remote_db) if remote_db is not None else ""
+
+            def _do_push(force_flag: bool) -> dict[str, object]:
+                d_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir, force=force_flag)
+                g_res = sync_data_to_github_private_repo(db_path, repo_url=repo_url, stage_dir=stage_dir, force=force_flag)
+                ok_push = bool(d_res.get("ok")) and (bool(g_res.get("ok")) or bool(g_res.get("skipped")))
+                if ok_push:
+                    _save_sync_receipt(db_path, local_hash, remote_sha=meta_out.get("remote_sha", ""), drive_sha=_file_sha256(db_path) if db_path.exists() else "")
+                msg = f"Pushed local DB to cloud at {ts}" if ok_push else f"Push partial: {d_res.get('message', '')} · {g_res.get('message', '')}"
+                return {
+                    "ok": ok_push,
+                    "status": "pushed" if ok_push else "error",
+                    "code_updated": bool(code_res.get("updated")),
+                    "code": code_res,
+                    "drive": d_res,
+                    "data_repo": g_res,
+                    "message": msg,
+                }
+
+            def _do_pull() -> dict[str, object]:
+                if remote_db is None:
+                    return {
+                        "ok": False,
+                        "status": "error",
+                        "code_updated": bool(code_res.get("updated")),
+                        "message": meta_out.get("error") or "No remote DB found to pull.",
+                    }
+                if db_path.exists() and db_path.stat().st_size > 0:
+                    pre_bak = db_path.with_suffix(".db.pre_pull_bak")
+                    _sqlite_backup(db_path, pre_bak)
+                    try:
+                        os.chmod(pre_bak, 0o600)
+                    except OSError:
+                        pass
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                _sqlite_backup(remote_db, db_path)
+                try:
+                    os.chmod(db_path, 0o600)
+                except OSError:
+                    pass
+                _save_sync_receipt(db_path, remote_hash, remote_sha=meta_out.get("remote_sha", ""), drive_sha=meta_out.get("drive_sha", ""))
+                return {
+                    "ok": True,
+                    "status": "pulled",
+                    "source": remote_label,
+                    "code_updated": bool(code_res.get("updated")),
+                    "code": code_res,
+                    "message": f"Pulled newer DB from {remote_label} at {ts}",
+                }
+
+            # Explicit user override on conflict
+            if force_direction == "push":
+                return _do_push(force_flag=True)
+            if force_direction == "pull":
+                return _do_pull()
+
+            # No remote DB reachable yet
+            if remote_db is None:
+                if meta_out.get("error"):
+                    return {
+                        "ok": False,
+                        "status": "offline",
+                        "code_updated": bool(code_res.get("updated")),
+                        "code": code_res,
+                        "message": f"Offline / remote unavailable ({meta_out['error']})",
+                    }
+                if local_hash:
+                    return _do_push(force_flag=False)
+                return {"ok": True, "status": "up_to_date", "code_updated": bool(code_res.get("updated")), "message": f"No DB yet ({ts})"}
+
+            # Identical logical DB contents -> instant receipt update
+            if local_hash and local_hash == remote_hash:
+                _save_sync_receipt(db_path, local_hash, remote_sha=meta_out.get("remote_sha", ""), drive_sha=meta_out.get("drive_sha", ""))
+                return {
+                    "ok": True,
+                    "status": "up_to_date",
+                    "code_updated": bool(code_res.get("updated")),
+                    "code": code_res,
+                    "message": f"Up to date ({ts})" + (f" · {code_res.get('message')}" if code_res.get("message") else ""),
+                }
+
+            # Local DB empty/absent -> pull remote cleanly
+            if not local_hash:
+                return _do_pull()
+
+            # 3-way decision using last synced content hash
+            if base_hash:
+                local_changed = local_hash != base_hash
+                remote_changed = remote_hash != base_hash
+            else:
+                # First-ever 3-way sync: be conservative — never silently overwrite
+                loc_ahead = _detect_local_ahead_of_remote(db_path, remote_db, remote_label)
+                rem_ahead = _detect_local_ahead_of_remote(remote_db, db_path, "local DB")
+                local_changed = loc_ahead is not None
+                remote_changed = rem_ahead is not None
+
+            if local_changed and not remote_changed:
+                return _do_push(force_flag=True)
+            if remote_changed and not local_changed:
+                return _do_pull()
+            if local_changed and remote_changed:
+                loc_diff = _summarize_db_diff(db_path, remote_db)
+                rem_diff = _summarize_db_diff(remote_db, db_path)
+                return {
+                    "ok": False,
+                    "status": "conflict",
+                    "source": remote_label,
+                    "local_summary": loc_diff,
+                    "remote_summary": rem_diff,
+                    "code_updated": bool(code_res.get("updated")),
+                    "code": code_res,
+                    "message": f"Conflict: Local ({loc_diff}) vs Cloud ({rem_diff}) — pick Keep Local or Use Cloud.",
+                }
+
+            return {"ok": True, "status": "up_to_date", "code_updated": bool(code_res.get("updated")), "message": f"Up to date ({ts})"}
+        finally:
+            for tf in tmp_files:
+                tf.unlink(missing_ok=True)
+
+
+import threading as _threading
+
+_STARTUP_SYNC_LOCK = _threading.Lock()
+_STARTUP_SYNC_STARTED: set[str] = set()
+_LAST_SMART_SYNC_RESULT: dict[str, dict[str, object]] = {}
+
+
+def get_last_smart_sync_result(db_path: Path) -> dict[str, object] | None:
+    """Return latest background or manual smart_sync result for `db_path`."""
+    with _STARTUP_SYNC_LOCK:
+        res = _LAST_SMART_SYNC_RESULT.get(str(Path(db_path).resolve()))
+        return dict(res) if res is not None else None
+
+
+def record_smart_sync_result(db_path: Path, result: dict[str, object]) -> None:
+    with _STARTUP_SYNC_LOCK:
+        _LAST_SMART_SYNC_RESULT[str(Path(db_path).resolve())] = dict(result)
+
+
+def trigger_startup_smart_sync(db_path: Path) -> bool:
+    """Kick off non-blocking background Smart Sync once per server process (skipped under pytest)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    key = str(Path(db_path).resolve())
+    with _STARTUP_SYNC_LOCK:
+        if key in _STARTUP_SYNC_STARTED:
+            return False
+        _STARTUP_SYNC_STARTED.add(key)
+        _LAST_SMART_SYNC_RESULT[key] = {"ok": True, "status": "syncing", "message": "Auto-syncing in background…"}
+
+    def _run() -> None:
+        try:
+            res = smart_sync(db_path, sync_code=True)
+        except Exception as exc:
+            res = {"ok": False, "status": "error", "message": f"Auto-sync error: {exc}"}
+        record_smart_sync_result(db_path, res)
+
+    t = _threading.Thread(target=_run, name="startup-smart-sync", daemon=True)
+    t.start()
+    return True
 
 
 def pull_online(db_path: Path, backup_dir: Path | None = None, force: bool = False) -> dict[str, object]:

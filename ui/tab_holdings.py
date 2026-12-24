@@ -179,7 +179,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         if adv_filter and "advisory_source" in eq_df.columns:
             eq_df = eq_df[eq_df["advisory_source"].isin(adv_filter)]
         if search_eq:
-            mask = eq_df.astype(str).apply(lambda col: col.str.lower().str.contains(search_eq, na=False)).any(axis=1)
+            mask = eq_df.astype(str).apply(lambda col: col.str.lower().str.contains(search_eq, regex=False, na=False)).any(axis=1)
             eq_df = eq_df[mask]
 
         eq_show_all = st.toggle(
@@ -317,7 +317,13 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 fill_value=0.0,
             )
             chart_schemes = grp["scheme_name"].tolist()[::-1]
-            short_labels = [s.split(" - ")[0].replace(" Fund", "").replace(" Direct Plan-Growth", "").replace(" Direct Growth", "")[:34] for s in chart_schemes]
+            raw_labels = [s.split(" - ")[0].replace(" Fund", "").replace(" Direct Plan-Growth", "").replace(" Direct Growth", "")[:34] for s in chart_schemes]
+            seen_lbl: dict[str, int] = {}
+            short_labels: list[str] = []
+            for base_lbl in raw_labels:
+                cnt = seen_lbl.get(base_lbl, 0)
+                seen_lbl[base_lbl] = cnt + 1
+                short_labels.append(base_lbl if cnt == 0 else f"{base_lbl[:30]} ({cnt + 1})")
             palette = ["#0F766E", "#2563EB", "#D97706", "#7C3AED"]
             fig = go.Figure()
             owner_cols = list(owner_piv.columns)

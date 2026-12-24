@@ -12,13 +12,28 @@ import pandas as pd
 def _to_float(val: Any) -> float:
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return 0.0
-    s = str(val).strip().replace(",", "").replace("₹", "").replace("Rs.", "").strip()
-    if not s or s in ("-", "--", "nan", "None"):
+    s = str(val).strip()
+    if not s or s.lower() in ("-", "--", "nan", "none"):
         return 0.0
+    neg = False
     if s.startswith("(") and s.endswith(")"):
-        s = "-" + s[1:-1]
+        neg = True
+        s = s[1:-1].strip()
+    if re.search(r"\bdr\b\.?$", s, re.I):
+        neg = True
+        s = re.sub(r"\bdr\b\.?$", "", s, flags=re.I).strip()
+    elif re.search(r"\bcr\b\.?$", s, re.I):
+        s = re.sub(r"\bcr\b\.?$", "", s, flags=re.I).strip()
+    s = s.replace(",", "").replace("₹", "").replace("Rs.", "").replace("INR", "").strip()
+    s = re.sub(r"^-\s+", "-", s)
+    if s.startswith("-"):
+        neg = True
+        s = s[1:].strip()
+    if not s or s in ("-", "--"):
+        return 0.0
     try:
-        return float(s)
+        out = float(s)
+        return -out if neg else out
     except ValueError:
         return 0.0
 
@@ -35,8 +50,57 @@ def _read_all_sheets(file_bytes: bytes, filename: str) -> dict[str, pd.DataFrame
     }
 
 
+def _try_parse_fivepaisa_tax_report_xlsx(file_bytes: bytes, filename: str) -> dict[str, Any] | None:
+    """Delegate multi-sheet 5paisa Tax Report .xlsx workbooks to fivepaisa_suite's exact parser."""
+    if not filename.lower().endswith(".xlsx"):
+        return None
+    import openpyxl
+    from ingestion.fivepaisa_suite import _parse_tax_report_summary
+
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    try:
+        snames = {str(s).strip().lower() for s in wb.sheetnames}
+        # Match 5paisa TaxReport signature strictly so non-5paisa Excel files fall back cleanly
+        if not {"equity", "derivatives", "commodity", "holdings", "charges"}.issubset(snames):
+            return None
+        parsed = _parse_tax_report_summary(wb)
+    finally:
+        wb.close()
+
+    patch = parsed.get("summary", {}).get("tax_profile_patch", {})
+    cc = parsed.get("client_code") or ""
+    fy = parsed.get("fy") or ""
+    notes = [
+        f"Parsed 5paisa multi-sheet Tax Report"
+        + (f" (Client {cc}" if cc else " (")
+        + (f", FY {fy})" if fy else ")"),
+        "Includes Equity STCG/LTCG, MF STCG/LTCG, F&O, Commodity, Intraday & Derivatives/Commodity charges (Charges sheet not double-counted)",
+    ]
+    mf_info = parsed.get("summary", {}).get("sheets", {}).get("MutualFund", {})
+    if mf_info.get("reconciliation_ok") is False:
+        notes.append(f"⚠ MF STCG+LTCG vs Realized Gain diff: ₹{mf_info.get('reconciliation_diff', 0):,.2f}")
+    return {
+        "stcg_equity": round(float(patch.get("stcg_equity") or 0.0), 2),
+        "ltcg_equity": round(float(patch.get("ltcg_equity") or 0.0), 2),
+        "mf_stcg": round(float(patch.get("mf_stcg") or 0.0), 2),
+        "mf_ltcg": round(float(patch.get("mf_ltcg") or 0.0), 2),
+        "fno_pnl": round(float(patch.get("fno_pnl") or 0.0), 2),
+        "commodity_pnl": round(float(patch.get("commodity_pnl") or 0.0), 2),
+        "intraday_pnl": round(float(patch.get("intraday_pnl") or 0.0), 2),
+        "fno_comm_charges": round(float(patch.get("fno_comm_charges") or 0.0), 2),
+        "dividend_found": 0.0,
+        "detected_fy": fy,
+        "client_code": cc,
+        "notes": notes,
+    }
+
+
 def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
-    """Extract STCG, LTCG, F&O, Commodity, Intraday, and F&O/Comm charges from 5paisa Tax P&L."""
+    """Extract STCG, LTCG, MF STCG/LTCG, F&O, Commodity, Intraday, and F&O/Comm charges from 5paisa Tax P&L."""
+    suite_res = _try_parse_fivepaisa_tax_report_xlsx(file_bytes, filename)
+    if suite_res is not None:
+        return suite_res
+
     sheets = _read_all_sheets(file_bytes, filename)
 
     stcg_eq = 0.0
@@ -69,6 +133,8 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
             if len(cells) < 2:
                 continue
             label = " ".join(cells[:-1]).lower()
+            if "total" in label:
+                continue
             # Try numeric cells from right to left
             nums = [_to_float(c) for c in cells[1:]]
             val = next((n for n in reversed(nums) if abs(n) > 0), 0.0)
@@ -126,8 +192,11 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
         st_cols = [c for c in headers if "short term" in c or c == "stcg"]
         lt_cols = [c for c in headers if "long term" in c or c == "ltcg"]
         # Prefer gross P&L before net P&L so charges aren't double-subtracted
-        pnl_cols = [c for c in headers if any(k in c for k in ("gross p&l", "gross pnl", "realised p&l", "realized p&l", "profit/loss", "profit / loss", "net p&l", "p&l", "pnl"))]
-        chg_cols = [c for c in headers if any(k in c for k in ("stt", "ctt", "brokerage", "total charges", "other charges", "expenses"))]
+        gross_pnl_cols = [c for c in headers if any(k in c for k in ("gross p&l", "gross pnl", "realised p&l", "realized p&l", "profit/loss", "profit / loss", "p&l", "pnl")) and "net" not in c]
+        pnl_cols = gross_pnl_cols or [c for c in headers if "net p&l" in c or "net pnl" in c]
+        used_net_pnl = not bool(gross_pnl_cols)
+        has_total_chg = any("total charges" in c for c in headers)
+        chg_cols = [c for c in headers if ("total charges" in c if has_total_chg else any(k in c for k in ("stt", "ctt", "brokerage", "other charges", "expenses")))]
 
         if st_cols or lt_cols:
             if st_cols:
@@ -137,7 +206,7 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
             notes.append(f"Parsed CG columns from '{sname}'")
         elif pnl_cols:
             tot_pnl = data[pnl_cols[0]].map(_to_float).sum()
-            tot_chg = sum(data[c].map(_to_float).sum() for c in chg_cols)
+            tot_chg = 0.0 if used_net_pnl else sum(data[c].map(_to_float).sum() for c in chg_cols)
             if any(k in sl for k in ("comm", "mcx")):
                 commodity_pnl += tot_pnl
                 fno_comm_charges += abs(tot_chg)
@@ -146,6 +215,8 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
             elif any(k in sl for k in ("f&o", "fno", "deriv", "fut", "opt")):
                 fno_pnl += tot_pnl
                 fno_comm_charges += abs(tot_chg)
+            elif any(k in sl for k in ("mutual", "mf")):
+                stcg_eq += tot_pnl
             else:
                 stcg_eq += tot_pnl
             notes.append(f"Parsed tabular P&L from '{sname}'")
@@ -153,6 +224,8 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
     return {
         "stcg_equity": round(stcg_eq, 2),
         "ltcg_equity": round(ltcg_eq, 2),
+        "mf_stcg": 0.0,
+        "mf_ltcg": 0.0,
         "fno_pnl": round(fno_pnl, 2),
         "commodity_pnl": round(commodity_pnl, 2),
         "intraday_pnl": round(intraday_pnl, 2),
@@ -168,15 +241,23 @@ _DIVIDEND_RE = re.compile(
     re.IGNORECASE,
 )
 _INTEREST_RE = re.compile(
-    r"\b(int\.?pd|interest\s*paid|credit\s*interest|cr\s*int|sb\s*int|fd\s*int|td\s*int|int\s*on\s*fd|rd\s*int|int\.?\s*cr|quarterly\s*int)\b",
+    r"\b(int\.?pd|interest\s*paid|credit\s*interest|cr\s*int|sb\s*int|fd\s*int|fd\s*interest|savings.*interest|td\s*int|int\s*on\s*fd|rd\s*int|int\.?\s*cr|quarterly\s*int)\b",
     re.IGNORECASE,
 )
-_INTEREST_EXCLUDE_RE = re.compile(r"\b(int\.?\s*chrg|debit\s*int|od\s*int|loan\s*int|emi)\b", re.IGNORECASE)
+_INTEREST_EXCLUDE_RE = re.compile(r"\b(int\.?\s*chrg|debit\s*int|od\s*int|loan\s*int|emi|reversal|refund|revers)\b", re.IGNORECASE)
 
 
-def parse_bank_statement_income(file_bytes: bytes, filename: str) -> dict[str, Any]:
-    """Scan an HDFC / bank statement row by row to extract Dividend and Bank/FD Interest credits."""
+def parse_bank_statement_income(file_bytes: bytes, filename: str, fy: str | None = None) -> dict[str, Any]:
+    """Scan an HDFC / bank statement row by row to extract Dividend and Bank/FD Interest credits (optional FY filter)."""
     sheets = _read_all_sheets(file_bytes, filename)
+    fy_start = fy_end = None
+    if fy and "-" in fy:
+        try:
+            y0 = int(fy.split("-")[0])
+            fy_start = pd.Timestamp(f"{y0}-04-01")
+            fy_end = pd.Timestamp(f"{y0 + 1}-03-31")
+        except ValueError:
+            fy_start = fy_end = None
     div_total = 0.0
     int_total = 0.0
     matched_rows: list[dict[str, Any]] = []
@@ -187,8 +268,8 @@ def parse_bank_statement_income(file_bytes: bytes, filename: str) -> dict[str, A
         hdr_idx = None
         for idx, row in df.head(40).iterrows():
             joined = " ".join(str(c).lower() for c in row.tolist() if pd.notna(c))
-            if any(k in joined for k in ("narration", "particulars", "description", "remarks")) and any(
-                k in joined for k in ("deposit", "credit", "cr", "amount")
+            if any(k in joined for k in ("narration", "particulars", "description", "remarks")) and (
+                any(k in joined for k in ("deposit", "credit", "amount")) or bool(re.search(r"\bcr\b", joined))
             ):
                 hdr_idx = idx
                 break
@@ -230,6 +311,10 @@ def parse_bank_statement_income(file_bytes: bytes, filename: str) -> dict[str, A
                 continue
 
             dt_str = str(r.get(date_col) or "").strip() if date_col else ""
+            if fy_start is not None and fy_end is not None and dt_str:
+                dt_ts = pd.to_datetime(dt_str, dayfirst=True, errors="coerce")
+                if pd.notna(dt_ts) and not (fy_start <= dt_ts <= fy_end):
+                    continue
             if _DIVIDEND_RE.search(narr):
                 div_total += credit
                 matched_rows.append({"date": dt_str, "category": "Dividend", "narration": narr, "amount": round(credit, 2)})
@@ -313,8 +398,10 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
                         b1_is_epf = False
                         continue
 
-                    if b1_kind == "interest" and ("provident fund" in low or "epfo" in low or "epf " in low):
-                        b1_is_epf = True
+                    if b1_kind == "interest":
+                        row_is_epf = b1_is_epf or ("provident fund" in low or "epfo" in low or "epf " in low)
+                    else:
+                        row_is_epf = False
 
                     m = _row_re.match(line)
                     if m and b1_kind and m.group(2).lower() == "active":
@@ -328,7 +415,7 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
                                 div_total += amt
                                 div_tds += tax_ded
                             elif b1_kind == "interest":
-                                if b1_is_epf:
+                                if row_is_epf:
                                     epf_int_total += amt
                                 else:
                                     int_total += amt
@@ -403,24 +490,33 @@ def parse_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -
                     continue
                 low = line.lower()
 
-                if "part-i" in low or "part i" in low or "details of tax deducted at source" in low:
-                    section = "tds"
-                    continue
-                if "part-vi" in low or "part vi" in low or "details of tax collected at source" in low:
-                    section = "tcs"
-                    continue
-                if "part-iii" in low or "part iii" in low or "details of tax paid" in low:
-                    section = "tax_paid"
-                    continue
-                if "part-iv" in low or "part iv" in low or "part-vii" in low or "part vii" in low:
+                # Match exact Form 26AS roman numerals in descending order (prevents 'part-i' matching 'part-iii')
+                if re.search(r"\bpart[\s\-]+(iv|vii|viii|ix|x)\b", low):
                     section = ""
+                    cur_is_epf = False
+                    continue
+                if re.search(r"\bpart[\s\-]+vi\b", low) or "details of tax collected at source" in low:
+                    section = "tcs"
+                    cur_is_epf = False
+                    continue
+                if re.search(r"\bpart[\s\-]+iii\b", low) or "details of tax paid" in low:
+                    section = "tax_paid"
+                    cur_is_epf = False
+                    continue
+                if re.search(r"\bpart[\s\-]+i\b", low) or "details of tax deducted at source" in low:
+                    section = "tds"
+                    cur_is_epf = False
                     continue
 
                 if section == "tds":
+                    if "name of deductor" in low or "total" in low:
+                        cur_is_epf = False
+                    elif re.match(r"^\d+\s+", line):
+                        row_is_epf = ("provident fund" in low or "epfo" in low or "epf " in low)
+                    else:
+                        row_is_epf = cur_is_epf
                     if "provident fund" in low or "epfo" in low or "epf " in low:
                         cur_is_epf = True
-                    elif "name of deductor" in low or "total" in low:
-                        cur_is_epf = False
                     m = _sec_row_re.match(line)
                     if m:
                         cur_sec_code = m.group(1).upper()
@@ -434,14 +530,19 @@ def parse_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -
                                 div_total += amt
                                 div_tds += tax_ded
                             elif cur_sec_code.startswith(("194A", "393")):
-                                if cur_is_epf:
+                                if row_is_epf:
                                     epf_int_total += amt
                                 else:
                                     int_total += amt
                                 int_tds += tax_ded
+                                cur_is_epf = False
                 elif section == "tcs":
                     m = _sec_row_re.match(line)
                     if m:
+                        code_u = m.group(1).upper()
+                        # Count only LRS TCS (206C(1G) / 394) unless line mentions LRS
+                        if "206C" in code_u and "1G" not in low and "lrs" not in low:
+                            continue
                         nums = [_to_float(x) for x in m.group(2).split() if re.match(r"^[\d,.]+$", x)]
                         if len(nums) >= 2:
                             lrs_tcs += nums[1]

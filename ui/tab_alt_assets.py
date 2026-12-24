@@ -243,6 +243,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
                             "current_value": cur_v,
                             "as_of_date": dt_v or date.today().isoformat(),
                             "notes": note_v,
+                            "extra_data": prev.get("extra_data") if isinstance(prev.get("extra_data"), dict) else {},
                         }
                     )
                 res = save_other_assets(payload, owner=selection.owner, replace_scope=True, db_path=db_path)

@@ -127,6 +127,8 @@ def _ensure_bg_future(
             _BG_TASK_ERR_TS.pop(bg_key, None)
             captured_epoch = _CACHE_EPOCH
 
+            fut_box: list[Future[dict[str, Any]] | None] = [None]
+
             def _wrapped() -> dict[str, Any]:
                 try:
                     res = fn()
@@ -144,10 +146,11 @@ def _ensure_bg_future(
                     raise
                 finally:
                     with _BG_LOCK:
-                        if _BG_INFLIGHT_FUTURES.get(bg_key) is fut:
+                        if fut_box[0] is not None and _BG_INFLIGHT_FUTURES.get(bg_key) is fut_box[0]:
                             _BG_INFLIGHT_FUTURES.pop(bg_key, None)
 
             fut = executor.submit(_wrapped)
+            fut_box[0] = fut
             _BG_INFLIGHT_FUTURES[bg_key] = fut
         return None, fut
 
@@ -265,10 +268,10 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
         # Chain cheap slices that reuse the already-cached market series (~20ms each)
         for follow_key, follow_fn in (
             (
-                ("mf", owner, DEFAULT_WARMUP_BENCHMARK, start_1y, end_iso, "ALL", db_str, version),
+                ("mf", owner, DEFAULT_WARMUP_BENCHMARK, start_1y, end_iso, "ALL", "transactions", db_str, version),
                 lambda: compare_mf_vs_benchmark(
                     owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK,
-                    start_date=start_1y, end_date=end_iso, scheme_filter="ALL", db_path=db_path,
+                    start_date=start_1y, end_date=end_iso, scheme_filter="ALL", db_path=db_path, mode="transactions",
                 ),
             ),
             (
@@ -347,128 +350,19 @@ def is_snapshot_live_ready(owner: str | None, db_path: Path, version: int) -> bo
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def cached_combined_benchmark_comparison(
+def _cached_cost_snapshot(
     owner: str | None,
-    benchmark_key: str,
-    secondary_benchmark_key: str | None,
-    start_date: str | None,
-    end_date: str | None,
-    exclude_symbols: tuple[str, ...],
-    adjust_for_splits: bool,
-    db_path_str: str,
-    version: int,
-    region: str | None = None,
-    advisory_source: str | None = None,
-    include_mf: bool = True,
-) -> dict[str, Any]:
-    _ = version
-    bg_key = (
-        "comb", owner, benchmark_key, secondary_benchmark_key, start_date, end_date,
-        exclude_symbols, adjust_for_splits, db_path_str, version, region, advisory_source, include_mf,
-    )
-    res = _run_or_join_single_flight(
-        bg_key,
-        lambda: compare_combined_portfolio_vs_benchmark(
-            owner=owner,
-            benchmark_key=benchmark_key,
-            secondary_benchmark_key=secondary_benchmark_key,
-            start_date=start_date,
-            end_date=end_date,
-            exclude_symbols=list(exclude_symbols),
-            adjust_for_splits=adjust_for_splits,
-            region=region,
-            advisory_source=advisory_source,
-            include_mf=include_mf,
-            db_path=Path(db_path_str),
-        ),
-        wait=True,
-    )
-    assert res is not None
-    return res
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def cached_benchmark_comparison(
-    owner: str | None,
-    benchmark_key: str,
-    start_date: str | None,
-    end_date: str | None,
-    exclude_symbols: tuple[str, ...],
-    adjust_for_splits: bool,
-    db_path_str: str,
-    version: int,
-    region: str | None = None,
-    advisory_source: str | None = None,
-) -> dict[str, Any]:
-    _ = version
-    bg_key = ("eq", owner, benchmark_key, start_date, end_date, exclude_symbols, adjust_for_splits, db_path_str, version, region, advisory_source)
-    res = _run_or_join_single_flight(
-        bg_key,
-        lambda: compare_portfolio_vs_benchmark(
-            owner=owner,
-            benchmark_key=benchmark_key,
-            start_date=start_date,
-            end_date=end_date,
-            exclude_symbols=list(exclude_symbols),
-            adjust_for_splits=adjust_for_splits,
-            region=region,
-            advisory_source=advisory_source,
-            db_path=Path(db_path_str),
-        ),
-        wait=True,
-    )
-    assert res is not None
-    return res
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def cached_mf_benchmark_comparison(
-    owner: str | None,
-    benchmark_key: str,
-    start_date: str | None,
-    end_date: str | None,
-    scheme_filter: str | None,
     db_path_str: str,
     version: int,
 ) -> dict[str, Any]:
     _ = version
-    bg_key = ("mf", owner, benchmark_key, start_date, end_date, scheme_filter, db_path_str, version)
-    res = _run_or_join_single_flight(
-        bg_key,
-        lambda: compare_mf_vs_benchmark(
-            owner=owner,
-            benchmark_key=benchmark_key,
-            start_date=start_date,
-            end_date=end_date,
-            scheme_filter=scheme_filter,
-            db_path=Path(db_path_str),
-        ),
-        wait=True,
+    return get_portfolio_snapshot(
+        owner=owner,
+        include_mf=True,
+        db_path=Path(db_path_str),
+        include_xirr=False,
+        live_prices=False,
     )
-    assert res is not None
-    return res
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def cached_mf_peer_comparison(
-    owner: str | None,
-    window: str,
-    db_path_str: str,
-    version: int,
-) -> dict[str, Any]:
-    _ = version
-    bg_key = ("mf_peer", owner, window, db_path_str, version)
-    res = _run_or_join_single_flight(
-        bg_key,
-        lambda: build_mf_peer_comparison(
-            owner=owner,
-            window=window,
-            db_path=Path(db_path_str),
-        ),
-        wait=True,
-    )
-    assert res is not None
-    return res
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -501,10 +395,10 @@ def _enrich_raw_snapshot(
         version=version,
     )
 
-    eq_extra_map: dict[tuple[Any, str], dict[str, Any]] = {}
-    eq_meta_map: dict[tuple[Any, str], dict[str, Any]] = {}
+    eq_extra_map: dict[tuple[Any, str, str], dict[str, Any]] = {}
+    eq_meta_map: dict[tuple[Any, str, str], dict[str, Any]] = {}
     for r in eq_db_rows:
-        key = (r.get("account_id"), str(r.get("symbol", "")).strip().upper())
+        key = (r.get("account_id"), str(r.get("symbol", "")).strip().upper(), str(r.get("asset_type", "EQUITY")).strip().upper())
         eq_extra_map[key] = r.get("extra_data") if isinstance(r.get("extra_data"), dict) else {}
         eq_meta_map[key] = {
             "broker": r.get("broker", ""),
@@ -532,13 +426,14 @@ def _enrich_raw_snapshot(
             "region": r.get("region", "India"),
             "advisory_source": r.get("advisory_source", "Self"),
             "advisory_notes": r.get("advisory_notes", ""),
+            "tax_category": r.get("tax_category", ""),
         }
 
     eq_out: list[dict[str, Any]] = []
     for item in raw_snap.get("equity_holdings", []):
         if account_id is not None and item.get("account_id") != account_id:
             continue
-        key = (item.get("account_id"), str(item.get("symbol", "")).strip().upper())
+        key = (item.get("account_id"), str(item.get("symbol", "")).strip().upper(), str(item.get("asset_type", "EQUITY")).strip().upper())
         enriched = dict(item)
         enriched["extra_data"] = dict(eq_extra_map.get(key, {}))
         enriched.update(eq_meta_map.get(key, {}))
@@ -655,14 +550,11 @@ def get_enriched_snapshot_progressive(
     if is_ready:
         return get_enriched_snapshot(owner, account_id, db_path), False
     if is_backed_off:
-        fast_raw = get_portfolio_snapshot(
-            owner=owner,
-            include_mf=True,
-            db_path=db_path,
-            include_xirr=False,
-            live_prices=False,
-        )
-        return _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version), False
+        fast_raw = _cached_cost_snapshot(owner=owner, db_path_str=str(db_path), version=version)
+        enriched = _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version)
+        enriched["is_fallback"] = True
+        enriched["fallback_reason"] = str(last_err or "Live price fetch failed")
+        return enriched, False
 
     _run_or_join_single_flight(
         snap_key,
@@ -676,13 +568,7 @@ def get_enriched_snapshot_progressive(
         wait=False,
         executor_override=_SNAP_EXECUTOR,
     )
-    fast_raw = get_portfolio_snapshot(
-        owner=owner,
-        include_mf=True,
-        db_path=db_path,
-        include_xirr=False,
-        live_prices=False,
-    )
+    fast_raw = _cached_cost_snapshot(owner=owner, db_path_str=str(db_path), version=version)
     return _enrich_raw_snapshot(fast_raw, owner, account_id, db_path, version), True
 
 

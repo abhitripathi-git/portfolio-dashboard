@@ -194,6 +194,7 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
             CREATE TABLE IF NOT EXISTS cap_allocations (
                 asset_key TEXT PRIMARY KEY,
                 asset_class TEXT NOT NULL DEFAULT 'EQUITY',
+                tax_category TEXT NOT NULL DEFAULT '',
                 large_pct REAL NOT NULL DEFAULT 0.0,
                 mid_pct REAL NOT NULL DEFAULT 0.0,
                 small_pct REAL NOT NULL DEFAULT 0.0,
@@ -270,6 +271,12 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
         if "import_log_id" not in tx_cols:
             conn.execute("ALTER TABLE transactions ADD COLUMN import_log_id INTEGER")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_import_log_id ON transactions(import_log_id)")
+        mf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mf_holdings)").fetchall()}
+        if "tax_category" not in mf_cols:
+            conn.execute("ALTER TABLE mf_holdings ADD COLUMN tax_category TEXT NOT NULL DEFAULT ''")
+        cap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cap_allocations)").fetchall()}
+        if "tax_category" not in cap_cols:
+            conn.execute("ALTER TABLE cap_allocations ADD COLUMN tax_category TEXT NOT NULL DEFAULT ''")
         if seed_default_owners:
             now = _utc_now()
             for owner in DEFAULT_OWNERS:
@@ -522,10 +529,19 @@ def preview_transaction_dedup(
             ).fetchall()
         }
     seen: set[str] = set(existing_hashes)
+    batch_occ: dict[str, int] = {}
     new_rows: list[dict[str, Any]] = []
     dup_rows: list[dict[str, Any]] = []
     for tx in transactions:
-        h = tx.get("dedup_hash") or compute_tx_dedup_hash(tx, account_id)
+        if tx.get("dedup_hash"):
+            h = str(tx["dedup_hash"])
+        else:
+            base_hash = compute_tx_dedup_hash(tx, account_id)
+            occ = batch_occ.get(base_hash, 0)
+            batch_occ[base_hash] = occ + 1
+            extra = tx.get("extra_data") if isinstance(tx.get("extra_data"), dict) else {}
+            has_ref = bool(tx.get("trade_id") or tx.get("order_id") or extra.get("trade_id") or extra.get("order_id"))
+            h = base_hash if (has_ref or occ == 0) else compute_tx_dedup_hash(tx, account_id, occurrence_idx=occ)
         if h in seen:
             dup_rows.append(tx)
         else:
@@ -652,7 +668,7 @@ def _upsert_equity_table(
                     region = CASE WHEN excluded.region != '' THEN excluded.region ELSE {table}.region END,
                     advisory_source = CASE WHEN excluded.advisory_source != '' THEN excluded.advisory_source ELSE {table}.advisory_source END,
                     advisory_notes = CASE WHEN excluded.advisory_notes != '' THEN excluded.advisory_notes ELSE {table}.advisory_notes END,
-                    extra_data = excluded.extra_data,
+                    extra_data = CASE WHEN excluded.extra_data != '{{}}' AND excluded.extra_data != '' THEN excluded.extra_data ELSE {table}.extra_data END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -814,6 +830,7 @@ def query_transactions(
     start_date: str | None = None,
     end_date: str | None = None,
     symbol: str | None = None,
+    asset_type: str | None = None,
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch transactions joined with account owner/broker metadata."""
@@ -836,6 +853,9 @@ def query_transactions(
         if symbol:
             clauses.append("UPPER(t.symbol) = UPPER(?)")
             params.append(symbol.strip())
+        if asset_type:
+            clauses.append("UPPER(COALESCE(t.asset_type, 'EQUITY')) = UPPER(?)")
+            params.append(asset_type.strip())
 
         sql = f"""
             SELECT t.*, a.owner, a.broker, a.account_name
@@ -1378,13 +1398,15 @@ def upsert_cap_allocations(rows: list[dict[str, Any]], db_path: Path | str | Non
             key = str(r.get("asset_key") or "").strip().upper()
             if not key:
                 continue
+            tax_cat = str(r.get("tax_category") or "").strip()
             conn.execute(
                 """
                 INSERT INTO cap_allocations (
-                    asset_key, asset_class, large_pct, mid_pct, small_pct, other_pct, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    asset_key, asset_class, tax_category, large_pct, mid_pct, small_pct, other_pct, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(asset_key) DO UPDATE SET
                     asset_class = excluded.asset_class,
+                    tax_category = CASE WHEN excluded.tax_category != '' THEN excluded.tax_category ELSE cap_allocations.tax_category END,
                     large_pct = excluded.large_pct,
                     mid_pct = excluded.mid_pct,
                     small_pct = excluded.small_pct,
@@ -1394,6 +1416,7 @@ def upsert_cap_allocations(rows: list[dict[str, Any]], db_path: Path | str | Non
                 (
                     key,
                     str(r.get("asset_class") or "EQUITY").strip().upper(),
+                    tax_cat,
                     round(float(r.get("large_pct") or 0.0), 2),
                     round(float(r.get("mid_pct") or 0.0), 2),
                     round(float(r.get("small_pct") or 0.0), 2),
@@ -1401,6 +1424,11 @@ def upsert_cap_allocations(rows: list[dict[str, Any]], db_path: Path | str | Non
                     now,
                 ),
             )
+            if tax_cat and str(r.get("asset_class") or "").strip().upper() == "MF":
+                conn.execute(
+                    "UPDATE mf_holdings SET tax_category = ? WHERE UPPER(scheme_name) = ?",
+                    (tax_cat, key),
+                )
             saved += 1
         conn.commit()
     return saved

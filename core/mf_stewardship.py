@@ -30,7 +30,6 @@ from config import DB_PATH
 from core.db import (
     get_latest_mf_source_snapshots,
     get_mf_theses,
-    save_mf_source_snapshot,
     save_mf_source_snapshots_batch,
 )
 from core.market_data import (

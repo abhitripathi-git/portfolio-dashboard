@@ -144,19 +144,6 @@ def build_breakdown_card_html(
     )
 
 
-def render_breakdown_card(
-    title: str,
-    rows: Sequence[dict[str, Any]],
-    subtitle: str = "",
-    bar_color: str = "#3B6FD8",
-) -> None:
-    """Render a standalone breakdown card."""
-    st.markdown(
-        build_breakdown_card_html(title=title, rows=rows, subtitle=subtitle, bar_color=bar_color),
-        unsafe_allow_html=True,
-    )
-
-
 def render_card_row(left_html: str, right_html: str) -> None:
     """Render two cards inside one shared CSS Grid so heights & 50/50 center seam stay pixel-exact."""
     st.markdown(f'<div class="card-row-2">{left_html}{right_html}</div>', unsafe_allow_html=True)

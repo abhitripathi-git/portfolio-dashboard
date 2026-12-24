@@ -451,8 +451,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
     seg_res: dict[str, Any] | None = None
     seg_running = False
     if overlay_overall and scope_code != "OVERALL":
+        # Reuse warmed NIFTY_50 secondary key so toggling overlay hits cache instead of recomputing
+        seg_sec_key = "NIFTY_50" if bench_key != "NIFTY_50" else None
         seg_bg_key = (
-            "comb", selection.owner, bench_key, None, start_iso, end_iso,
+            "comb", selection.owner, bench_key, seg_sec_key, start_iso, end_iso,
             excl_tuple, adjust_splits, str(db_path), version, None, None, True,
         )
         seg_res, seg_err, seg_running = request_or_peek_bg_task(
@@ -460,7 +462,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             lambda: compare_combined_portfolio_vs_benchmark(
                 owner=selection.owner,
                 benchmark_key=bench_key,
-                secondary_benchmark_key=None,
+                secondary_benchmark_key=seg_sec_key,
                 start_date=start_iso,
                 end_date=end_iso,
                 exclude_symbols=list(excl_tuple),
@@ -566,7 +568,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 mf_sub_xirr = f"Simple: {format_pct(mf_sum.get('portfolio_simple_return_pct'))} (switched)"
             mf_end_sub = f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
             if mf_sum.get("total_gain_inr") is not None:
-                mf_end_sub = f"Gain: {format_inr(mf_sum.get('total_gain_inr'))} · Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
+                mf_end_sub = f"Gain: {format_inr(mf_sum.get('total_gain_inr'), signed=True)} · Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
 
             render_kpi_grid(
                 [
@@ -723,15 +725,27 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 board_lookup = {str(r.get("name", "")): r for r in peer_board}
                 for tr in peer_traces:
                     tname = str(tr.get("name", ""))
-                    end_ret = float(tr["returns"][-1]) if tr.get("returns") else None
-                    if end_ret is None:
+                    raw_end_ret = float(tr["returns"][-1]) if tr.get("returns") else None
+                    if raw_end_ret is None:
                         continue
+                    # Annualize 3Y cumulative returns to CAGR so bars match cat_median_3y_pct (annualized)
+                    is_partial = " (since " in tname
+                    if peer_win == "3Y" and tr.get("dates") and len(tr["dates"]) >= 2 and raw_end_ret > -99.9:
+                        try:
+                            d0 = pd.to_datetime(tr["dates"][0])
+                            d1 = pd.to_datetime(tr["dates"][-1])
+                            yrs = max((d1 - d0).days / 365.25, 1.0 / 12.0)
+                            end_ret = (((1.0 + raw_end_ret / 100.0) ** (1.0 / yrs)) - 1.0) * 100.0 if yrs >= 1.0 else raw_end_ret
+                        except Exception:
+                            end_ret = raw_end_ret
+                    else:
+                        end_ret = raw_end_ret
                     if tr.get("is_benchmark"):
                         bench_vals[tname] = end_ret
                     else:
                         base_name = tname.split(" (since ")[0]
                         b_row = board_lookup.get(base_name, {})
-                        cat_med = b_row.get("cat_median_1y_pct") if peer_win == "1Y" else (b_row.get("cat_median_3y_pct") if peer_win == "3Y" else None)
+                        cat_med = b_row.get("cat_median_1y_pct") if peer_win == "1Y" else (b_row.get("cat_median_3y_pct") if (peer_win == "3Y" and not is_partial) else None)
                         bar_rows.append({"name": tname, "ret": end_ret, "cat_med": cat_med})
 
                 bar_rows.sort(key=lambda r: r["ret"])
@@ -798,7 +812,12 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         margin=dict(t=46, b=40, l=16, r=24),
                         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
                     )
-                    fig_bar.update_xaxes(title_text=f"{peer_win} Return (%)", range=[x_min, x_max], zeroline=True, zerolinecolor="#CBD5E1")
+                    fig_bar.update_xaxes(
+                        title_text=f"{peer_win} {'CAGR' if peer_win == '3Y' else 'Return'} (%)",
+                        range=[x_min, x_max],
+                        zeroline=True,
+                        zerolinecolor="#CBD5E1",
+                    )
                     st.plotly_chart(fig_bar, width="stretch")
 
             elif peer_traces:
@@ -811,6 +830,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     default=default_picks,
                     key="mf_peer_line_picks",
                 )
+                if not picked:
+                    st.info("Select at least one fund or benchmark index above to plot.")
+                    return False
                 fig_peer = go.Figure()
                 bench_styles = {
                     "Nifty 50": ("#475569", "dash"),
@@ -821,7 +843,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 mf_idx = 0
                 for tr in peer_traces:
                     tname = str(tr.get("name", ""))
-                    if picked and tname not in picked:
+                    if tname not in picked:
                         continue
                     is_b = bool(tr.get("is_benchmark"))
                     if is_b:

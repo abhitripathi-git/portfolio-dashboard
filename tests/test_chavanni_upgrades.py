@@ -211,7 +211,8 @@ def test_tax_harvesting_sgb_and_tax_pack_export(tmp_path: Path) -> None:
     assert len(plan["recommended_ltcg_harvest"]) == 1
     assert plan["total_unrealized_stcl"] == -5000.0
     assert len(plan["sgb_lots"]) == 1
-    assert plan["sgb_lots"][0]["est_tax_impact"] == 0.0
+    # Finance Act 2026: SGB is taxable unless original RBI subscriber held to full 8-year maturity
+    assert plan["sgb_lots"][0]["est_tax_impact"] == 2500.0
 
     profile = default_tax_profile("Abhishek", "2026-27")
     profile["ltcg_equity"] = 25000.0
@@ -315,18 +316,24 @@ def test_harvesting_seeds_holding_baselines(tmp_path: Path) -> None:
     acct = get_or_create_account("Abhishek", "5paisa", db_path=db_path)
     upsert_holding_baselines(
         acct["id"],
-        [{"symbol": "MON100", "asset_type": "ETF", "quantity": 100, "avg_price": 100.0, "invested_value": 10000.0, "as_of_date": "2024-01-01"}],
+        [
+            {"symbol": "MON100", "asset_type": "ETF", "quantity": 100, "avg_price": 100.0, "invested_value": 10000.0, "as_of_date": "2024-01-01"},
+            {"symbol": "NIFTYBEES", "asset_type": "ETF", "quantity": 100, "avg_price": 200.0, "invested_value": 20000.0, "as_of_date": "2024-01-01"},
+        ],
         db_path=db_path,
     )
     plan = compute_tax_harvesting_plan(
         owner="Abhishek",
-        live_prices={"MON100": 180.0},
+        live_prices={"MON100": 180.0, "NIFTYBEES": 280.0},
         realized_ltcg=0.0,
         as_of_date=date(2026, 12, 23),
         db_path=db_path,
     )
     assert plan["total_harvestable_ltcg"] == pytest.approx(8000.0)
+    assert plan["ltcg_candidates"][0]["symbol"] == "NIFTYBEES"
     assert plan["ltcg_candidates"][0]["source"] == "baseline"
+    assert len(plan["excluded_foreign_lots"]) == 1
+    assert plan["excluded_foreign_lots"][0]["symbol"] == "MON100"
 
 
 def test_sync_meta_revision_and_sha256_no_false_conflict(tmp_path: Path) -> None:

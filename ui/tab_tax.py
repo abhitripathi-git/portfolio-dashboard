@@ -9,7 +9,8 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core.db import get_tax_profile, upsert_tax_profile
+from config import DEFAULT_OWNERS
+from core.db import get_tax_profile, list_accounts, upsert_tax_profile
 from core.tax import (
     build_tax_pack_export,
     compute_non_5paisa_realized_cg,
@@ -46,11 +47,18 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     )
 
     c_own, c_fy, c_info = st.columns([1.2, 1.0, 2.8], vertical_alignment="bottom")
-    default_owner_idx = 1 if (selection.owner or "").lower() == "tanu" else 0
+    db_path = selection.db_path
+    owner_opts = sorted({str(a.get("owner") or "").strip() for a in list_accounts(db_path=db_path) if a.get("owner")} | set(DEFAULT_OWNERS))
+    default_owner_idx = 0
+    if selection.owner:
+        for i, o in enumerate(owner_opts):
+            if o.lower() == selection.owner.lower():
+                default_owner_idx = i
+                break
     with c_own:
         tax_owner = st.selectbox(
             "Taxpayer (Individual)",
-            options=["Abhishek", "Tanu"],
+            options=owner_opts,
             index=default_owner_idx,
             key="tax_owner_select",
         )
@@ -62,7 +70,6 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             key="tax_fy_select",
         )
 
-    db_path = selection.db_path
     profile = _load_or_init(tax_owner, tax_fy, db_path)
     non_5p = compute_non_5paisa_realized_cg(tax_owner, tax_fy, db_path=db_path)
     with c_info:
@@ -171,6 +178,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     st.warning(f"Heads up: file looks like FY `{det_fy}` while `{tax_fy}` is selected — verify before relying on numbers.")
                 profile["stcg_equity"] = round(parsed["stcg_equity"] + non_5p["stcg"], 2)
                 profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
+                profile["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
+                profile["mf_ltcg"] = round(float(parsed.get("mf_ltcg") or 0.0), 2)
                 profile["fno_pnl"] = parsed["fno_pnl"]
                 profile["commodity_pnl"] = parsed["commodity_pnl"]
                 profile["intraday_pnl"] = parsed["intraday_pnl"]
@@ -215,7 +224,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 key=f"tax_bk_up_{tax_owner}_{tax_fy}",
             )
             if bk_file is not None:
-                scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name)
+                scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name, fy=tax_fy)
                 st.info(
                     f"Scanned **{scan['scanned_rows']}** rows → "
                     f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
@@ -226,7 +235,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}", width="stretch"):
                     if scan["dividend_total"] > 0.0:
                         merge_dividend_income(profile, scan["dividend_total"], source="bank")
-                    profile["bank_interest"] = scan["interest_total"]
+                    if scan["interest_total"] > 0.0:
+                        profile["bank_interest"] = scan["interest_total"]
                     profile["last_bank_file"] = bk_file.name
                     upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                     st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
@@ -266,24 +276,25 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     merge_dividend_income(profile, float(ais_prev["dividend_income"]), source=pdf_src)
                 for key in ("tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
                     val = float(ais_prev.get(key) or 0.0)
-                    if val > 0.0:
+                    if val > float(profile.get(key) or 0.0):
                         profile[key] = val
                 ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
                 if ais_adv > float(profile.get("advance_tax_paid") or 0.0):
                     profile["advance_tax_paid"] = ais_adv
                 existing_ch = list(profile.get("advance_tax_challans") or [])
+                has_lump_prior = any("PRIOR" in str(c.get("ref") or "").upper() for c in existing_ch)
+                if has_lump_prior and ais_prev.get("advance_tax_challans"):
+                    st.warning("Note: profile contains a lump-sum PRIOR challan; review challans below to ensure no double-counting.")
                 seen_ch = {(str(c.get("date", "")), str(c.get("ref", "")), round(float(c.get("amount") or 0.0))) for c in existing_ch}
                 for ch in ais_prev.get("advance_tax_challans") or []:
                     sig = (str(ch.get("date", "")), str(ch.get("ref", "")), round(float(ch.get("amount") or 0.0)))
                     if sig not in seen_ch and float(ch.get("amount") or 0.0) > 0:
-                        existing_ch.append(ch)
-                        seen_ch.add(sig)
+                        if not (has_lump_prior and str(ch.get("date", ""))[:10] <= f"{tax_fy.split('-')[0]}-09-30"):
+                            existing_ch.append(ch)
+                            seen_ch.add(sig)
                 if existing_ch:
                     profile["advance_tax_challans"] = existing_ch
-                    profile["advance_tax_paid"] = max(
-                        sum(float(c.get("amount") or 0.0) for c in existing_ch),
-                        float(profile.get("advance_tax_paid") or 0.0),
-                    )
+                    profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in existing_ch)
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                 st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
                 st.success(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} values to DB.")
@@ -433,8 +444,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             st.markdown("**Salary & Capital Gains**")
             gross_salary = st.number_input("Gross Annual Salary (₹)", min_value=0.0, value=float(profile["gross_salary"]), step=50000.0)
             employer_nps = st.number_input("Employer NPS 80CCD(2) (₹)", min_value=0.0, value=float(profile["employer_nps"]), step=10000.0)
-            stcg_equity = st.number_input("STCG Listed Equity/MF @ 20% (₹)", value=float(profile["stcg_equity"]), step=25000.0)
-            ltcg_equity = st.number_input("Gross LTCG Listed Equity/MF @ 12.5% (before ₹1.25L exemption, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
+            stcg_equity = st.number_input("STCG Listed Equity @ 20% (auto-clubbed w/ equity MF, ₹)", value=float(profile["stcg_equity"]), step=25000.0)
+            ltcg_equity = st.number_input("Gross LTCG Listed Equity @ 12.5% (before ₹1.25L, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
+            mc1, mc2 = st.columns(2)
+            mf_stcg = mc1.number_input("Equity-Oriented MF STCG (₹)", value=float(profile.get("mf_stcg") or 0.0), step=10000.0)
+            mf_ltcg = mc2.number_input("Equity-Oriented MF LTCG (₹)", value=float(profile.get("mf_ltcg") or 0.0), step=10000.0)
 
         with col_b:
             st.markdown("**F&O, Commodity, Dividends & Interest**")
@@ -466,13 +480,15 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 standard_deduction = st.number_input("Standard Deduction (₹)", min_value=0.0, value=float(profile["standard_deduction"]), step=5000.0)
                 assume_sal = st.checkbox("Assume company deducts 100% tax on Salary", value=bool(profile["assume_salary_tds_full"]))
                 manual_sal_tds = st.number_input("Manual Salary TDS (if unchecked, ₹)", min_value=0.0, value=float(profile["manual_salary_tds"]), step=10000.0)
-                other_cg_slab = st.number_input("Other / Debt / Slab CG (₹)", value=float(profile["other_cg_slab"]), step=10000.0)
+                other_cg_slab = st.number_input("Other / Debt MF / Slab CG (Sec 50AA, ₹)", value=float(profile["other_cg_slab"]), step=10000.0)
+                ltcg_112_other = st.number_input("LTCG Sec 112 (Foreign/Unlisted, no ₹1.25L, ₹)", value=float(profile.get("ltcg_112_other") or 0.0), step=10000.0)
                 intraday_pnl = st.number_input("Intraday Speculative P&L (₹)", value=float(profile["intraday_pnl"]), step=10000.0)
                 other_income = st.number_input("Other Slab Income (₹)", min_value=0.0, value=float(profile["other_income"]), step=5000.0)
             with adv_b:
                 cf_stcl = st.number_input("Prior-Year Carry-Forward STCL (₹)", min_value=0.0, value=float(profile["cf_stcl"]), step=10000.0)
                 cf_ltcl = st.number_input("Prior-Year Carry-Forward LTCL (₹)", min_value=0.0, value=float(profile["cf_ltcl"]), step=10000.0)
-                cf_fno_loss = st.number_input("Prior-Year Carry-Forward F&O Loss (₹)", min_value=0.0, value=float(profile["cf_fno_loss"]), step=10000.0)
+                cf_fno_loss = st.number_input("Prior-Year Carry-Forward F&O Loss (Sec 72, ₹)", min_value=0.0, value=float(profile["cf_fno_loss"]), step=10000.0)
+                cf_spec_loss = st.number_input("Prior-Year Carry-Forward Intraday Loss (₹)", min_value=0.0, value=float(profile.get("cf_spec_loss") or 0.0), step=10000.0)
                 tds_other = st.number_input("Other TDS (₹)", min_value=0.0, value=float(profile["tds_other"]), step=2000.0)
                 meru_enabled = st.checkbox("Apply Meru Capital 30% tentative fee on uninvoiced profit", value=bool(profile["meru_enabled"]))
                 meru_fee_pct = st.number_input("Meru Fee %", min_value=0.0, max_value=100.0, value=float(profile["meru_fee_pct"]), step=1.0)
@@ -480,6 +496,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
         submitted = st.form_submit_button("Save Tax Profile & Recalculate", type="primary")
         if submitted:
+            div_changed = abs(float(dividend_income) - float(profile.get("dividend_income") or 0.0)) > 0.01
             profile.update(
                 {
                     "gross_salary": float(gross_salary),
@@ -489,9 +506,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     "manual_salary_tds": float(manual_sal_tds),
                     "stcg_equity": float(stcg_equity),
                     "ltcg_equity": float(ltcg_equity),
+                    "mf_stcg": float(mf_stcg),
+                    "mf_ltcg": float(mf_ltcg),
+                    "ltcg_112_other": float(ltcg_112_other),
                     "other_cg_slab": float(other_cg_slab),
                     "cf_stcl": float(cf_stcl),
                     "cf_ltcl": float(cf_ltcl),
+                    "cf_spec_loss": float(cf_spec_loss),
                     "fno_pnl": float(fno_pnl),
                     "commodity_pnl": float(commodity_pnl),
                     "fno_comm_charges": float(fno_comm_charges),
@@ -511,6 +532,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     "advance_tax_paid": float(advance_tax_paid),
                 }
             )
+            if div_changed:
+                profile["dividend_source"] = "manual"
+                by_src = dict(profile.get("dividend_by_source") or {})
+                by_src["manual"] = round(float(dividend_income), 2)
+                profile["dividend_by_source"] = by_src
             upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
             st.success(f"Saved tax profile for {tax_owner} (FY {tax_fy}).")
             st.rerun()

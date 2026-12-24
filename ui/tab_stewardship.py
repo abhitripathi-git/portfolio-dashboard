@@ -92,7 +92,8 @@ def render_stewardship_tab(
 
     _render_thesis_baseline_editor(preview_active, selection.db_path)
 
-    packet_key = f"steward_packet::{selection.owner_label}::{mode_key}::excl_{int(bool(exclude_noise))}"
+    data_ver = get_data_version(selection.db_path)
+    packet_key = f"steward_packet::{selection.owner_label}::{selection.account_id}::{mode_key}::excl_{int(bool(exclude_noise))}::v{data_ver}"
     packet = st.session_state.get(packet_key)
     # Instant zero-spinner build from saved monthly factsheets on Pulse mode when tab opens
     if build_clicked or (packet is None and mode_key == "pulse"):
@@ -126,7 +127,7 @@ def render_stewardship_tab(
             <div class="ui-card" style="border-style:dashed;padding:24px;margin-top:10px;text-align:center;">
               <div style="font-weight:650;font-size:1.02rem;margin-bottom:6px;">One-Click Prompt for ChatGPT / Claude / Gemini</div>
               <div class="ui-card-sub" style="font-size:0.88rem;max-width:700px;margin:0 auto;line-height:1.55;">
-                Click <strong>Build Prompt Packet</strong> above (~1.5s). It pulls fresh live disclosures, computes
+                Click <strong>Refresh Disclosures</strong> or <strong>Rebuild Pulse</strong> above (~1.5s). It pulls fresh live disclosures, computes
                 your point-in-time look-through and diffs, and gives you a 1-click copy block engineered for
                 frontier models with live web search.
               </div>
@@ -191,6 +192,9 @@ def _render_thesis_baseline_editor(active_funds: list[dict[str, Any]], db_path: 
                     only_if_unapproved=False,
                     db_path=db_path,
                 )
+                for k in list(st.session_state.keys()):
+                    if str(k).startswith("steward_packet::"):
+                        st.session_state.pop(k, None)
                 st.success(f"Saved thesis for {sel_scheme} ({'Approved' if approve_btn else 'Proposed'}).")
                 st.rerun()
 

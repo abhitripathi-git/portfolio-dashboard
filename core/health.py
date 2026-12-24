@@ -27,6 +27,8 @@ def _check_item(name: str, severity: str, message: str, items: list[str] | None 
 
 
 def _find_latest_backup_mtime(backup_dir: Path | None = None) -> tuple[Path | None, float | None]:
+    from core.server_control import find_google_drive_backup_dir
+
     candidates: list[Path] = []
     if backup_dir is not None:
         for fn in ("portfolio.db.enc", "portfolio.db"):
@@ -34,15 +36,12 @@ def _find_latest_backup_mtime(backup_dir: Path | None = None) -> tuple[Path | No
             if p.exists():
                 candidates.append(p)
     else:
-        cloud_root = Path.home() / "Library" / "CloudStorage"
-        if cloud_root.exists():
-            for entry in sorted(cloud_root.iterdir()):
-                if entry.is_dir() and entry.name.startswith("GoogleDrive"):
-                    bdir = (entry / "My Drive" if (entry / "My Drive").exists() else entry) / "Portfolio-Dashboard-Backup"
-                    for fn in ("portfolio.db.enc", "portfolio.db"):
-                        p = bdir / fn
-                        if p.exists():
-                            candidates.append(p)
+        drive_dir = find_google_drive_backup_dir()
+        if drive_dir is not None:
+            for fn in ("portfolio.db.enc", "portfolio.db"):
+                p = drive_dir / fn
+                if p.exists():
+                    candidates.append(p)
         local_dir = BASE_DIR / "backups"
         for fn in ("portfolio.db.enc", "portfolio.db"):
             p = local_dir / fn
@@ -115,12 +114,17 @@ def run_data_health_checks(
     else:
         checks.append(_check_item("Yahoo Symbol Aliases", "ok", "All held symbols have saved Yahoo aliases (or manual LTP)."))
 
-    # 3. Missing AMFI codes on mutual funds (excluding foreign/manual NAV funds)
+    # 3. Missing AMFI codes on mutual funds (excluding foreign/manual LTP/NAV funds)
     missing_amfi: list[str] = []
     for mf in mf_holdings:
         extra = mf.get("extra_data") if isinstance(mf.get("extra_data"), dict) else {}
         region = str(mf.get("region") or "India").lower()
-        if region == "foreign" or extra.get("manual_nav") is not None or str(extra.get("cost_currency") or "").upper() == "USD":
+        if (
+            region == "foreign"
+            or extra.get("manual_ltp") is not None
+            or extra.get("manual_nav") is not None
+            or str(extra.get("cost_currency") or "").upper() == "USD"
+        ):
             continue
         if not str(mf.get("amfi_code") or "").strip():
             missing_amfi.append(str(mf.get("scheme_name") or "Unknown MF")[:50])

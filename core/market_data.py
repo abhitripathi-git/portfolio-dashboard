@@ -625,21 +625,41 @@ def fetch_latest_prices(
         return results
 
     sym_to_yahoo: dict[str, str] = {}
-    if len(uncached) > 1:
-        pool = ThreadPoolExecutor(max_workers=min(6, len(uncached)))
+    # Bulk-load symbol_aliases once per batch instead of opening N SQLite connections (fixes N+1)
+    prefetched_aliases: dict[str, dict[str, Any]] = {}
+    if _db_exists(db_path):
+        try:
+            prefetched_aliases = get_symbol_aliases(db_path=db_path)
+        except Exception:
+            prefetched_aliases = {}
+    still_unresolved: list[str] = []
+    for sym in uncached:
+        raw_u = str(sym).strip().upper()
+        a_row = prefetched_aliases.get(raw_u)
+        if a_row and a_row.get("yahoo_symbol"):
+            resolved = str(a_row["yahoo_symbol"]).strip()
+            sym_to_yahoo[sym] = resolved
+            _CACHE.set(("sym_resolve", raw_u, "", str(db_path or "")), resolved)
+        else:
+            still_unresolved.append(sym)
+    if len(still_unresolved) > 1:
+        import time as _time
+
+        deadline = _time.monotonic() + 12.0
+        pool = ThreadPoolExecutor(max_workers=min(6, len(still_unresolved)))
         timed_out = False
         try:
-            futs = {sym: pool.submit(resolve_yahoo_symbol, sym, "", db_path) for sym in uncached}
+            futs = {sym: pool.submit(resolve_yahoo_symbol, sym, "", db_path) for sym in still_unresolved}
             for sym, fut in futs.items():
                 try:
-                    sym_to_yahoo[sym] = fut.result(timeout=12)
+                    sym_to_yahoo[sym] = fut.result(timeout=max(0.1, deadline - _time.monotonic()))
                 except Exception:
                     timed_out = True
                     sym_to_yahoo[sym] = f"{sym}.NS"
         finally:
             pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
     else:
-        for sym in uncached:
+        for sym in still_unresolved:
             sym_to_yahoo[sym] = resolve_yahoo_symbol(sym, db_path=db_path)
 
     unique_yahoo = sorted(set(sym_to_yahoo.values()))
@@ -798,12 +818,11 @@ def fetch_historical_prices(
                 if end_iso:
                     s = s.loc[: pd.Timestamp(end_iso)]
                 series_map[sym] = s
-            if batch_ok or not s.empty:
                 prev_hit, prev_span = _CACHE.get(("hist_sym_span", sym, db_str))
                 if not prev_hit or not isinstance(prev_span, tuple) or start_iso <= prev_span[0]:
                     _CACHE.set(("hist_sym_span", sym, db_str), (start_iso, end_iso_eff, s.copy()))
-            elif s.empty:
-                # Brief negative cache (60s) to avoid immediately re-fetching dead tickers
+            else:
+                # Brief negative cache (60s) on empty result so dead/partial tickers recover promptly
                 _CACHE.set(("hist_sym_span", sym, db_str), (start_iso, end_iso_eff, pd.Series(dtype=float)), ttl_seconds=60)
 
     if not series_map:
@@ -959,13 +978,14 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
     if code and not code.isdigit():
         return None
 
-    cache_key = ("mf_nav", code, name.lower())
+    # Key by AMFI code alone when present so slightly different scheme names share one cached fetch
+    cache_key = ("mf_nav", code) if code else ("mf_nav_name", name.lower())
     hit, cached = _CACHE.get(cache_key)
     if hit:
         return dict(cached) if cached is not None else None
 
-    # Fast path: 200-byte JSON from mfapi.in/latest via pooled HTTP session
-    if code and _get_mftool() is not None:
+    # Fast path: 200-byte JSON from mfapi.in/latest directly (no eager Mftool() init!)
+    if code:
         try:
             resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}/latest", timeout=8)
             if resp.status_code == 200:
@@ -1151,20 +1171,6 @@ def fetch_stock_splits(
         return pd.Series(dtype=float)
 
 
-SEBI_LARGE_CAP_CUTOFF_CR = 106_346.0  # AMFI Rank 100 cutoff (~₹1,06,346 Cr)
-SEBI_MID_CAP_CUTOFF_CR = 33_664.0     # AMFI Rank 250 cutoff (~₹33,664 Cr)
-
-
-def _classify_sebi_cap_cr(mcap_cr: float | None) -> str:
-    if mcap_cr is None or mcap_cr <= 0:
-        return "other"
-    if mcap_cr >= SEBI_LARGE_CAP_CUTOFF_CR:
-        return "large"
-    if mcap_cr >= SEBI_MID_CAP_CUTOFF_CR:
-        return "mid"
-    return "small"
-
-
 def _strip_futures_company_name(raw_name: str) -> str:
     txt = re.sub(r"\s+(Futures?|Fut|Index|ID)\s*$", "", str(raw_name or "").strip(), flags=re.I)
     txt = re.sub(r"\s+(Ltd\.?|Limited)\s*$", "", txt, flags=re.I).strip()
@@ -1293,23 +1299,31 @@ def fetch_real_cap_allocations(
                 logger.debug("Groww scheme lookup failed for %s: %s", sname, exc)
         return ukey, []
 
-    # Run the single bulk top-300 market cap call AND all MF disclosure fetches concurrently (~0.5-1s total)
+    # Run the single bulk top-300 market cap call AND all MF disclosure fetches concurrently with one shared deadline
+    import time as _time
+
     universe: dict[str, Any] = {}
     mf_disclosures: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=9) as pool:
+    deadline = _time.monotonic() + 14.0
+    pool = ThreadPoolExecutor(max_workers=9)
+    timed_out = False
+    try:
         uni_fut = pool.submit(_fetch_bulk_nse_cap_universe, sess, headers)
         mf_futs = {ukey: pool.submit(_fetch_mf_disclosure, ukey, meta) for ukey, meta in mf_items.items()}
         try:
-            universe = uni_fut.result(timeout=10) or {}
+            universe = uni_fut.result(timeout=max(0.1, deadline - _time.monotonic())) or {}
         except Exception as exc:
+            timed_out = True
             logger.debug("Bulk NSE market cap fetch failed: %s", exc)
         for ukey, fut in mf_futs.items():
             try:
-                k, h_list = fut.result(timeout=12)
+                k, h_list = fut.result(timeout=max(0.1, deadline - _time.monotonic()))
                 if h_list:
                     mf_disclosures[k] = h_list
             except Exception:
-                pass
+                timed_out = True
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     by_sid: dict[str, str] = universe.get("by_sid") or {}
     by_sym: dict[str, str] = universe.get("by_sym") or {}
@@ -1411,17 +1425,19 @@ def fetch_real_cap_allocations(
 
         tot = sum(buckets.values())
         if tot > 0:
+            from core.tax import classify_mf_tax_category
+
             sc = 100.0 / tot
-            rows_to_save.append(
-                {
-                    "asset_key": ukey,
-                    "asset_class": "MF",
-                    "large_pct": round(buckets["large"] * sc, 2),
-                    "mid_pct": round(buckets["mid"] * sc, 2),
-                    "small_pct": round(buckets["small"] * sc, 2),
-                    "other_pct": round(buckets["other"] * sc, 2),
-                }
-            )
+            cap_entry = {
+                "asset_key": ukey,
+                "asset_class": "MF",
+                "large_pct": round(buckets["large"] * sc, 2),
+                "mid_pct": round(buckets["mid"] * sc, 2),
+                "small_pct": round(buckets["small"] * sc, 2),
+                "other_pct": round(buckets["other"] * sc, 2),
+            }
+            cap_entry["tax_category"] = classify_mf_tax_category(ukey, cap_entry)
+            rows_to_save.append(cap_entry)
             resolved_keys.add(ukey)
 
     for h in holdings:

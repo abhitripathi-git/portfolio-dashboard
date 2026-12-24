@@ -23,7 +23,6 @@ COLOR_PALETTE = [
 
 GAIN_COLOR = "#16805C"
 LOSS_COLOR = "#C2414B"
-NEUTRAL_COLOR = "#64748B"
 
 
 def inject_custom_css() -> None:

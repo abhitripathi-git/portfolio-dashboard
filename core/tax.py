@@ -24,6 +24,47 @@ ADVANCE_TAX_QUARTERS: tuple[tuple[str, str, float], ...] = (
 )
 
 
+def classify_mf_tax_category(scheme_name: str, cap_alloc: dict[str, Any] | None = None) -> str:
+    """Classify a mutual fund / ETF for Indian capital gains tax treatment.
+
+    Returns one of:
+      - `"equity_oriented"`: >=65% domestic equity (Sec 111A 20% STCG / Sec 112A 12.5% LTCG + ₹1.25L exemption).
+      - `"foreign_or_other_112"`: foreign FoF/ETF, gold/silver, or non-65% hybrid (24m LTCG @ 12.5%, no ₹1.25L exemption, STCG slab).
+      - `"debt_slab"`: liquid, gilt, bond, money market, Sec 50AA debt (slab rate regardless of holding period).
+    """
+    import re
+
+    name_l = str(scheme_name or "").lower()
+    if re.search(r"\b(liquid|overnight|gilt|money\s*market|ultra\s*short|short\s*duration|corporate\s*bond|banking\s*(&|and)\s*psu|dynamic\s*bond|low\s*duration|credit\s*risk|floater|floating\s*rate|treasury|debt|bond\s*fund|fixed\s*maturity|fmp|target\s*maturity)\b", name_l):
+        return "debt_slab"
+    if re.search(r"\b(nasdaq|s&p\s*500|s&p|dow\s*jones|nyse|global|international|overseas|gift|ifsc|world|us\s*equity|us\s*tech|china|europe|japan|taiwan|brazil|hang\s*seng|gold|silver|precious|commodity|mon100|mafang|hngsnbees)\b", name_l):
+        return "foreign_or_other_112"
+
+    # Prefer factsheet/Groww cap allocation when available
+    if isinstance(cap_alloc, dict):
+        saved_cat = str(cap_alloc.get("tax_category") or "").strip().lower()
+        if saved_cat in ("equity_oriented", "foreign_or_other_112", "debt_slab"):
+            return saved_cat
+        dom_eq = (
+            float(cap_alloc.get("large_pct") or 0.0)
+            + float(cap_alloc.get("mid_pct") or 0.0)
+            + float(cap_alloc.get("small_pct") or 0.0)
+        )
+        other_pct = float(cap_alloc.get("other_pct") or 0.0)
+        if dom_eq + other_pct >= 50.0:
+            if dom_eq >= 65.0:
+                return "equity_oriented"
+            if dom_eq < 20.0:
+                return "debt_slab"
+            return "foreign_or_other_112"
+
+    if re.search(r"\b(multi\s*asset|balanced\s*advantage|hybrid|equity\s*savings|arbitrage|fof|fund\s*of\s*funds)\b", name_l):
+        if "arbitrage" in name_l or "equity savings" in name_l or "aggressive" in name_l:
+            return "equity_oriented"
+        return "foreign_or_other_112"
+    return "equity_oriented"
+
+
 def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[str, Any]:
     """Return a clean default tax profile dict for an individual owner."""
     return {
@@ -40,6 +81,7 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "ltcg_equity": 0.0,
         "mf_stcg": 0.0,
         "mf_ltcg": 0.0,
+        "ltcg_112_other": 0.0,
         "other_cg_slab": 0.0,
         # 3. F&O & Commodity (Meru Capital managed)
         "fno_pnl": 0.0,
@@ -144,9 +186,14 @@ def _compute_slab_tax(income: float) -> float:
     return tax
 
 
-def _surcharge_rate_new_regime(total_income: float) -> float:
-    """Return applicable New Regime surcharge rate (max 25%)."""
-    if total_income > 20_000_000.0:
+def _surcharge_rate_new_regime(total_income: float, non_capped_income: float | None = None) -> float:
+    """Return applicable New Regime surcharge rate (max 25%).
+
+    Per First Schedule / Sec 115BAC proviso, the 25% tier (> ₹2 Cr) triggers ONLY when
+    income EXCLUDING Sec 111A STCG, Sec 112A LTCG, and Dividend exceeds ₹2 Cr.
+    """
+    check_25 = total_income if non_capped_income is None else non_capped_income
+    if check_25 > 20_000_000.0:
         return 0.25
     if total_income > 10_000_000.0:
         return 0.15
@@ -161,42 +208,85 @@ def _compute_surcharge_with_caps(
     basic_div_tax: float,
     basic_stcg_tax: float,
     basic_ltcg_tax: float,
+    non_div_slab_income: float | None = None,
+    taxable_div_income: float = 0.0,
+    taxable_stcg_income: float = 0.0,
+    taxable_ltcg_income: float = 0.0,
+    taxable_ltcg_other_income: float = 0.0,
+    basic_ltcg_other_tax: float = 0.0,
 ) -> tuple[float, float, float]:
-    """Compute surcharge with 15% cap on STCG (111A), LTCG (112A), and Dividend.
+    """Compute surcharge with 15% cap on STCG (111A), LTCG (112A/112), and Dividend + exact marginal relief.
 
     Returns (total_surcharge, uncapped_rate, capped_rate).
     """
-    uncapped_rate = _surcharge_rate_new_regime(total_income)
+    base_for_25 = non_div_slab_income if non_div_slab_income is not None else total_income
+    uncapped_rate = _surcharge_rate_new_regime(total_income, non_capped_income=base_for_25)
     if uncapped_rate == 0.0:
         return 0.0, 0.0, 0.0
 
     capped_rate = min(uncapped_rate, 0.15)
-    raw_surcharge = (
-        basic_slab_non_div_tax * uncapped_rate
-        + (basic_div_tax + basic_stcg_tax + basic_ltcg_tax) * capped_rate
-    )
+    capped_basic_tax = basic_div_tax + basic_stcg_tax + basic_ltcg_tax + basic_ltcg_other_tax
+    raw_surcharge = basic_slab_non_div_tax * uncapped_rate + capped_basic_tax * capped_rate
+    total_basic = basic_slab_non_div_tax + capped_basic_tax
 
-    # Marginal relief check at 50L, 1Cr, 2Cr thresholds using actual tax at threshold
-    total_basic = basic_slab_non_div_tax + basic_div_tax + basic_stcg_tax + basic_ltcg_tax
-    special_tax = basic_div_tax + basic_stcg_tax + basic_ltcg_tax
-    for thresh, prev_rate in ((20_000_000.0, 0.15), (10_000_000.0, 0.10), (5_000_000.0, 0.0)):
-        if total_income > thresh:
-            excess_income = total_income - thresh
-            # Reduce normal slab income first, then special-rate bucket, to approximate tax at threshold
-            rem_special = max(0.0, special_tax)
-            tax_at_thresh_basic = max(0.0, total_basic - excess_income * 0.30)
-            if total_basic > special_tax:
-                slab_part = total_basic - special_tax
-                # Exact cap: basic tax at threshold cannot exceed slab_part - reduction + special_tax
-                tax_at_thresh_basic = max(rem_special, min(total_basic, slab_part + rem_special))
-            if total_income > 0:
-                ratio_basic = total_basic * (thresh / total_income)
-                tax_at_thresh_basic = min(tax_at_thresh_basic, ratio_basic) if prev_rate == 0.0 else ratio_basic
-            tax_at_thresh = tax_at_thresh_basic * (1.0 + prev_rate)
-            max_total_tax = tax_at_thresh + excess_income
-            if total_basic + raw_surcharge > max_total_tax:
-                raw_surcharge = max(0.0, max_total_tax - total_basic)
-            break
+    def _tax_at_threshold(thresh: float, prev_rate: float) -> float:
+        # Remove excess income from highest-rate uncapped slab first, then dividend, STCG, LTCG
+        excess = max(0.0, total_income - thresh)
+        rem = excess
+
+        nd_inc = max(0.0, base_for_25)
+        cut_nd = min(rem, nd_inc)
+        nd_at = nd_inc - cut_nd
+        rem -= cut_nd
+
+        div_at = max(0.0, taxable_div_income)
+        cut_div = min(rem, div_at)
+        div_at -= cut_div
+        rem -= cut_div
+
+        st_at = max(0.0, taxable_stcg_income)
+        cut_st = min(rem, st_at)
+        st_at -= cut_st
+        rem -= cut_st
+
+        lt_o_at = max(0.0, taxable_ltcg_other_income)
+        cut_lto = min(rem, lt_o_at)
+        lt_o_at -= cut_lto
+        rem -= cut_lto
+
+        lt_at = max(0.0, taxable_ltcg_income)
+        cut_lt = min(rem, lt_at)
+        lt_at -= cut_lt
+
+        if non_div_slab_income is not None:
+            nd_tax_t = _compute_slab_tax(nd_at)
+            div_tax_t = max(0.0, _compute_slab_tax(nd_at + div_at) - nd_tax_t)
+            st_tax_t = st_at * 0.20
+            lt_o_tax_t = lt_o_at * 0.125
+            lt_tax_t = max(0.0, lt_at - LTCG_112A_EXEMPTION) * 0.125
+            prev_capped = min(prev_rate, 0.15)
+            return (nd_tax_t * (1.0 + prev_rate)) + ((div_tax_t + st_tax_t + lt_o_tax_t + lt_tax_t) * (1.0 + prev_capped))
+
+        # Fallback when caller only supplied basic taxes (pure slab salary test)
+        nd_tax_t = _compute_slab_tax(nd_at)
+        return nd_tax_t * (1.0 + prev_rate)
+
+    # Check exact marginal relief at applicable surcharge tier threshold
+    if base_for_25 > 20_000_000.0:
+        excess_2cr = base_for_25 - 20_000_000.0
+        max_tax = _tax_at_threshold(total_income - excess_2cr, 0.15) + excess_2cr
+        if total_basic + raw_surcharge > max_tax:
+            raw_surcharge = max(0.0, max_tax - total_basic)
+    elif total_income > 10_000_000.0 and uncapped_rate == 0.15:
+        excess_1cr = total_income - 10_000_000.0
+        max_tax = _tax_at_threshold(10_000_000.0, 0.10) + excess_1cr
+        if total_basic + raw_surcharge > max_tax:
+            raw_surcharge = max(0.0, max_tax - total_basic)
+    elif total_income > 5_000_000.0 and uncapped_rate == 0.10:
+        excess_50l = total_income - 5_000_000.0
+        max_tax = _tax_at_threshold(5_000_000.0, 0.0) + excess_50l
+        if total_basic + raw_surcharge > max_tax:
+            raw_surcharge = max(0.0, max_tax - total_basic)
 
     return raw_surcharge, uncapped_rate, capped_rate
 
@@ -214,7 +304,8 @@ def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
     net_trading_profit = fno + comm - charges
 
     enabled = bool(profile.get("meru_enabled", True))
-    base_pct = max(0.0, float(profile.get("meru_fee_pct") or 30.0)) / 100.0
+    raw_meru_pct = profile.get("meru_fee_pct")
+    base_pct = max(0.0, float(30.0 if raw_meru_pct is None else raw_meru_pct)) / 100.0
     gst_mult = 1.18 if bool(profile.get("meru_include_gst", False)) else 1.0
     eff_rate = base_pct * gst_mult
 
@@ -263,14 +354,27 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     emp_nps = min(max(0.0, gross_sal - std_ded), max(0.0, float(profile.get("employer_nps") or 0.0)))
     taxable_salary = max(0.0, gross_sal - std_ded - emp_nps)
 
-    # 2. F&O + Commodity with Meru deduction
+    # 2. F&O + Commodity with Meru deduction (Sec 72: brought-forward loss offsets ONLY business profit!)
     meru = compute_meru_deduction(profile)
-    fno_comm_net = meru["taxable_fno_comm"] - max(0.0, float(profile.get("cf_fno_loss") or 0.0))
+    cur_fno_net = meru["taxable_fno_comm"]
+    cf_fno_in = max(0.0, float(profile.get("cf_fno_loss") or 0.0))
 
     # 3. Intraday (speculative)
     intraday_raw = float(profile.get("intraday_pnl") or 0.0) - max(0.0, float(profile.get("cf_spec_loss") or 0.0))
     taxable_intraday = max(0.0, intraday_raw)
     cf_out_spec_loss = max(0.0, -intraday_raw)
+
+    # Apply brought-forward F&O loss strictly against positive current-year business profits (never CG/div/interest!)
+    taxable_fno_comm = max(0.0, cur_fno_net)
+    cf_fno_rem = cf_fno_in
+    if cf_fno_rem > 0.0 and taxable_fno_comm > 0.0:
+        used_bf = min(cf_fno_rem, taxable_fno_comm)
+        taxable_fno_comm -= used_bf
+        cf_fno_rem -= used_bf
+    if cf_fno_rem > 0.0 and taxable_intraday > 0.0:
+        used_bf_spec = min(cf_fno_rem, taxable_intraday)
+        taxable_intraday -= used_bf_spec
+        cf_fno_rem -= used_bf_spec
 
     # 4. Other slab income (dividends + bank/FD/EPF interest + other)
     div_income = max(0.0, float(profile.get("dividend_income") or 0.0))
@@ -290,8 +394,9 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         + float(profile.get("mf_ltcg") or 0.0)
         - max(0.0, float(profile.get("cf_ltcl") or 0.0))
     )
+    net_ltcg_other = max(0.0, float(profile.get("ltcg_112_other") or 0.0))
 
-    # STCL offsets STCG first, then LTCG
+    # STCL offsets STCG first, then LTCG (112_other before 112A preserves ₹1.25L exemption!), then carry forward
     net_stcg = stcg_raw
     net_ltcg = ltcg_raw
     cf_out_stcl = 0.0
@@ -300,6 +405,10 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     if net_stcg < 0.0:
         stcl = -net_stcg
         net_stcg = 0.0
+        if net_ltcg_other > 0.0:
+            used = min(stcl, net_ltcg_other)
+            net_ltcg_other -= used
+            stcl -= used
         if net_ltcg > 0.0:
             used = min(stcl, net_ltcg)
             net_ltcg -= used
@@ -307,28 +416,37 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         cf_out_stcl = stcl
 
     if net_ltcg < 0.0:
-        cf_out_ltcl = -net_ltcg
+        ltcl = -net_ltcg
         net_ltcg = 0.0
+        if net_ltcg_other > 0.0:
+            used = min(ltcl, net_ltcg_other)
+            net_ltcg_other -= used
+            ltcl -= used
+        cf_out_ltcl = ltcl
 
-    # Non-speculative F&O business loss can offset STCG, LTCG, and Other Income (never Salary)
-    cf_out_fno_loss = 0.0
-    taxable_fno_comm = max(0.0, fno_comm_net)
+    # Only CURRENT-YEAR non-speculative F&O business loss can do inter-head set-off u/s 71(2A) (never Salary)
+    cf_out_fno_loss = cf_fno_rem
     taxable_other_cg_slab = max(0.0, other_cg_slab)
     if other_cg_slab < 0.0:
-        # Allow slab-rate capital loss (e.g. debt/gold MF) to offset STCG/LTCG (Sec 70)
+        # Allow slab-rate capital loss (e.g. debt/gold MF) to offset STCG/LTCG (Sec 70), carrying remainder forward
         rem_ocg_loss = -other_cg_slab
         u_st = min(rem_ocg_loss, max(0.0, net_stcg))
         net_stcg -= u_st
         rem_ocg_loss -= u_st
+        u_lto = min(rem_ocg_loss, max(0.0, net_ltcg_other))
+        net_ltcg_other -= u_lto
+        rem_ocg_loss -= u_lto
         u_lt = min(rem_ocg_loss, max(0.0, net_ltcg))
         net_ltcg -= u_lt
+        rem_ocg_loss -= u_lt
+        cf_out_stcl += rem_ocg_loss
     taxable_bank_other = bank_int + epf_int + other_inc
     taxable_div = div_income
 
-    if fno_comm_net < 0.0:
-        bus_loss = -fno_comm_net
-        # Prefer offsetting highest-taxed eligible slab heads (intraday, bank/other, dividend) before 20% STCG / 12.5% LTCG
-        for bucket in ("taxable_other_cg_slab", "taxable_bank_other", "taxable_intraday", "taxable_div", "net_stcg", "net_ltcg"):
+    if cur_fno_net < 0.0:
+        bus_loss = -cur_fno_net
+        # Prefer offsetting highest-taxed eligible slab heads before 20% STCG / 12.5% LTCG
+        for bucket in ("taxable_other_cg_slab", "taxable_bank_other", "taxable_intraday", "taxable_div", "net_stcg", "net_ltcg_other", "net_ltcg"):
             if bus_loss <= 0.0:
                 break
             if bucket == "taxable_other_cg_slab":
@@ -351,16 +469,20 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
                 u = min(bus_loss, net_stcg)
                 net_stcg -= u
                 bus_loss -= u
+            elif bucket == "net_ltcg_other":
+                u = min(bus_loss, net_ltcg_other)
+                net_ltcg_other -= u
+                bus_loss -= u
             elif bucket == "net_ltcg":
                 u = min(bus_loss, net_ltcg)
                 net_ltcg -= u
                 bus_loss -= u
-        cf_out_fno_loss = bus_loss
+        cf_out_fno_loss += bus_loss
 
     # 6. Total Taxable Income & Slab Tax
     non_div_slab_income = taxable_salary + taxable_fno_comm + taxable_intraday + taxable_other_cg_slab + taxable_bank_other
     total_slab_income = non_div_slab_income + taxable_div
-    total_taxable_income = total_slab_income + net_stcg + net_ltcg
+    total_taxable_income = total_slab_income + net_stcg + net_ltcg + net_ltcg_other
 
     # Basic Tax
     slab_tax_total = _compute_slab_tax(total_slab_income)
@@ -372,40 +494,53 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     basic_stcg_tax = net_stcg * 0.20
     taxable_ltcg_above_125k = max(0.0, net_ltcg - LTCG_112A_EXEMPTION)
     basic_ltcg_tax = taxable_ltcg_above_125k * 0.125
-
-    total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
+    basic_ltcg_other_tax = net_ltcg_other * 0.125
 
     # Sec 87A rebate under New Regime (Finance Act 2025: up to ₹12L normal slab income, excluding special-rate 111A/112A CG)
     if total_slab_income <= 1_200_000.0:
         rebate = min(slab_tax_total, 60_000.0)
         slab_tax_total -= rebate
-        basic_slab_non_div_tax = max(0.0, basic_slab_non_div_tax - rebate)
-        total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
+        nd_cut = min(rebate, basic_slab_non_div_tax)
+        basic_slab_non_div_tax -= nd_cut
+        basic_div_tax = max(0.0, basic_div_tax - (rebate - nd_cut))
     elif total_slab_income > 1_200_000.0:
         # Sec 87A marginal relief: tax on normal slab income cannot exceed income over ₹12L
         excess_over_12l = total_slab_income - 1_200_000.0
         if slab_tax_total > excess_over_12l:
             relief = slab_tax_total - excess_over_12l
             slab_tax_total -= relief
-            basic_slab_non_div_tax = max(0.0, basic_slab_non_div_tax - relief)
-            total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax
+            nd_cut = min(relief, basic_slab_non_div_tax)
+            basic_slab_non_div_tax -= nd_cut
+            basic_div_tax = max(0.0, basic_div_tax - (relief - nd_cut))
 
-    # 7. Surcharge (capped at 15% for STCG, LTCG, Dividend) + 4% Cess
+    total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax + basic_ltcg_other_tax
+
+    # 7. Surcharge (capped at 15% for STCG, LTCG, Dividend; 25% only if non-capped > ₹2 Cr) + exact marginal relief + 4% Cess
     surcharge, uncapped_sr, capped_sr = _compute_surcharge_with_caps(
         total_income=total_taxable_income,
         basic_slab_non_div_tax=basic_slab_non_div_tax,
         basic_div_tax=basic_div_tax,
         basic_stcg_tax=basic_stcg_tax,
         basic_ltcg_tax=basic_ltcg_tax,
+        non_div_slab_income=non_div_slab_income,
+        taxable_div_income=taxable_div,
+        taxable_stcg_income=net_stcg,
+        taxable_ltcg_income=net_ltcg,
+        taxable_ltcg_other_income=net_ltcg_other,
+        basic_ltcg_other_tax=basic_ltcg_other_tax,
     )
     cess = (total_basic_tax + surcharge) * 0.04
     total_tax_liability = total_basic_tax + surcharge + cess
 
-    # 8. Standalone Salary Tax (if company deducts 100% of salary tax)
+    # 8. Standalone Salary Tax (if company deducts 100% of salary tax — includes 87A marginal relief!)
     sal_basic = _compute_slab_tax(taxable_salary)
     if taxable_salary <= 1_200_000.0:
         sal_basic = max(0.0, sal_basic - min(sal_basic, 60_000.0))
-    sal_sr, _, _ = _compute_surcharge_with_caps(taxable_salary, sal_basic, 0.0, 0.0, 0.0)
+    else:
+        sal_excess_12l = taxable_salary - 1_200_000.0
+        if sal_basic > sal_excess_12l:
+            sal_basic = sal_excess_12l
+    sal_sr, _, _ = _compute_surcharge_with_caps(taxable_salary, sal_basic, 0.0, 0.0, 0.0, non_div_slab_income=taxable_salary)
     sal_tax_standalone = (sal_basic + sal_sr) * 1.04
 
     assume_sal_full = bool(profile.get("assume_salary_tds_full", True))
@@ -426,11 +561,27 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     net_tax_payable = max(0.0, total_tax_liability - total_tds_tcs - advance_paid)
     refund_due = max(0.0, (total_tds_tcs + advance_paid) - total_tax_liability)
 
-    # 10. Quarterly Advance Tax Schedule (on tax net of TDS/TCS)
+    # 10. Quarterly Advance Tax Schedule (Sec 208: exempt if net tax < ₹10,000)
     advance_tax_base = max(0.0, total_tax_liability - total_tds_tcs)
+    sec208_exempt = advance_tax_base < 10_000.0
+    fy_start_yr = int(str(profile.get("fy") or "2026-27").split("-")[0])
+    q_cutoffs = {
+        "Q1": f"{fy_start_yr}-06-15",
+        "Q2": f"{fy_start_yr}-09-15",
+        "Q3": f"{fy_start_yr}-12-15",
+        "Q4": f"{fy_start_yr + 1}-03-31",
+    }
     quarters = []
     for q_name, due, cum_pct in ADVANCE_TAX_QUARTERS:
-        cum_req = advance_tax_base * cum_pct
+        cum_req = 0.0 if sec208_exempt else advance_tax_base * cum_pct
+        if challans:
+            paid_by_due = sum(
+                max(0.0, float(c.get("amount") or 0.0))
+                for c in challans
+                if not c.get("date") or str(c.get("date"))[:10] <= q_cutoffs[q_name]
+            )
+        else:
+            paid_by_due = advance_paid
         due_now = max(0.0, cum_req - advance_paid)
         quarters.append(
             {
@@ -439,6 +590,7 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
                 "cumulative_pct": int(cum_pct * 100),
                 "cumulative_required": round(cum_req, 0),
                 "already_paid": round(advance_paid, 0),
+                "paid_on_time": round(paid_by_due, 0),
                 "net_due_now": round(due_now, 0),
             }
         )
@@ -454,12 +606,14 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "taxable_bank_other": round(taxable_bank_other, 2),
         "net_stcg": round(net_stcg, 2),
         "net_ltcg": round(net_ltcg, 2),
+        "net_ltcg_other": round(net_ltcg_other, 2),
         "taxable_ltcg_above_125k": round(taxable_ltcg_above_125k, 2),
         "total_slab_income": round(total_slab_income, 2),
         "total_taxable_income": round(total_taxable_income, 2),
         "basic_slab_tax": round(slab_tax_total, 2),
         "basic_stcg_tax": round(basic_stcg_tax, 2),
         "basic_ltcg_tax": round(basic_ltcg_tax, 2),
+        "basic_ltcg_other_tax": round(basic_ltcg_other_tax, 2),
         "total_basic_tax": round(total_basic_tax, 2),
         "surcharge": round(surcharge, 2),
         "uncapped_surcharge_pct": round(uncapped_sr * 100.0, 1),
@@ -472,6 +626,7 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "total_tds_tcs": round(total_tds_tcs, 2),
         "advance_tax_paid": round(advance_paid, 2),
         "advance_tax_base": round(advance_tax_base, 2),
+        "sec208_exempt": sec208_exempt,
         "net_tax_payable": round(net_tax_payable, 2),
         "refund_due": round(refund_due, 2),
         "quarters": quarters,
@@ -495,14 +650,25 @@ def compute_non_5paisa_realized_cg(
     fy: str = "2026-27",
     db_path: Any = None,
 ) -> dict[str, Any]:
-    """Compute FIFO realized STCG/LTCG from non-5paisa accounts (e.g., Altiva SIF) in `transactions`.
+    """Compute Decimal FIFO realized STCG/LTCG from non-5paisa accounts (incl. Altiva SIF, excluding USD FX unmapped).
 
-    Excludes 5paisa accounts so 5paisa Tax P&L uploads are never double-counted.
-    Includes buy-side stamp duty/fees in cost; ignores sell-side STT u/s 48.
+    - Excludes 5paisa accounts so 5paisa Tax P&L uploads are never double-counted.
+    - Includes non-5paisa `MF`/`SIF`/`EQUITY`/`SGB` accounts (fixing dropped Altiva SIF STCG).
+    - Skips USD-denominated foreign FoFs (e.g., PPFAS_GIFT) with a warning rather than mixing USD with INR.
+    - Finance Act 2026 SGB rule: exemption strictly requires `is_original_subscriber` + >= 2920 days (8y maturity).
+    - Includes buy-side stamp duty/fees in cost (excludes explicit `extra_data.stt`); ignores sell-side STT u/s 48.
     """
+    import json as _json
     from collections import defaultdict, deque
     from datetime import date
+    from decimal import Decimal, ROUND_HALF_UP
     from core.db import get_connection
+
+    def _d(v: Any) -> Decimal:
+        return Decimal(str(v if v is not None else 0))
+
+    def _r2(v: Decimal) -> float:
+        return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
     fy_start, fy_end = _fy_date_bounds(fy)
     with get_connection(db_path) as conn:
@@ -514,7 +680,6 @@ def compute_non_5paisa_realized_cg(
             JOIN accounts a ON t.account_id = a.id
             WHERE LOWER(a.owner) = LOWER(?)
               AND LOWER(a.broker) NOT LIKE '%5paisa%'
-              AND UPPER(COALESCE(t.asset_type, 'EQUITY')) != 'MF'
               AND t.side IN ('BUY', 'SELL', 'BONUS', 'SPLIT')
               AND t.trade_date <= ?
             ORDER BY t.trade_date ASC, t.id ASC
@@ -524,12 +689,11 @@ def compute_non_5paisa_realized_cg(
         base_rows = conn.execute(
             """
             SELECT b.account_id, b.symbol, b.as_of_date, b.quantity, b.avg_price, b.invested_value,
-                   b.asset_type, b.region
+                   b.asset_type, b.region, b.extra_data
             FROM holding_baselines b
             JOIN accounts a ON b.account_id = a.id
             WHERE LOWER(a.owner) = LOWER(?)
               AND LOWER(a.broker) NOT LIKE '%5paisa%'
-              AND UPPER(COALESCE(b.asset_type, 'EQUITY')) != 'MF'
               AND b.quantity > 0
             ORDER BY b.as_of_date ASC
             """,
@@ -538,95 +702,133 @@ def compute_non_5paisa_realized_cg(
 
     lots: dict[tuple[int, str], deque[list[Any]]] = defaultdict(deque)
     tx_min_dt: dict[tuple[int, str], str] = {}
+    baseline_dates: dict[tuple[int, str], str] = {}
     for r in rows:
-        k = (int(r["account_id"]), str(r["symbol"]))
+        k = (int(r["account_id"]), str(r["symbol"]).upper())
         d = str(r["trade_date"])[:10]
         if k not in tx_min_dt or d < tx_min_dt[k]:
             tx_min_dt[k] = d
     for b in base_rows:
-        k = (int(b["account_id"]), str(b["symbol"]))
+        k = (int(b["account_id"]), str(b["symbol"]).upper())
         b_dt = str(b["as_of_date"])[:10]
-        if k not in tx_min_dt or tx_min_dt[k] >= b_dt:
-            bq = float(b["quantity"] or 0.0)
-            b_cost = float(b["invested_value"] or (bq * float(b["avg_price"] or 0.0)))
-            if bq > 1e-9:
-                lots[k].append([bq, b_cost / bq, date.fromisoformat(b_dt), str(b["region"] or "India")])
+        if k not in tx_min_dt or tx_min_dt[k] > b_dt:
+            bq = _d(b["quantity"])
+            b_cost = _d(b["invested_value"]) if b["invested_value"] else bq * _d(b["avg_price"])
+            if bq > Decimal("0.000001"):
+                lots[k].append([bq, b_cost / bq, date.fromisoformat(b_dt), str(b["region"] or "India"), str(b["asset_type"] or "EQUITY").upper(), False])
+                baseline_dates[k] = b_dt
 
-    stcg = 0.0
-    ltcg = 0.0
-    breakdown: dict[str, dict[str, float]] = {}
+    stcg = Decimal("0")
+    ltcg = Decimal("0")
+    ltcg_other = Decimal("0")
+    cg_slab = Decimal("0")
+    warnings: list[str] = []
+    skipped_usd: set[str] = set()
+    breakdown: dict[str, dict[str, Decimal]] = {}
 
     for r in rows:
-        key = (int(r["account_id"]), str(r["symbol"]))
-        qty = abs(float(r["quantity"] or 0.0))
-        amt = abs(float(r["amount"] or 0.0))
-        fees = max(0.0, float(r["fees"] or 0.0))
+        key = (int(r["account_id"]), str(r["symbol"]).upper())
+        b_cut = baseline_dates.get(key)
         dt_str = str(r["trade_date"])[:10]
+        if b_cut and dt_str <= b_cut:
+            continue
+        try:
+            ex = _json.loads(r["extra_data"] or "{}") if isinstance(r["extra_data"], str) else (r["extra_data"] or {})
+        except Exception:
+            ex = {}
+        # Never mix raw USD transactions into INR capital gains without trade-date FX
+        if str(ex.get("currency") or "").upper() == "USD":
+            skipped_usd.add(key[1])
+            continue
+
+        qty = abs(_d(r["quantity"]))
+        amt = abs(_d(r["amount"]))
+        stt_excl = max(Decimal("0"), _d(ex.get("stt")))
+        fees = max(Decimal("0"), _d(r["fees"]) - stt_excl)
         side = str(r["side"]).strip().upper()
         region = str(r["region"] or "India").strip()
-        if qty <= 1e-9:
+        atype = str(r["asset_type"] or "EQUITY").upper()
+        is_orig_sgb = bool(ex.get("is_original_subscriber"))
+        if qty <= Decimal("0.000001"):
             continue
 
         if side == "BUY":
-            unit_cost = (amt + fees) / qty
-            lots[key].append([qty, unit_cost, date.fromisoformat(dt_str), region])
+            lots[key].append([qty, (amt + fees) / qty, date.fromisoformat(dt_str), region, atype, is_orig_sgb])
             continue
         if side == "BONUS":
-            lots[key].append([qty, 0.0, date.fromisoformat(dt_str), region])
+            lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), region, atype, False])
             continue
         if side == "SPLIT":
-            # Adjust existing lots proportionally when explicit split_ratio is provided
-            import json as _json
-            try:
-                ex = _json.loads(r["extra_data"] or "{}") if isinstance(r["extra_data"], str) else (r["extra_data"] or {})
-            except Exception:
-                ex = {}
-            sr = float(ex.get("split_ratio") or 0.0) if ex.get("split_ratio") else 0.0
+            sr = _d(ex.get("split_ratio")) if ex.get("split_ratio") else Decimal("0")
             if sr > 0:
                 for lot in lots[key]:
-                    lot[0] *= sr
-                    lot[1] /= sr
+                    lot[0] = lot[0] * sr
+                    lot[1] = lot[1] / sr
             else:
-                lots[key].append([qty, 0.0, date.fromisoformat(dt_str), region])
+                lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), region, atype, False])
             continue
 
-        # SELL: FIFO consume available lots; skip SGB RBI maturity; use 24m for foreign/unlisted
         sell_dt = date.fromisoformat(dt_str)
         unit_proceeds = amt / qty
         rem = qty
         in_fy = fy_start <= dt_str <= fy_end
-        is_sgb = "SGB" in key[1].upper()
-        while rem > 1e-9 and lots[key]:
+        is_foreign = region.lower() == "foreign"
+        mf_cat = classify_mf_tax_category(key[1]) if atype == "MF" else "equity_oriented"
+        while rem > Decimal("0.000001") and lots[key]:
             lot = lots[key][0]
             take = min(rem, lot[0])
             gain = take * (unit_proceeds - lot[1])
-            lot_region = str(lot[3] if len(lot) > 3 else region)
-            if in_fy and not (is_sgb and (sell_dt - lot[2]).days >= 1825):
-                # Use 24 months (730d) for foreign equities vs 12 months (365d) for listed Indian equity
-                lt_days = 730 if lot_region.lower() == "foreign" else 365
-                is_lt = (sell_dt - lot[2]).days > lt_days
+            lot_dt = lot[2]
+            lot_region = str(lot[3])
+            lot_atype = str(lot[4])
+            lot_orig_sgb = bool(lot[5])
+            is_sgb = lot_atype == "SGB" or "SGB" in key[1]
+            held_days = (sell_dt - lot_dt).days
+            # Finance Act 2026: SGB exemption strictly for original RBI subscribers holding 8-year maturity (~2920d)
+            sgb_exempt = is_sgb and lot_orig_sgb and held_days >= 2920
+            if in_fy and not sgb_exempt:
                 sym = key[1]
-                entry = breakdown.setdefault(sym, {"stcg": 0.0, "ltcg": 0.0})
-                if is_lt:
-                    ltcg += gain
-                    entry["ltcg"] += gain
+                entry = breakdown.setdefault(sym, {"stcg": Decimal("0"), "ltcg": Decimal("0")})
+                if atype == "MF" and mf_cat == "debt_slab":
+                    cg_slab += gain
                 else:
-                    stcg += gain
-                    entry["stcg"] += gain
+                    lt_days = 730 if (lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112")) else 365
+                    is_lt = held_days > lt_days
+                    if is_lt:
+                        if lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112"):
+                            ltcg_other += gain
+                        else:
+                            ltcg += gain
+                        entry["ltcg"] += gain
+                    else:
+                        if lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112"):
+                            cg_slab += gain
+                        else:
+                            stcg += gain
+                        entry["stcg"] += gain
             lot[0] -= take
             rem -= take
-            if lot[0] <= 1e-9:
+            if lot[0] <= Decimal("0.000001"):
                 lots[key].popleft()
 
+    if skipped_usd:
+        warnings.append(f"Skipped USD-denominated non-5paisa symbols (needs INR FX conversion): {', '.join(sorted(skipped_usd))}")
+
     return {
-        "stcg": round(stcg, 2),
-        "ltcg": round(ltcg, 2),
+        "stcg": _r2(stcg),
+        "ltcg": _r2(ltcg),
+        "ltcg_112_other": _r2(ltcg_other),
+        "other_cg_slab": _r2(cg_slab),
+        "warnings": warnings,
         "symbols": {
-            k: {"stcg": round(v["stcg"], 2), "ltcg": round(v["ltcg"], 2)}
+            k: {"stcg": _r2(v["stcg"]), "ltcg": _r2(v["ltcg"])}
             for k, v in breakdown.items()
-            if abs(v["stcg"]) > 0.01 or abs(v["ltcg"]) > 0.01
+            if abs(v["stcg"]) > Decimal("0.01") or abs(v["ltcg"]) > Decimal("0.01")
         },
     }
+
+
+_EXCLUDED_FOREIGN_HARVEST_SYMBOLS: frozenset[str] = frozenset({"MON100", "PPFAS_GIFT", "MAFANG", "HNGSNGBEES"})
 
 
 def compute_tax_harvesting_plan(
@@ -639,11 +841,12 @@ def compute_tax_harvesting_plan(
 ) -> dict[str, Any]:
     """Identify open FIFO lots eligible for ₹1.25L Sec 112A LTCG harvesting or tax-loss harvesting.
 
-    - Seeds pre-tradebook `holding_baselines` per `(account_id, symbol)` so legacy lots (e.g., `MON100`)
-      appear cleanly with their baseline `as_of_date` and only replays later transactions.
-    - Handles `BONUS` (adds zero-cost shares) and `SPLIT` (`extra_data.split_ratio` multiplier or delta shares).
-    - Uses `Decimal` for monetary rounding precision.
-    - Recognizes `asset_type = 'SGB'` and flags SGB redemption tax-exemption notes.
+    - Reconciles `holding_baselines` + pre-baseline transactions so real buy dates (e.g., 485d lots)
+      are preserved instead of collapsing to the snapshot date.
+    - Explicitly excludes foreign-index ETFs/FoFs (`MON100`, `PPFAS_GIFT`, `region='Foreign'`) from
+      the domestic ₹1.25L Sec 112A pool (listed separately under `excluded_foreign_lots`).
+    - Finance Act 2026 SGB rule: exemption only for original RBI subscribers holding 8-year maturity.
+    - Excludes explicit `extra_data.stt` from buy-side cost basis u/s 48.
     """
     import json
     from collections import defaultdict, deque
@@ -663,7 +866,7 @@ def compute_tax_harvesting_plan(
     with get_connection(db_path) as conn:
         base_rows = conn.execute(
             """
-            SELECT b.account_id, b.symbol, b.asset_type, b.quantity, b.avg_price, b.invested_value, b.as_of_date
+            SELECT b.account_id, b.symbol, b.asset_type, b.region, b.quantity, b.avg_price, b.invested_value, b.as_of_date, b.extra_data
             FROM holding_baselines b
             JOIN accounts a ON b.account_id = a.id
             WHERE LOWER(a.owner) = LOWER(?)
@@ -675,7 +878,7 @@ def compute_tax_harvesting_plan(
         ).fetchall()
         rows = conn.execute(
             """
-            SELECT t.account_id, t.symbol, t.asset_type, t.trade_date, t.side, t.quantity, t.amount, t.fees, t.extra_data
+            SELECT t.account_id, t.symbol, t.asset_type, t.region, t.trade_date, t.side, t.quantity, t.amount, t.fees, t.extra_data
             FROM transactions t
             JOIN accounts a ON t.account_id = a.id
             WHERE LOWER(a.owner) = LOWER(?)
@@ -686,80 +889,103 @@ def compute_tax_harvesting_plan(
             (owner.strip(),),
         ).fetchall()
 
-    lots: dict[tuple[int, str, str], deque[list[Any]]] = defaultdict(deque)
-    baseline_dates: dict[tuple[int, str], str] = {}
+    # Group baselines and transactions by (account_id, symbol, asset_type)
+    base_by_key: dict[tuple[int, str, str], Any] = {}
     for br in base_rows:
-        aid = int(br["account_id"])
-        sym = str(br["symbol"]).upper()
-        atype = str(br["asset_type"] or "EQUITY").upper()
-        qty = _d(br["quantity"])
-        if qty <= 0:
-            continue
-        inv = _d(br["invested_value"]) if br["invested_value"] else qty * _d(br["avg_price"])
-        unit_cost = (inv / qty) if qty > 0 else Decimal("0")
-        bdate_str = str(br["as_of_date"])[:10]
-        lots[(aid, sym, atype)].append([qty, unit_cost, date.fromisoformat(bdate_str), True])
-        prev_bd = baseline_dates.get((aid, sym))
-        if prev_bd is None or bdate_str > prev_bd:
-            baseline_dates[(aid, sym)] = bdate_str
+        k = (int(br["account_id"]), str(br["symbol"]).upper(), str(br["asset_type"] or "EQUITY").upper())
+        base_by_key[k] = br
 
+    tx_by_key: dict[tuple[int, str, str], list[Any]] = defaultdict(list)
     for r in rows:
-        aid = int(r["account_id"])
-        sym = str(r["symbol"]).upper()
-        atype = str(r["asset_type"] or "EQUITY").upper()
-        dt_str = str(r["trade_date"])[:10]
-        bdate = baseline_dates.get((aid, sym))
-        if bdate and dt_str <= bdate:
-            continue
-        key = (aid, sym, atype)
-        side = str(r["side"]).upper()
-        qty = abs(_d(r["quantity"]))
-        amt = abs(_d(r["amount"]))
-        fees = max(Decimal("0"), _d(r["fees"]))
-        if qty <= 0:
-            continue
-        if side == "BUY":
-            lots[key].append([qty, (amt + fees) / qty, date.fromisoformat(dt_str), False])
-        elif side == "BONUS":
-            lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), False])
-        elif side == "SPLIT":
+        k = (int(r["account_id"]), str(r["symbol"]).upper(), str(r["asset_type"] or "EQUITY").upper())
+        tx_by_key[k].append(r)
+
+    lots: dict[tuple[int, str, str], deque[list[Any]]] = defaultdict(deque)
+    all_keys = set(base_by_key.keys()) | set(tx_by_key.keys())
+
+    for key in all_keys:
+        _, sym, _ = key
+        br = base_by_key.get(key)
+        k_txs = tx_by_key.get(key, [])
+
+        # Replay ALL dated transactions first to preserve true buy dates & holding periods
+        dq: deque[list[Any]] = deque()
+        bdate_str = str(br["as_of_date"])[:10] if br is not None else None
+        region_default = str(br["region"] or "India") if br is not None else "India"
+        for r in k_txs:
+            dt_str = str(r["trade_date"])[:10]
+            side = str(r["side"]).upper()
+            qty = abs(_d(r["quantity"]))
+            amt = abs(_d(r["amount"]))
             raw_extra = r["extra_data"]
             extra = json.loads(raw_extra) if isinstance(raw_extra, str) and raw_extra else (raw_extra if isinstance(raw_extra, dict) else {})
-            ratio_val = extra.get("split_ratio")
-            if ratio_val is not None:
-                ratio = _d(ratio_val)
-                if ratio > 0:
-                    for lot in lots[key]:
-                        lot[0] = lot[0] * ratio
-                        lot[1] = lot[1] / ratio
-                    continue
-            lots[key].append([qty, Decimal("0"), date.fromisoformat(dt_str), False])
-        else:
-            rem = qty
-            while rem > 0 and lots[key]:
-                lot = lots[key][0]
-                take = min(rem, lot[0])
-                lot[0] -= take
-                rem -= take
-                if lot[0] <= Decimal("0.000001"):
-                    lots[key].popleft()
+            stt_excl = max(Decimal("0"), _d(extra.get("stt")))
+            fees = max(Decimal("0"), _d(r["fees"]) - stt_excl)
+            reg = str(r["region"] or region_default)
+            is_orig_sgb = bool(extra.get("is_original_subscriber"))
+            if qty <= 0:
+                continue
+            if side == "BUY":
+                dq.append([qty, (amt + fees) / qty, date.fromisoformat(dt_str), False, reg, is_orig_sgb])
+            elif side == "BONUS":
+                dq.append([qty, Decimal("0"), date.fromisoformat(dt_str), False, reg, False])
+            elif side == "SPLIT":
+                ratio_val = extra.get("split_ratio")
+                if ratio_val is not None:
+                    ratio = _d(ratio_val)
+                    if ratio > 0:
+                        for lot in dq:
+                            lot[0] = lot[0] * ratio
+                            lot[1] = lot[1] / ratio
+                        continue
+                dq.append([qty, Decimal("0"), date.fromisoformat(dt_str), False, reg, False])
+            else:
+                rem = qty
+                while rem > 0 and dq:
+                    lot = dq[0]
+                    take = min(rem, lot[0])
+                    lot[0] -= take
+                    rem -= take
+                    if lot[0] <= Decimal("0.000001"):
+                        dq.popleft()
+
+        # Reconcile unknown pre-baseline opening shares if baseline exceeds replayed tx qty
+        if br is not None and bdate_str:
+            b_qty = _d(br["quantity"])
+            b_inv = _d(br["invested_value"]) if br["invested_value"] else b_qty * _d(br["avg_price"])
+            b_unit_cost = (b_inv / b_qty) if b_qty > 0 else Decimal("0")
+            tx_qty = sum((lot[0] for lot in dq), Decimal("0"))
+            missing_qty = b_qty - tx_qty
+            if missing_qty > Decimal("0.01"):
+                dq.appendleft([missing_qty, b_unit_cost, date.fromisoformat(bdate_str), True, region_default, False])
+
+        lots[key] = dq
 
     ltcg_gain_lots: list[dict[str, Any]] = []
     loss_lots: list[dict[str, Any]] = []
     sgb_lots: list[dict[str, Any]] = []
+    excluded_foreign_lots: list[dict[str, Any]] = []
     for (_, sym, atype), dq in lots.items():
         ltp = price_map.get(sym)
         if ltp is None or ltp <= 0:
             continue
-        for qty, unit_cost, buy_dt, from_baseline in dq:
+        for qty, unit_cost, buy_dt, from_baseline, lot_reg, is_orig_sgb in dq:
             if qty <= Decimal("0.000001"):
                 continue
             held_days = (today - buy_dt).days
-            is_lt = held_days > 365
+            is_foreign = (
+                lot_reg.lower() == "foreign"
+                or sym in _EXCLUDED_FOREIGN_HARVEST_SYMBOLS
+            )
+            lt_days = 730 if is_foreign else 365
+            is_lt = held_days > lt_days
             gain = qty * (ltp - unit_cost)
+            is_sgb = atype == "SGB" or "SGB" in sym
+            sgb_exempt = is_sgb and is_orig_sgb and held_days >= 2920
             row_info: dict[str, Any] = {
                 "symbol": sym,
                 "asset_type": atype,
+                "region": "Foreign" if is_foreign else "India",
                 "buy_date": buy_dt.isoformat(),
                 "held_days": held_days,
                 "term": "LTCG" if is_lt else "STCG",
@@ -767,11 +993,21 @@ def compute_tax_harvesting_plan(
                 "buy_price": _r2(unit_cost),
                 "live_price": _r2(ltp),
                 "unrealized_pnl": _r2(gain),
-                "est_tax_impact": 0.0 if atype == "SGB" else _r2(abs(gain) * (Decimal("0.125") if is_lt else Decimal("0.20"))),
+                "est_tax_impact": (
+                    0.0 if sgb_exempt
+                    else _r2(abs(gain) * (Decimal("0.125") if is_lt else (Decimal("0.30") if is_foreign else Decimal("0.20"))))
+                ),
                 "source": "baseline" if from_baseline else "transaction",
             }
-            if atype == "SGB":
-                row_info["note"] = "SGB: capital gains exempt on RBI maturity redemption for individuals."
+            if is_foreign:
+                row_info["note"] = "Excluded from domestic ₹1.25L Sec 112A pool (foreign ETF/equity: 24m LTCG @ 12.5%, STCG slab)."
+                excluded_foreign_lots.append(row_info)
+            elif is_sgb:
+                row_info["note"] = (
+                    "SGB: exempt on RBI 8-year maturity (original subscriber)."
+                    if sgb_exempt
+                    else "SGB: taxable unless original RBI subscriber held to full 8-year maturity (Finance Act 2026)."
+                )
                 sgb_lots.append(row_info)
             elif is_lt and gain > 0:
                 ltcg_gain_lots.append(row_info)
@@ -804,6 +1040,7 @@ def compute_tax_harvesting_plan(
         "total_unrealized_stcl": _r2(total_unrealized_stcl),
         "total_unrealized_ltcl": _r2(total_unrealized_ltcl),
         "sgb_lots": sgb_lots,
+        "excluded_foreign_lots": excluded_foreign_lots,
     }
 
 
@@ -817,12 +1054,15 @@ def build_tax_pack_export(
 ) -> dict[str, Any]:
     """Build a structured Tax Pack (Schedule 112A summary, New Regime calc, Meru & Advance Tax) for CA/ITR."""
     meru = summary.get("meru", {})
+    non_5p_ltcg = float((non_5p_cg or {}).get("ltcg") or 0.0)
+    # Subtract non-5paisa LTCG when it is already pooled into profile["ltcg_equity"] (avoid double-counting)
+    eq_5p_ltcg = round(float(profile.get("ltcg_equity") or 0.0) - non_5p_ltcg, 2)
     schedule_112a = [
         {
             "section": "112A",
             "source": "5paisa / Uploaded Profile",
-            "description": "Listed Equity LTCG",
-            "gross_gain": round(float(profile.get("ltcg_equity") or 0.0), 2),
+            "description": "Listed Equity LTCG (ex non-5paisa)",
+            "gross_gain": eq_5p_ltcg,
         }
     ]
     if abs(float(profile.get("mf_ltcg") or 0.0)) > 0.01:
@@ -830,7 +1070,7 @@ def build_tax_pack_export(
             {
                 "section": "112A",
                 "source": "Mutual Funds",
-                "description": "Equity Mutual Fund LTCG",
+                "description": "Equity-Oriented MF LTCG",
                 "gross_gain": round(float(profile.get("mf_ltcg") or 0.0), 2),
             }
         )
@@ -844,6 +1084,31 @@ def build_tax_pack_export(
                     "gross_gain": round(float(vals["ltcg"]), 2),
                 }
             )
+    if abs(float(profile.get("cf_ltcl") or 0.0)) > 0.01:
+        schedule_112a.append(
+            {
+                "section": "112A",
+                "source": "Set-Off",
+                "description": "Brought-Forward LTCL",
+                "gross_gain": -round(abs(float(profile.get("cf_ltcl") or 0.0)), 2),
+            }
+        )
+    schedule_112a.append(
+        {
+            "section": "112A",
+            "source": "Reconciliation",
+            "description": "Sec 112A Exemption (up to ₹1.25L)",
+            "gross_gain": -round(min(max(0.0, float(summary.get("net_ltcg") or 0.0)), LTCG_112A_EXEMPTION), 2),
+        }
+    )
+    schedule_112a.append(
+        {
+            "section": "112A",
+            "source": "Reconciliation",
+            "description": "Taxable LTCG u/s 112A (@ 12.5%)",
+            "gross_gain": round(float(summary.get("taxable_ltcg_above_125k") or 0.0), 2),
+        }
+    )
     return {
         "owner": owner,
         "financial_year": fy,

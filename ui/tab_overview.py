@@ -165,8 +165,13 @@ def _build_attention_items(
     elif (3, 16) <= mmdd <= (3, 31):
         items.append({"tone": "info", "text": "FY ending 31 Mar — review ₹1.25L LTCG harvesting in Tax tab"})
 
-    # 4. Unpriced fallback positions
-    cost_fallback = sum(1 for h in holdings if h.get("current_price") is None and h.get("asset_class") != "MF")
+    # 4. Unpriced fallback positions (exclude manually-priced SIF/bonds)
+    cost_fallback = sum(
+        1 for h in holdings
+        if h.get("current_price") is None
+        and h.get("asset_class") != "MF"
+        and not (isinstance(h.get("extra_data"), dict) and h["extra_data"].get("manual_ltp") is not None)
+    )
     if cost_fallback:
         items.append({"tone": "info", "text": f"{cost_fallback} holding(s) valued at cost — check Data Health"})
     return items[:4]
@@ -248,8 +253,8 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         cols=5,
     )
 
-    # 2. Clean Total Net Worth Strip (no negative margin hacks)
-    if other_rows:
+    # 2. Clean Total Net Worth Strip (only show owner-wide Alt Assets sum when not filtered to a single account)
+    if other_rows and selection.account_id is None:
         total_net_worth = cur_total + alt_current
         alt_status = (
             f"Alt & Fixed: {html.escape(format_inr_compact(alt_current))} ({len(other_rows)} items)"
@@ -427,11 +432,14 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                         )
                         if st.button("Save Cap Weight Overrides", key=f"save_cap_override_{cap_segment}"):
                             save_rows: list[dict[str, Any]] = []
+                            def _safe_pct(val: Any) -> float:
+                                return 0.0 if (val is None or pd.isna(val)) else max(0.0, float(val))
+
                             for r in edited_caps.to_dict(orient="records"):
-                                lg = max(0.0, float(r.get("large_pct") or 0.0))
-                                md = max(0.0, float(r.get("mid_pct") or 0.0))
-                                sm = max(0.0, float(r.get("small_pct") or 0.0))
-                                ot = max(0.0, float(r.get("other_pct") or 0.0))
+                                lg = _safe_pct(r.get("large_pct"))
+                                md = _safe_pct(r.get("mid_pct"))
+                                sm = _safe_pct(r.get("small_pct"))
+                                ot = _safe_pct(r.get("other_pct"))
                                 tot = lg + md + sm + ot
                                 if tot <= 0:
                                     continue

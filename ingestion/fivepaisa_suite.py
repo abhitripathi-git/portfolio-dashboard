@@ -840,11 +840,14 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
     mf_ltcg = 0.0
     is_mf_sheet = sheet_name.strip().lower() == "mutualfund"
 
+    st_col_idx: int | None = None
+    lt_col_idx: int | None = None
+
     def _is_data_row(r: tuple[Any, ...]) -> bool:
         if not r or _is_footer_row(list(r)):
             return False
         first = _cell_str(r[0])
-        if _is_total_or_subheader(first):
+        if _is_total_or_subheader(first) or "total" in first.lower():
             return False
         # Skip sub-row header labels like "Short Term | Long Term" shifted into col 6/7
         non_empty = [_cell_str(c).lower() for c in r if c is not None and _cell_str(c) != ""]
@@ -854,27 +857,35 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
 
     def _accum_mf_row(r: tuple[Any, ...]) -> None:
         nonlocal mf_stcg, mf_ltcg
-        if is_mf_sheet and len(r) >= 8:
-            mf_stcg += _num(r[6])
-            mf_ltcg += _num(r[7])
+        if not is_mf_sheet:
+            return
+        si = st_col_idx if st_col_idx is not None else 6
+        li = lt_col_idx if lt_col_idx is not None else 7
+        if si < len(r):
+            mf_stcg += _num(r[si])
+        if li < len(r):
+            mf_ltcg += _num(r[li])
 
     for i, r in enumerate(ws.iter_rows(values_only=True)):
-        if i < 32:
+        if hdr_idx is None and i < 100:
             head_rows.append(r)
             joined = " ".join(_cell_str(c).lower() for c in r if c is not None)
             if "no data found" in joined:
                 no_data = True
-            if hdr_idx is None and any(
-                tok in joined for tok in ("script name", "scheme name", "company", "charge description")
-            ):
+            if any(tok in joined for tok in ("script name", "scheme name", "company", "charge description")):
                 if any(k in joined for k in ("buy value", "market price", "debit")):
                     hdr_idx = i
         elif hdr_idx is not None:
-            if _is_data_row(r):
-                data_rows += 1
-                _accum_mf_row(r)
-    if hdr_idx is not None:
-        for r in head_rows[hdr_idx + 1 :]:
+            # Capture sub-header row defining dynamic Short Term / Long Term column indices
+            if is_mf_sheet and st_col_idx is None and i == hdr_idx + 1:
+                for ci, cell in enumerate(r):
+                    cl = _cell_str(cell).lower()
+                    if cl == "short term":
+                        st_col_idx = ci
+                    elif cl == "long term":
+                        lt_col_idx = ci
+                if st_col_idx is not None or lt_col_idx is not None:
+                    continue
             if _is_data_row(r):
                 data_rows += 1
                 _accum_mf_row(r)
@@ -949,6 +960,10 @@ def _parse_tax_report_sheet_summary(ws: Any, sheet_name: str) -> tuple[str, str,
     if is_mf_sheet:
         info["mf_stcg"] = round(mf_stcg, 2)
         info["mf_ltcg"] = round(mf_ltcg, 2)
+        if realized_key is not None:
+            mf_diff = round((mf_stcg + mf_ltcg) - summary[realized_key], 2)
+            info["reconciliation_diff"] = mf_diff
+            info["reconciliation_ok"] = abs(mf_diff) <= 2.0
     if sheet_name.strip().lower() == "commodity" and net_key and "without stt" in net_key.lower() and stt_ctt > 0:
         info["label_note"] = (
             "5paisa labels Commodity net P&L '(Without STT)' even though CTT/STT "
@@ -1442,10 +1457,11 @@ def parse_smart_upload_batch(
                 candidate["md5"] = md5
                 candidate["size_kb"] = size_kb
                 if candidate["kind"] not in {"unknown", "holding_statement_pdf"}:
-                    rep = candidate
-                elif candidate["kind"] == "holding_statement_pdf_locked":
-                    # Could be a password-protected CAMS CAS PDF if user supplied password
-                    rep = candidate
+                    if candidate["kind"] == "holding_statement_pdf_locked" and _is_cams_cas_candidate(filename, raw_bytes):
+                        # Try casparser on password-protected CAMS CAS PDFs before giving up
+                        rep = None
+                    else:
+                        rep = candidate
 
             # 2. Fallback: CAMS / KFintech CAS detector
             if rep is None and ext in {".pdf", ".xlsx", ".xls", ".csv"} and _is_cams_cas_candidate(filename, raw_bytes):
@@ -1623,9 +1639,11 @@ def apply_smart_upload_batch(
         if toks:
             eq_token_entries.append((toks, canonical))
 
+    existing_eq_by_sym: dict[str, dict[str, Any]] = {}
     for h in query_holdings(account_id=acct_id, db_path=db_path):
         sym = str(h.get("symbol") or "").strip().upper()
         if sym:
+            existing_eq_by_sym[sym] = h
             _register_eq(sym, sym)
             if h.get("company_name"):
                 _register_eq(str(h["company_name"]), sym)
@@ -1665,19 +1683,24 @@ def apply_smart_upload_batch(
         recs = rep.get("records") or []
 
         if kind == "equity_portfolio" and recs:
-            rows = [
-                {
-                    "symbol": _match_canonical_equity_symbol(r["company_name"], eq_exact_map, eq_token_entries),
-                    "company_name": r["company_name"],
-                    "exchange": r["exchange"],
-                    "asset_type": "EQUITY",
-                    "quantity": r["quantity"],
-                    "avg_price": r["avg_price"],
-                    "invested_value": r["invested_value"],
-                    "as_of_date": today_iso,
-                }
-                for r in recs
-            ]
+            rows = []
+            for r in recs:
+                sym = _match_canonical_equity_symbol(r["company_name"], eq_exact_map, eq_token_entries)
+                prev_h = existing_eq_by_sym.get(sym, {})
+                # Preserve existing asset_type (e.g., SGB/SIF) and extra_data (e.g., manual_ltp) to avoid duplicate rows
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "company_name": r["company_name"],
+                        "exchange": r["exchange"],
+                        "asset_type": str(prev_h.get("asset_type") or "EQUITY"),
+                        "quantity": r["quantity"],
+                        "avg_price": r["avg_price"],
+                        "invested_value": r["invested_value"],
+                        "as_of_date": today_iso,
+                        "extra_data": prev_h.get("extra_data") if isinstance(prev_h.get("extra_data"), dict) else {},
+                    }
+                )
             out = upsert_holdings(
                 acct_id,
                 rows,

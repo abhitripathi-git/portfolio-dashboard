@@ -76,6 +76,10 @@ _CAS_TX_SIDE_MAP: dict[str, str] = {
     "DIVIDEND_PAYOUT": "DIVIDEND",
     "DIVIDEND_REINVEST": "DIVIDEND_REINVEST",
     "REVERSAL": "SELL",
+    "STAMP_DUTY_TAX": "TAX_STAMP",
+    "STT_TAX": "TAX_STT",
+    "TDS_TAX": "TAX_TDS",
+    "MISC": "MISC",
 }
 
 
@@ -83,31 +87,50 @@ def _map_cas_tx_side(raw_type: Any, description: str = "") -> str:
     t = str(raw_type or "").strip().upper()
     if t in _CAS_TX_SIDE_MAP:
         return _CAS_TX_SIDE_MAP[t]
+    desc_u = str(description or "").strip().upper()
+    if "STAMP DUTY" in desc_u:
+        return "TAX_STAMP"
+    if "STT" in desc_u and ("PAID" in desc_u or "TAX" in desc_u):
+        return "TAX_STT"
+    if "TDS" in desc_u:
+        return "TAX_TDS"
+    if "LOAD" in desc_u:
+        return "MISC"
     side = normalize_side(t) or normalize_side(description)
-    return side or "BUY"
+    return side or "MISC"
 
 
 def _estimate_cost_from_transactions(transactions: list[dict[str, Any]]) -> float:
-    """Compute remaining cost basis via weighted average when CAS omits cost."""
-    units_bal = 0.0
-    cost_bal = 0.0
+    """Compute remaining cost basis via FIFO when CAS omits valuation cost (incl. buy-side stamp duty)."""
+    from collections import deque
+
+    lots: deque[list[float]] = deque()
     for tx in transactions:
         tx_type = str(tx.get("type") or "").upper()
         u = parse_number(tx.get("units"), default=0.0) or 0.0
         amt = parse_number(tx.get("amount"), default=0.0) or 0.0
-        side = _map_cas_tx_side(tx_type, str(tx.get("description") or ""))
-        if side == "BUY" and u > 0:
-            units_bal += u
-            cost_bal += abs(amt)
-        elif side == "SELL" and abs(u) > 0 and units_bal > 0:
-            sell_u = min(abs(u), units_bal)
-            avg = cost_bal / units_bal
-            units_bal -= sell_u
-            cost_bal -= sell_u * avg
-        elif tx_type == "DIVIDEND_REINVEST" and u > 0:
-            units_bal += u
-            cost_bal += abs(amt)
-    return max(0.0, round(cost_bal, 2))
+        desc = str(tx.get("description") or "")
+        side = _map_cas_tx_side(tx_type, desc)
+        if side == "TAX_STAMP" and lots and abs(amt) > 0:
+            # Roll buy-side stamp duty into the most recent purchase lot cost u/s 48
+            lots[-1][1] += abs(amt)
+            continue
+        if side in ("TAX_STT", "TAX_TDS", "MISC", "DIVIDEND"):
+            continue
+        if side in ("BUY", "DIVIDEND_REINVEST") and u > 0:
+            lots.append([u, abs(amt)])
+        elif side == "SELL" and abs(u) > 0 and lots:
+            rem = abs(u)
+            while rem > 1e-9 and lots:
+                lot_u, lot_cost = lots[0]
+                take = min(rem, lot_u)
+                cost_per_u = lot_cost / lot_u if lot_u > 0 else 0.0
+                lots[0][0] -= take
+                lots[0][1] -= take * cost_per_u
+                rem -= take
+                if lots[0][0] <= 1e-9:
+                    lots.popleft()
+    return max(0.0, round(sum(lot[1] for lot in lots), 2))
 
 
 def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +210,7 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
+            pending_tx_idx_by_date: dict[str, int] = {}
             for tx in raw_txs:
                 tx_date = normalize_date(tx.get("date"))
                 if not tx_date:
@@ -196,6 +220,12 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                 tx_amt = abs(parse_number(tx.get("amount"), default=0.0) or 0.0)
                 desc = str(tx.get("description") or "").strip()
                 side = _map_cas_tx_side(tx.get("type"), desc)
+                if side == "TAX_STAMP" and tx_date in pending_tx_idx_by_date and tx_amt > 0:
+                    prev_tx = mf_transactions[pending_tx_idx_by_date[tx_date]]
+                    prev_tx["fees"] = round(float(prev_tx.get("fees") or 0.0) + tx_amt, 2)
+                    continue
+                if side in ("TAX_STAMP", "TAX_STT", "TAX_TDS", "MISC"):
+                    continue
                 mf_transactions.append(
                     {
                         "trade_date": tx_date,
@@ -209,6 +239,7 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                         "quantity": round(tx_units, 6),
                         "price": round(tx_nav, 4),
                         "amount": round(tx_amt, 2),
+                        "fees": 0.0,
                         "description": desc,
                         "extra_data": {
                             "cas_type": str(tx.get("type") or ""),
@@ -217,6 +248,8 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                         },
                     }
                 )
+                if side == "BUY":
+                    pending_tx_idx_by_date[tx_date] = len(mf_transactions) - 1
 
     # NSDL / CDSL Depository CAS structure (if casparser detects depository CAS)
     for acct in data.get("accounts") or []:

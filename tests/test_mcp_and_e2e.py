@@ -242,9 +242,11 @@ def test_mcp_holdings_detail_and_mf_holdings_detail(seeded_mcp_db: Path, mock_ma
     assert ab_mf["totals"]["current_value"] > ab_mf["totals"]["invested"]
     assert abs(sum(m["weight_pct"] for m in ab_mf["mf_holdings"]) - 100.0) < 0.2
 
-    # Verify cost fallback & JSON safety when NAV lookup returns None
+    # Verify cost fallback & JSON safety when both direct mfapi.in HTTP and mftool fail
     clear_market_cache()
-    with patch("core.market_data._get_mftool", return_value=None):
+    with patch("core.market_data._get_mftool", return_value=None), patch(
+        "core.market_data._get_http_session", side_effect=RuntimeError("offline")
+    ):
         fallback_mf = mcp_server.get_mf_holdings_detail(owner="Tanu")
     _assert_json_serializable(fallback_mf)
     assert fallback_mf["count"] == 3

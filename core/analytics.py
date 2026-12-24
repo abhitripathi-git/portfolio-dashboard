@@ -184,8 +184,8 @@ def _compute_portfolio_xirr_from_transactions(
     eq_cfs: list[tuple[date, float]] = []
     mf_cfs: list[tuple[date, float]] = []
     tx_fx: float | None = None
-    has_tx_by_acct_sym: set[tuple[int, str]] = set()
     fx_fallback_warned = False
+    tx_net_qty_before: dict[tuple[int, str], float] = {}
 
     for tx in txs:
         sym = str(tx.get("symbol", "")).strip().upper()
@@ -199,6 +199,7 @@ def _compute_portfolio_xirr_from_transactions(
         if side in ("DIVIDEND_REINVEST",) or (side == "DIVIDEND" and "reinvest" in remarks):
             continue
         amt = float(tx.get("amount") or (float(tx.get("quantity", 0.0)) * float(tx.get("price", 0.0))))
+        qty_tx = abs(float(tx.get("quantity") or 0.0))
         fees = float(tx.get("fees") or 0.0)
         if str(extra.get("currency") or "INR").strip().upper() == "USD":
             if tx_fx is None:
@@ -216,31 +217,29 @@ def _compute_portfolio_xirr_from_transactions(
 
         if side == "BUY":
             cf = -(amt + fees)
-        elif side in ("SELL", "DIVIDEND"):
-            cf = max(amt - fees, 0.0) if side == "SELL" else amt
+            if tx.get("account_id") is not None and asset_type != "MF":
+                k_q = (int(tx["account_id"]), sym)
+                tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) + qty_tx
+        elif side == "SELL":
+            cf = max(amt - fees, 0.0)
+            if tx.get("account_id") is not None and asset_type != "MF":
+                k_q = (int(tx["account_id"]), sym)
+                tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) - qty_tx
+        elif side == "DIVIDEND":
+            cf = amt
         else:
             continue
 
-        if tx.get("account_id") is not None:
-            has_tx_by_acct_sym.add((int(tx["account_id"]), sym))
         if asset_type == "MF":
             mf_cfs.append((dt, cf))
         else:
             eq_cfs.append((dt, cf))
 
-    # Include holding_baselines for legacy/opening equity positions missing BUY history
+    # Include holding_baselines for missing pre-history opening shares (delta when earlier txs partially cover qty)
     try:
         baselines = query_holding_baselines(owner=owner, db_path=db_path)
     except Exception:
         baselines = []
-    tx_min_date: dict[tuple[int, str], date] = {}
-    for tx in txs:
-        if tx.get("account_id") is None:
-            continue
-        k = (int(tx["account_id"]), str(tx.get("symbol", "")).strip().upper())
-        td = _to_date(tx["trade_date"])
-        if k not in tx_min_date or td < tx_min_date[k]:
-            tx_min_date[k] = td
     for b in baselines:
         bsym = str(b.get("symbol", "")).strip().upper()
         if bsym in excluded:
@@ -250,11 +249,18 @@ def _compute_portfolio_xirr_from_transactions(
             continue
         aid = int(b["account_id"]) if b.get("account_id") is not None else -1
         b_dt = _to_date(b["as_of_date"]) if b.get("as_of_date") else as_of
-        # Seed baseline only when there are no earlier BUY/SELL records covering those opening shares
-        if (aid, bsym) not in tx_min_date or tx_min_date[(aid, bsym)] >= b_dt:
-            b_val = float(b.get("invested_value") or (float(b.get("quantity") or 0.0) * float(b.get("avg_price") or 0.0)))
+        b_qty = float(b.get("quantity") or 0.0)
+        b_avg = float(b.get("avg_price") or 0.0)
+        b_val = float(b.get("invested_value") or (b_qty * b_avg))
+        replayed_qty = tx_net_qty_before.get((aid, bsym), 0.0)
+        if replayed_qty <= 1e-6:
             if b_val > 0:
                 eq_cfs.append((b_dt, -b_val))
+        elif b_qty > replayed_qty + 0.01:
+            unit_cost = (b_val / b_qty) if b_qty > 0 else b_avg
+            missing_val = (b_qty - replayed_qty) * unit_cost
+            if missing_val > 0:
+                eq_cfs.append((b_dt, -missing_val))
 
     equity_xirr: float | None = None
     if eq_cfs and equity_current_value >= 0:
@@ -319,6 +325,9 @@ def get_portfolio_snapshot(
             unique_eq_symbols, unique_mf_keys
         )
     elif unique_eq_symbols or unique_mf_keys:
+        import time as _time
+
+        deadline = _time.monotonic() + 25.0
         pool = ThreadPoolExecutor(max_workers=8)
         timed_out = False
         try:
@@ -333,13 +342,13 @@ def get_portfolio_snapshot(
             }
             if eq_fut is not None:
                 try:
-                    latest_prices = eq_fut.result(timeout=25)
+                    latest_prices = eq_fut.result(timeout=max(0.1, deadline - _time.monotonic()))
                 except Exception:
                     timed_out = True
                     warnings.append("Live equity price fetch timed out; falling back cleanly.")
             for key, fut in mf_futs.items():
                 try:
-                    mf_nav_cache[key] = fut.result(timeout=20)
+                    mf_nav_cache[key] = fut.result(timeout=max(0.1, deadline - _time.monotonic()))
                 except Exception:
                     timed_out = True
                     mf_nav_cache[key] = None
@@ -1415,11 +1424,10 @@ def compare_mf_vs_benchmark(
     filter_active = bool(target_filter and target_filter.upper() != "ALL")
 
     if mode != "holdings":
-        all_txs = query_transactions(owner=owner, db_path=db_path)
+        all_txs = query_transactions(owner=owner, asset_type="MF", db_path=db_path)
         mf_txs = [
             t for t in all_txs
-            if str(t.get("asset_type", "EQUITY")).strip().upper() == "MF"
-            and str(t.get("side", "")).strip().upper() in ("BUY", "SELL")
+            if str(t.get("side", "")).strip().upper() in ("BUY", "SELL")
         ]
         if region and region.strip():
             reg_l = region.strip().lower()
