@@ -660,6 +660,18 @@ def compute_snapshot_diff(
         prv_top10 = {h["company_name"] for h in (prv.get("top_holdings") or [])[:10]}
         cur_cap = cur.get("cap_split") or {}
         prv_cap = prv.get("cap_split") or {}
+        # Guard against corrupt prior snapshots where NSE cap lookup failed (0/0/99+ small-cap fallback)
+        prv_cap_valid = not (
+            float(prv_cap.get("large") or 0) == 0.0
+            and float(prv_cap.get("mid") or 0) == 0.0
+            and float(prv_cap.get("small") or 0) >= 80.0
+        )
+        cur_cap_valid = not (
+            float(cur_cap.get("large") or 0) == 0.0
+            and float(cur_cap.get("mid") or 0) == 0.0
+            and float(cur_cap.get("small") or 0) >= 80.0
+        )
+        cap_diff_ok = prv_cap_valid and cur_cap_valid
         fund_diffs[sname] = {
             "has_prior_snapshot": True,
             "has_new_source_data": not same_hash,
@@ -670,9 +682,9 @@ def compute_snapshot_diff(
             "top10_delta_pct": round(
                 float(cur.get("top10_weight_pct") or 0) - float(prv.get("top10_weight_pct") or 0), 1
             ),
-            "large_delta_pct": round(float(cur_cap.get("large") or 0) - float(prv_cap.get("large") or 0), 1),
-            "mid_delta_pct": round(float(cur_cap.get("mid") or 0) - float(prv_cap.get("mid") or 0), 1),
-            "small_delta_pct": round(float(cur_cap.get("small") or 0) - float(prv_cap.get("small") or 0), 1),
+            "large_delta_pct": round(float(cur_cap.get("large") or 0) - float(prv_cap.get("large") or 0), 1) if cap_diff_ok else 0.0,
+            "mid_delta_pct": round(float(cur_cap.get("mid") or 0) - float(prv_cap.get("mid") or 0), 1) if cap_diff_ok else 0.0,
+            "small_delta_pct": round(float(cur_cap.get("small") or 0) - float(prv_cap.get("small") or 0), 1) if cap_diff_ok else 0.0,
             "managers_added": sorted(cur_mgrs - prv_mgrs),
             "managers_removed": sorted(prv_mgrs - cur_mgrs),
             "top10_entries": sorted(cur_top10 - prv_top10)[:5],
