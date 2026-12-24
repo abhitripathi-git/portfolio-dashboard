@@ -657,11 +657,63 @@ def pull_code_from_github(repo_dir: Path | None = None) -> dict[str, object]:
     return {"ok": True, "updated": updated, "message": note}
 
 
+def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label: str) -> str | None:
+    """Return a block reason if local_db contains rows absent from remote_db."""
+    import sqlite3
+
+    def _safe_set(conn: sqlite3.Connection, sql: str) -> set[str]:
+        try:
+            return {str(r[0]) for r in conn.execute(sql).fetchall() if r and r[0] is not None}
+        except sqlite3.Error:
+            return set()
+
+    def _safe_scalar(conn: sqlite3.Connection, sql: str):
+        try:
+            row = conn.execute(sql).fetchone()
+            return row[0] if row else None
+        except sqlite3.Error:
+            return None
+
+    loc_conn = sqlite3.connect(f"file:{local_db}?mode=ro", uri=True)
+    rem_conn = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True)
+    try:
+        reasons: list[str] = []
+
+        local_tx_hashes = _safe_set(loc_conn, "SELECT dedup_hash FROM transactions WHERE dedup_hash IS NOT NULL AND dedup_hash != ''")
+        remote_tx_hashes = _safe_set(rem_conn, "SELECT dedup_hash FROM transactions WHERE dedup_hash IS NOT NULL AND dedup_hash != ''")
+        extra_tx = len(local_tx_hashes - remote_tx_hashes)
+        if extra_tx > 0:
+            reasons.append(f"{extra_tx} transaction(s)")
+
+        local_aliases = _safe_set(loc_conn, "SELECT raw_symbol FROM symbol_aliases WHERE raw_symbol IS NOT NULL AND raw_symbol != ''")
+        remote_aliases = _safe_set(rem_conn, "SELECT raw_symbol FROM symbol_aliases WHERE raw_symbol IS NOT NULL AND raw_symbol != ''")
+        extra_aliases = len(local_aliases - remote_aliases)
+        if extra_aliases > 0:
+            reasons.append(f"{extra_aliases} symbol mapping(s)")
+
+        if not reasons:
+            local_log_max = _safe_scalar(loc_conn, "SELECT MAX(imported_at) FROM import_logs")
+            remote_log_max = _safe_scalar(rem_conn, "SELECT MAX(imported_at) FROM import_logs")
+            if local_log_max and (not remote_log_max or str(local_log_max) > str(remote_log_max)):
+                reasons.append(f"newer import_logs ({local_log_max} > {remote_log_max or 'none'})")
+
+        if reasons:
+            return (
+                f"Pull blocked to protect local edits: local DB has {', '.join(reasons)} "
+                f"not in {source_label}. Push to cloud first, or pass force=True to overwrite."
+            )
+        return None
+    finally:
+        loc_conn.close()
+        rem_conn.close()
+
+
 def pull_data_from_cloud(
     db_path: Path,
     repo_url: str | None = None,
     stage_dir: Path | None = None,
     backup_dir: Path | None = None,
+    force: bool = False,
 ) -> dict[str, object]:
     """Restore latest portfolio.db from private GitHub data repo (preferred) or Google Drive fallback."""
     import sqlite3
@@ -746,9 +798,21 @@ def pull_data_from_cloud(
     if source_db is None:
         return {"ok": False, "message": "No remote DB found in Private Data Repo or Google Drive."}
 
-    # Safety local backup before overwriting active DB
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    if not force and db_path.exists() and db_path.stat().st_size > 0:
+        block_reason = _detect_local_ahead_of_remote(db_path, source_db, source_label)
+        if block_reason:
+            if decrypted_tmp is not None:
+                decrypted_tmp.unlink(missing_ok=True)
+            return {
+                "ok": False,
+                "blocked": True,
+                "source": source_label,
+                "message": block_reason,
+            }
+
+    # Safety local backup before overwriting active DB
     if db_path.exists():
         pre_bak = db_path.with_suffix(".db.pre_pull_bak")
         s_old = sqlite3.connect(str(db_path))
@@ -781,7 +845,7 @@ def pull_data_from_cloud(
     return {"ok": True, "source": source_label, "message": f"Restored DB from {source_label} at {ts}"}
 
 
-def pull_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, object]:
+def pull_online(db_path: Path, backup_dir: Path | None = None, force: bool = False) -> dict[str, object]:
     """Single-click pull guarded by an advisory file lock against concurrent runs."""
     from datetime import datetime
 
@@ -789,7 +853,7 @@ def pull_online(db_path: Path, backup_dir: Path | None = None) -> dict[str, obje
         if not acquired:
             return {"ok": False, "busy": True, "code_updated": False, "message": "Another sync/pull is already running — wait a moment and retry."}
         code_res = pull_code_from_github()
-        data_res = pull_data_from_cloud(db_path, backup_dir=backup_dir)
+        data_res = pull_data_from_cloud(db_path, backup_dir=backup_dir, force=force)
     ts = datetime.now().strftime("%H:%M")
     ok = bool(code_res.get("ok")) and bool(data_res.get("ok"))
     msg = f"{code_res.get('message', '')} · {data_res.get('message', '')} ({ts})".strip(" ·")

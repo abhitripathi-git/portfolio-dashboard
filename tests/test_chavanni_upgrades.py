@@ -344,3 +344,62 @@ def test_sync_meta_revision_and_sha256_no_false_conflict(tmp_path: Path) -> None
     assert fresh["remote_newer"] is False
     assert fresh["remote_revision"] == 1
     assert fresh["remote_sha256"] == fresh["local_sha256"]
+
+
+def test_pull_data_from_cloud_blocks_when_local_has_unpushed_tx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "portfolio.db"
+    init_db(db_path=db_path, seed_default_owners=True)
+    backup_dir = tmp_path / "drive_backup"
+    backup_dir.mkdir()
+
+    monkeypatch.setenv("BACKUP_PASSPHRASE", "test-guard-pass-456")
+    push_res = sync_backup_to_cloud(db_path, backup_dir=backup_dir, force=True)
+    assert push_res["ok"] is True
+
+    # Add a local-only transaction that does not exist in remote backup
+    acct = get_or_create_account("Abhishek", "5paisa", db_path=db_path)
+    insert_transactions(
+        account_id=acct["id"],
+        transactions=[
+            {
+                "trade_date": "2026-12-23",
+                "symbol": "TIPSMUSIC",
+                "exchange": "NSE",
+                "asset_type": "EQUITY",
+                "side": "BUY",
+                "quantity": 10.0,
+                "price": 768.0,
+                "amount": 7680.0,
+            }
+        ],
+        source="manual",
+        db_path=db_path,
+    )
+
+    # Pull without force MUST be blocked and preserve the local transaction
+    blocked = pull_data_from_cloud(
+        db_path,
+        repo_url="",
+        stage_dir=tmp_path / "stage",
+        backup_dir=backup_dir,
+    )
+    assert blocked["ok"] is False
+    assert blocked.get("blocked") is True
+    assert "1 transaction(s)" in str(blocked["message"])
+
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM transactions WHERE symbol = 'TIPSMUSIC'").fetchone()[0] == 1
+    conn.close()
+
+    # Pull with force=True explicitly overrides the safeguard
+    forced = pull_data_from_cloud(
+        db_path,
+        repo_url="",
+        stage_dir=tmp_path / "stage",
+        backup_dir=backup_dir,
+        force=True,
+    )
+    assert forced["ok"] is True
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM transactions WHERE symbol = 'TIPSMUSIC'").fetchone()[0] == 0
+    conn.close()
