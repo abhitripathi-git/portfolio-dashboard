@@ -649,7 +649,6 @@ def _build_split_multiplier_fn(
 ) -> dict[str, pd.Series]:
     if not adjust_for_splits or not symbols:
         return {}
-    from concurrent.futures import ThreadPoolExecutor
 
     max_workers = min(10, len(symbols))
     splits_map: dict[str, pd.Series] = {}
@@ -1397,8 +1396,6 @@ def compare_mf_vs_benchmark(
       Falls back to ``"holdings"`` automatically if no MF transactions exist.
     - ``"holdings"``: Static backcast of today's live ``mf_holdings`` units × historical NAVs.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     owner_label = (
         owner.strip().title()
         if owner and owner.strip().lower() not in ("all", "combined", "both", "*")
@@ -2021,9 +2018,6 @@ def compare_combined_portfolio_vs_benchmark(
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compare Equities + ETFs + Mutual Funds (or Equities-only) against primary & secondary benchmarks."""
-    from concurrent.futures import ThreadPoolExecutor
-    from core.market_data import fetch_benchmark_series, fetch_usdinr_rate
-
     end_iso = pd.Timestamp(end_date).date().isoformat() if end_date else date.today().isoformat()
     start_iso = (
         pd.Timestamp(start_date).date().isoformat()
@@ -2431,12 +2425,8 @@ def build_mf_peer_comparison(
     end_date: str | None = None,
 ) -> dict[str, Any]:
     """Fetch 3Y+ NAV history for held MFs, curated category peers, and 4 Nifty indices (50/500/Mid150/Small250)."""
-    from concurrent.futures import ThreadPoolExecutor
     from datetime import timedelta
     from statistics import median
-
-    from config import BENCHMARKS
-    from core.market_data import fetch_benchmark_series, fetch_mf_historical_nav
 
     end_dt = _to_date(end_date) if end_date else date.today()
     start_3y = end_dt - timedelta(days=365 * 3 + 5)

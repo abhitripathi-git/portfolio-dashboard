@@ -19,7 +19,6 @@ from ui.components import (
 )
 from ui.data_service import get_cached_tab_metadata, get_data_version, invalidate_all_caches
 from ui.formatters import (
-    COLOR_PALETTE,
     format_inr,
     format_inr_compact,
     format_pct,

@@ -12,7 +12,6 @@ from core.server_control import trigger_startup_smart_sync
 from ui import (
     render_alt_assets_tab,
     render_benchmark_tab,
-    render_gemini_tab,
     render_holdings_tab,
     render_overview_tab,
     render_sidebar,
@@ -162,7 +161,6 @@ def main() -> None:
         ("alt_assets", ":material/account_balance: Alt Assets"),
         ("tax", ":material/receipt_long: Tax"),
         ("upload", ":material/upload_file: Data"),
-        ("gemini", ":material/auto_awesome: Gemini"),
     ]
     nav_labels = dict(nav_items)
     nav_keys = [k for k, _ in nav_items]
@@ -198,8 +196,6 @@ def main() -> None:
         render_tax_tab(selection)
     elif active_tab == "upload":
         render_upload_tab(selection)
-    elif active_tab == "gemini":
-        render_gemini_tab(selection, snapshot=snapshot)
 
     if is_live_refreshing:
         _ready_fn = getattr(_data_service, "is_snapshot_live_ready", None)

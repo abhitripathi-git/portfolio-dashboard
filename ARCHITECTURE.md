@@ -10,7 +10,7 @@ For operational playbooks (updating DB from screenshots, owner investment prefer
 
 ```text
 portfolio-dashboard/
-├── app.py                        # Streamlit entry point: init_db, CSS, sidebar, hero header, 8 tabs
+├── app.py                        # Streamlit entry point: init_db, CSS, sidebar, hero header, 7 tabs
 ├── config.py                     # Paths (DB_PATH), DEFAULT_OWNERS, BENCHMARKS, column aliases, SYMBOL_OVERRIDES
 ├── mcp_server.py                 # FastMCP stdio server exposing 10 portfolio/analytics/SQL tools
 ├── pyproject.toml                # Python >=3.11 dependencies & pytest config
@@ -29,7 +29,7 @@ portfolio-dashboard/
 │   ├── overlap.py                # MF-vs-direct-stock & MF-vs-MF holdings overlap analyzer
 │   ├── health.py                 # Read-only Data Health diagnostic scanner (integrity, aliases, AMFI, baselines, SGB, backup)
 │   ├── backup_crypto.py          # Opt-in PBKDF2-HMAC-SHA256 + Fernet encryption for cloud backups (`BACKUP_PASSPHRASE`)
-│   ├── gemini_chat.py            # Hybrid local digest + parallel Gemini Cloud streaming/tool-calling engine
+│   ├── gemini_chat.py            # .env GEMINI_API_KEY loader & cap-allocation JSON fallback
 │   └── server_control.py         # Detached restart, Drive backup w/ `.sync_meta.json` guard & encryption, GitHub code/data sync
 ├── ingestion/
 │   ├── _utils.py                 # Number/date/side normalization, header detection, CSV/XLSX/HTML-XLS loaders
@@ -48,8 +48,7 @@ portfolio-dashboard/
 │   ├── tab_stewardship.py        # MF Intelligence (AI stewardship runs, theses, source snapshots)
 │   ├── tab_alt_assets.py         # Dedicated Alternative & Fixed Assets (NPS/EPFO/PPF/Real Estate) + Net Worth mix
 │   ├── tab_tax.py                # Individual Tax & Advance Tax, Meru, Challan log, Harvesting & Tax Pack export
-│   ├── tab_upload.py             # 5paisa/CAMS/Manual upload w/ preview diff & undo, Accounts/Aliases/Logs, Data Health
-│   └── tab_gemini.py             # Ask Gemini chat UI (Settings & Configuration expander + streaming chat)
+│   └── tab_upload.py             # 5paisa/CAMS/Manual upload w/ preview diff & undo, Accounts/Aliases/Logs, Data Health
 ├── scripts/
 │   ├── seed_demo.py              # Deterministic sample data generator (`--reset` supported; never run on live DB)
 │   └── package_backup.sh         # Creates portable Google-Drive-ready folder + zip (supports optional `BACKUP_PASSPHRASE`)
@@ -81,7 +80,7 @@ flowchart TD
 
     subgraph UI["UI Layer (ui/)"]
         Sidebar["sidebar.py (Owner/Account Scope, Refresh, Restart, Sync Online)"]
-        Tabs["7 Tabs: Overview · Benchmarks · Holdings · Alt Assets · Tax · Upload · Gemini"]
+        Tabs["7 Tabs: Overview · Benchmarks · Holdings · MF Intel · Alt Assets · Tax · Data"]
         Cache["data_service.py (@st.cache_data + single-flight warmup)"]
     end
 
@@ -91,7 +90,7 @@ flowchart TD
         AN["analytics.py (Snapshot, XIRR, Benchmark Replay, Cap Dist)"]
         TX["tax.py (115BAC Tax, Meru 30%, Non-5paisa FIFO CG)"]
         OV["overlap.py (Direct vs MF & MF vs MF)"]
-        GC["gemini_chat.py (Local Digest + Gemini Cloud)"]
+        GC["gemini_chat.py (Cap-Split Fallback)"]
         SC["server_control.py (Detached Restart, Drive sqlite3.backup, GitHub push)"]
     end
 
@@ -317,11 +316,11 @@ flowchart LR
 
 ---
 
-## 6. Cloud-First Streaming Gemini Chat & MCP Server (`core/gemini_chat.py`, `mcp_server.py`)
+## 6. Gemini Fallback Utility & MCP Server (`core/gemini_chat.py`, `mcp_server.py`)
 
-### Gemini Chat (`core/gemini_chat.py`)
-- `build_local_portfolio_context()` serializes raw holdings, MFs, alternative assets, and compact transactions straight from the pre-loaded UI `snapshot` + SQLite (`<10 ms`).
-- `stream_portfolio_gemini()` runs single-shot streaming (`tools=None`) directly to Gemini Cloud; optional deep mode (`enable_tools=True`) exposes 7 read-only tools via `ThreadPoolExecutor`.
+### Gemini Cap-Allocation Fallback (`core/gemini_chat.py`)
+- `load_env_api_key()` reads `GEMINI_API_KEY` / `GOOGLE_API_KEY` from `.env`.
+- `fetch_cap_allocations_via_gemini()` acts as an optional JSON fallback inside **Overview → Refresh Cap Split** when public AMFI/Groww+Yahoo disclosures leave assets unresolved.
 
 ### FastMCP Server (`mcp_server.py`)
 Exposes 10 tools over stdio for Claude Desktop, Cursor, and Antigravity:

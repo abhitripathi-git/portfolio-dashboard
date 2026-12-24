@@ -21,7 +21,6 @@ from core.db import (
     save_symbol_alias,
     undo_import_log,
 )
-from core.health import run_data_health_checks
 from ingestion import (
     add_manual_trades,
     apply_smart_upload_batch,

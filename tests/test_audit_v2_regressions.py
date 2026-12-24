@@ -329,7 +329,6 @@ def test_mf_monitor_rows_and_single_fund_prompt_and_ui_imports(tmp_path: Path) -
         "ui.tab_alt_assets",
         "ui.tab_tax",
         "ui.tab_upload",
-        "ui.tab_gemini",
         "ui.sidebar",
         "ui.components",
         "ui.formatters",

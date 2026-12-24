@@ -359,8 +359,8 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 )
 
             if refresh_cap:
-                api_key = st.session_state.get("gemini_api_key") or load_env_api_key()
-                model_choice = st.session_state.get("gemini_model_choice", "gemini-3.6-flash")
+                api_key = load_env_api_key()
+                model_choice = "gemini-3.6-flash"
                 start_cap_split_refresh(
                     owner=selection.owner,
                     holdings=holdings,

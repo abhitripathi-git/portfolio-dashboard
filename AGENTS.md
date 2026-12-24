@@ -55,11 +55,11 @@ flowchart LR
         Overlap["overlap.py\n(Stock & MF Overlap)"]
         Health["health.py\n(Data Health Diagnostics)"]
         Crypto["backup_crypto.py\n(Opt-in Fernet Encryption)"]
-        Gemini["gemini_chat.py\n(Local Digest + Gemini Cloud)"]
+        Gemini["gemini_chat.py\n(.env Key Loader + Cap-Split Fallback)"]
     end
 
     subgraph Consumers["Interfaces"]
-        UI["Streamlit App (app.py, 8 Tabs)\nOverview · Benchmarks · Holdings · MF Intelligence\nAlt Assets · Tax & Advance Tax · Upload & Data · Ask Gemini"]
+        UI["Streamlit App (app.py, 7 Tabs)\nOverview · Benchmarks · Holdings · MF Intelligence\nAlt Assets · Tax & Advance Tax · Upload & Data"]
         MCP["FastMCP Server (mcp_server.py)\n10 Tools for AI Assistants"]
     end
 
@@ -79,7 +79,6 @@ flowchart LR
     Analytics --> UI
     Tax --> UI
     Overlap --> UI
-    Gemini --> UI
 
     Analytics --> MCP
     Overlap --> MCP
