@@ -103,7 +103,7 @@ def _render_fivepaisa_section(selection: SidebarSelection) -> None:
 
     if up_file is not None:
         raw_bytes = up_file.getvalue()
-        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0])
+        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0], vertical_alignment="center")
         with b_prev:
             if st.button("Preview File", width="stretch", key="fivepaisa_preview_btn"):
                 try:
@@ -197,7 +197,7 @@ def _render_cams_section(selection: SidebarSelection) -> None:
 
     if cas_file is not None:
         raw_bytes = cas_file.getvalue()
-        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0])
+        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0], vertical_alignment="center")
         with b_prev:
             if st.button("Preview CAS", width="stretch", key="cams_preview_btn"):
                 try:
@@ -333,7 +333,7 @@ def _render_accounts_aliases_logs(selection: SidebarSelection) -> None:
 
         with st.form("create_account_form", clear_on_submit=True):
             st.markdown("**Create New Owner / Account**")
-            c1, c2, c3, c4 = st.columns(4)
+            c1, c2, c3, c4 = st.columns(4, vertical_alignment="bottom")
             with c1:
                 new_owner = st.text_input("Owner Name", placeholder="e.g. Abhishek")
             with c2:
@@ -401,7 +401,7 @@ def _render_accounts_aliases_logs(selection: SidebarSelection) -> None:
 
         with st.form("save_alias_form", clear_on_submit=False):
             st.markdown("**Add or Fix Symbol Alias (`raw_symbol -> yahoo_symbol`)**")
-            a1, a2, a3, a4, a5 = st.columns([1.0, 1.1, 1.0, 1.2, 0.9])
+            a1, a2, a3, a4, a5 = st.columns([1.0, 1.1, 1.0, 1.2, 0.9], vertical_alignment="bottom")
             with a1:
                 raw_sym = st.text_input(
                     "Raw Symbol",

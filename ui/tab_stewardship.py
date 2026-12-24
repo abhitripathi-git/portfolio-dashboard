@@ -178,7 +178,7 @@ def _render_thesis_baseline_editor(active_funds: list[dict[str, Any]], db_path: 
                 height=68,
                 placeholder="e.g., Manager exit, tail bloating past 75 stocks, silent cap-drift",
             )
-            c1, c2 = st.columns([1.2, 1.2])
+            c1, c2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
             approve_btn = c1.form_submit_button("Approve & Save Thesis", type="primary", width="stretch")
             draft_btn = c2.form_submit_button("Save as Proposed", width="stretch")
             if approve_btn or draft_btn:

@@ -815,16 +815,54 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
         if extra_aliases > 0:
             reasons.append(f"{extra_aliases} symbol mapping(s)")
 
-        # Check mutable user-edited tables previously missed by local-ahead protection
-        for tbl, label in (
-            ("other_assets", "alt asset edits"),
-            ("tax_profiles", "tax profile edits"),
-            ("cap_allocations", "cap allocation edits"),
-            ("mf_theses", "MF thesis edits"),
-        ):
-            extra_rows = len(_safe_rows_sig(loc_conn, tbl) - _safe_rows_sig(rem_conn, tbl))
-            if extra_rows > 0:
-                reasons.append(f"{extra_rows} {label}")
+        # Check mutable user-edited tables by logical key + updated_at (so an updated row doesn't trigger a false conflict)
+        mutable_specs = (
+            ("other_assets", ("owner", "name"), "alt asset edits"),
+            ("tax_profiles", ("owner", "fy"), "tax profile edits"),
+            ("cap_allocations", ("asset_key",), "cap allocation edits"),
+            ("mf_theses", ("scheme_key",), "MF thesis edits"),
+        )
+        for tbl, key_cols, label in mutable_specs:
+            try:
+                loc_cols = [str(r[1]) for r in loc_conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                rem_cols = [str(r[1]) for r in rem_conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+            except sqlite3.Error:
+                continue
+            if not loc_cols or not rem_cols:
+                continue
+            if not all(k in loc_cols and k in rem_cols for k in key_cols):
+                extra_rows = len(_safe_rows_sig(loc_conn, tbl) - _safe_rows_sig(rem_conn, tbl))
+                if extra_rows > 0:
+                    reasons.append(f"{extra_rows} {label}")
+                continue
+            has_ts = "updated_at" in loc_cols and "updated_at" in rem_cols
+            common_cols = [c for c in loc_cols if c in rem_cols and c != "id"]
+            k_idxs = [common_cols.index(k) for k in key_cols]
+            ts_idx = common_cols.index("updated_at") if has_ts else -1
+            sel = ", ".join(common_cols)
+            loc_map: dict[tuple[str, ...], tuple[str, str]] = {}
+            rem_map: dict[tuple[str, ...], tuple[str, str]] = {}
+            try:
+                for r in loc_conn.execute(f"SELECT {sel} FROM {tbl}").fetchall():
+                    k = tuple(str(r[i] or "").strip().lower() for i in k_idxs)
+                    ts = str(r[ts_idx] or "") if ts_idx >= 0 else ""
+                    loc_map[k] = (ts, json.dumps(list(r), default=str, ensure_ascii=True, separators=(",", ":")))
+                for r in rem_conn.execute(f"SELECT {sel} FROM {tbl}").fetchall():
+                    k = tuple(str(r[i] or "").strip().lower() for i in k_idxs)
+                    ts = str(r[ts_idx] or "") if ts_idx >= 0 else ""
+                    rem_map[k] = (ts, json.dumps(list(r), default=str, ensure_ascii=True, separators=(",", ":")))
+            except sqlite3.Error:
+                continue
+            ahead_cnt = 0
+            for k, (loc_ts, loc_sig) in loc_map.items():
+                if k not in rem_map:
+                    ahead_cnt += 1
+                else:
+                    rem_ts, rem_sig = rem_map[k]
+                    if loc_sig != rem_sig and (not has_ts or loc_ts >= rem_ts):
+                        ahead_cnt += 1
+            if ahead_cnt > 0:
+                reasons.append(f"{ahead_cnt} {label}")
 
         if not reasons:
             local_log_max = _safe_scalar(loc_conn, "SELECT MAX(imported_at) FROM import_logs")

@@ -127,7 +127,7 @@ def render_gemini_tab(
             placeholder="AIza...",
             key="gemini_api_key_input",
         )
-        btn_col1, btn_col2 = st.columns(2)
+        btn_col1, btn_col2 = st.columns(2, vertical_alignment="center")
         with btn_col1:
             if st.button("Use for This Session", width="stretch", key="use_key_session"):
                 st.session_state["gemini_api_key"] = key_input.strip()

@@ -40,9 +40,41 @@ html, body, [class*="css"] {
     padding-bottom: 3rem;
     max-width: 1460px;
 }
-/* Uniform horizontal alignment across all Streamlit column rows & metrics */
+/* Uniform horizontal alignment across all Streamlit column rows, bordered cards & metrics */
+[data-testid="stHeaderActionElements"],
+a.header-anchor {
+    display: none !important;
+}
 [data-testid="stHorizontalBlock"] {
     align-items: stretch;
+}
+[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+    display: flex;
+    flex-direction: column;
+}
+[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] > [data-testid="stVerticalBlock"],
+[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] > div > [data-testid="stVerticalBlock"] {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+}
+[data-testid="stVerticalBlockBorderWrapper"] {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+}
+[data-testid="stVerticalBlockBorderWrapper"] > div {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+}
+/* Keep upload dropzones & widget labels visually symmetrical across sibling cards */
+[data-testid="stFileUploaderDropzone"] {
+    min-height: 92px;
+}
+[data-testid="stWidgetLabel"] p {
+    font-size: 0.84rem;
+    line-height: 1.3;
 }
 [data-testid="stMetric"] {
     height: 100%;

@@ -27,7 +27,7 @@ def _render_movers_chart(holdings: list[dict[str, Any]]) -> None:
         st.caption("No holdings available to chart movers.")
         return
 
-    c_metric, c_scope = st.columns([1.2, 1.0])
+    c_metric, c_scope = st.columns([1.2, 1.0], vertical_alignment="center")
     with c_metric:
         metric_choice = st.radio(
             "Rank By",
@@ -140,11 +140,11 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         if not eq_holdings:
             st.info("No equity holdings found for this selection.")
             return
-        fc_eq1, fc_eq2, fc_eq3 = st.columns([1.8, 0.85, 0.95])
+        fc_eq1, fc_eq2, fc_eq3 = st.columns([1.8, 0.85, 0.95], vertical_alignment="bottom")
         with fc_eq1:
             search_eq = st.text_input(
-                "Filter equities by symbol, company, owner, advisory, or custom field",
-                placeholder="e.g. RELIANCE, MON100, Foreign, Self...",
+                "Search equities",
+                placeholder="Symbol, company, owner, advisory, or custom field...",
                 key="eq_holdings_search",
             ).strip().lower()
         with fc_eq2:
@@ -466,7 +466,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 "Uses custom `extra_data.ter_pct` when set on an MF holding; otherwise defaults to "
                 "0.70% (Direct) / 1.65% (Regular). Advisory/Meru fees are tracked separately on the Tax tab."
             )
-            f1, f2, f3 = st.columns(3)
+            f1, f2, f3 = st.columns(3, vertical_alignment="bottom")
             f1.metric("MF Value Tracked", format_inr_compact(fee_info["mf_total_value"]))
             f2.metric("Weighted MF TER", f"{fee_info['mf_weighted_ter_pct']:.2f}%")
             f3.metric("Est. Annual TER Cost", format_inr_compact(fee_info["mf_annual_ter_cost"]))

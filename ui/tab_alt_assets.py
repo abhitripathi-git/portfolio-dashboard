@@ -201,7 +201,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
             },
         )
 
-        btn_col, msg_col = st.columns([1.2, 3])
+        btn_col, msg_col = st.columns([1.2, 3], vertical_alignment="center")
         with btn_col:
             if st.button(
                 "Save Alternative Assets",

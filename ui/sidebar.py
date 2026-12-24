@@ -182,6 +182,16 @@ def render_sidebar() -> SidebarSelection:
             status_msg = st.session_state.get("sidebar_backup_msg") or str(last_sync.get("message") or "")
             if status_msg:
                 st.caption(status_msg)
+            if last_sync.get("status") == "syncing":
+                @st.fragment(run_every="1.5s")
+                def _poll_startup_sync() -> None:
+                    cur = get_last_smart_sync_result(active_db) or {}
+                    if cur.get("status") != "syncing":
+                        if cur.get("status") == "pulled":
+                            invalidate_all_caches(clear_live_market=False)
+                        st.rerun(scope="app")
+
+                _poll_startup_sync()
 
         st.divider()
         privacy_on = st.toggle(

@@ -144,7 +144,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(calc['net_tax_payable'])}**."
         )
 
-    q_df = pd.DataFrame(calc["quarters"])
+    q_df = pd.DataFrame(calc["quarters"]).copy()
+    for _col in ("cumulative_required", "already_paid", "paid_on_time", "net_due_now"):
+        if _col in q_df.columns:
+            q_df[_col] = q_df[_col].map(lambda v: format_inr(float(v or 0.0)))
     st.dataframe(
         q_df,
         width="stretch",
@@ -153,9 +156,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             "quarter": "Quarter",
             "due_date": "Due Date",
             "cumulative_pct": st.column_config.NumberColumn("Cum. %", format="%d%%"),
-            "cumulative_required": st.column_config.NumberColumn("Cum. Required (₹)", format="₹%,.0f"),
-            "already_paid": st.column_config.NumberColumn("Paid Till Date (₹)", format="₹%,.0f"),
-            "net_due_now": st.column_config.NumberColumn("Net Due Now (₹)", format="₹%,.0f"),
+            "cumulative_required": "Cum. Required",
+            "already_paid": "Paid Till Date",
+            "paid_on_time": "Paid On Time",
+            "net_due_now": "Net Due Now",
         },
     )
 
@@ -321,7 +325,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     invoices: list[dict[str, Any]] = list(profile.get("meru_invoices") or [])
     if invoices:
-        inv_df = pd.DataFrame(invoices)
+        inv_df = pd.DataFrame(invoices).copy()
+        for _col in ("profit_covered", "fee_amount"):
+            if _col in inv_df.columns:
+                inv_df[_col] = inv_df[_col].map(lambda v: format_inr(float(v or 0.0)))
         st.dataframe(
             inv_df,
             width="stretch",
@@ -329,8 +336,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             column_config={
                 "date": "Invoice Date",
                 "period": "Quarter / Period",
-                "profit_covered": st.column_config.NumberColumn("Profit Covered (₹)", format="₹%,.0f"),
-                "fee_amount": st.column_config.NumberColumn("Invoice Fee Deductible (₹)", format="₹%,.0f"),
+                "profit_covered": "Profit Covered",
+                "fee_amount": "Invoice Fee Deductible",
                 "notes": "Notes",
             },
         )
@@ -347,10 +354,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             st.rerun()
 
     with st.expander("Add Actual Meru Capital Invoice (overrides tentative estimate automatically)", expanded=False):
-        ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4])
+        ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4], vertical_alignment="bottom")
         inv_date = ic1.text_input("Invoice Date", value="2026-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
         inv_period = ic2.text_input("Period", value="Oct-Dec 2026", key=f"inv_pd_{tax_owner}_{tax_fy}")
-        inv_profit = ic3.number_input("Profit Covered (₹, 0=auto)", min_value=0.0, value=0.0, step=10000.0, key=f"inv_pf_{tax_owner}_{tax_fy}")
+        inv_profit = ic3.number_input("Profit Covered (₹)", min_value=0.0, value=0.0, step=10000.0, help="Leave 0 to infer automatically from fee %.", key=f"inv_pf_{tax_owner}_{tax_fy}")
         inv_fee = ic4.number_input("Invoice Fee Paid (₹)", min_value=0.0, value=0.0, step=5000.0, key=f"inv_fe_{tax_owner}_{tax_fy}")
         inv_notes = ic5.text_input("Notes / Ref", value="", key=f"inv_nt_{tax_owner}_{tax_fy}")
         if st.button("Add Meru Invoice", key=f"inv_add_{tax_owner}_{tax_fy}") and inv_fee > 0:
@@ -378,7 +385,9 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     st.markdown("#### Advance Tax Challans Paid (e-Pay Tax Log)")
     challans: list[dict[str, Any]] = list(profile.get("advance_tax_challans") or [])
     if challans:
-        ch_df = pd.DataFrame(challans)
+        ch_df = pd.DataFrame(challans).copy()
+        if "amount" in ch_df.columns:
+            ch_df["amount"] = ch_df["amount"].map(lambda v: format_inr(float(v or 0.0)))
         st.dataframe(
             ch_df,
             width="stretch",
@@ -387,7 +396,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 "date": "Payment Date",
                 "ref": "Bank Ref / CIN",
                 "type": "Challan Type",
-                "amount": st.column_config.NumberColumn("Amount (₹)", format="₹%,.0f"),
+                "amount": "Amount",
                 "notes": "Notes",
             },
         )
@@ -407,7 +416,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         st.caption(f"No individual challans logged yet (using manual Advance Tax Paid: {format_inr(calc['advance_tax_paid'])}).")
 
     with st.expander("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)", expanded=False):
-        ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3])
+        ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3], vertical_alignment="bottom")
         ch_date = ac1.text_input("Date", value="2026-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
         ch_ref = ac2.text_input("Bank Ref / CIN", value="", key=f"ch_rf_{tax_owner}_{tax_fy}")
         ch_type = ac3.text_input("Type", value="Advance Tax(100)", key=f"ch_tp_{tax_owner}_{tax_fy}")
@@ -444,11 +453,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             st.markdown("**Salary & Capital Gains**")
             gross_salary = st.number_input("Gross Annual Salary (₹)", min_value=0.0, value=float(profile["gross_salary"]), step=50000.0)
             employer_nps = st.number_input("Employer NPS 80CCD(2) (₹)", min_value=0.0, value=float(profile["employer_nps"]), step=10000.0)
-            stcg_equity = st.number_input("STCG Listed Equity @ 20% (auto-clubbed w/ equity MF, ₹)", value=float(profile["stcg_equity"]), step=25000.0)
-            ltcg_equity = st.number_input("Gross LTCG Listed Equity @ 12.5% (before ₹1.25L, ₹)", value=float(profile["ltcg_equity"]), step=25000.0)
-            mc1, mc2 = st.columns(2)
-            mf_stcg = mc1.number_input("Equity-Oriented MF STCG (₹)", value=float(profile.get("mf_stcg") or 0.0), step=10000.0)
-            mf_ltcg = mc2.number_input("Equity-Oriented MF LTCG (₹)", value=float(profile.get("mf_ltcg") or 0.0), step=10000.0)
+            stcg_equity = st.number_input("STCG Listed Equity @ 20% (₹)", value=float(profile["stcg_equity"]), step=25000.0, help="Auto-clubbed with equity-oriented MF STCG.")
+            ltcg_equity = st.number_input("Gross LTCG Listed Equity @ 12.5% (₹)", value=float(profile["ltcg_equity"]), step=25000.0, help="Before ₹1.25L Sec 112A exemption; auto-clubbed with equity-oriented MF LTCG.")
+            mc1, mc2 = st.columns(2, vertical_alignment="bottom")
+            mf_stcg = mc1.number_input("Equity MF STCG (₹)", value=float(profile.get("mf_stcg") or 0.0), step=10000.0)
+            mf_ltcg = mc2.number_input("Equity MF LTCG (₹)", value=float(profile.get("mf_ltcg") or 0.0), step=10000.0)
 
         with col_b:
             st.markdown("**F&O, Commodity, Dividends & Interest**")
@@ -456,22 +465,23 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             commodity_pnl = st.number_input("Gross Commodity P&L (₹)", value=float(profile["commodity_pnl"]), step=25000.0)
             fno_comm_charges = st.number_input("F&O + Commodity STT & Charges (₹)", min_value=0.0, value=float(profile["fno_comm_charges"]), step=5000.0)
             dividend_income = st.number_input("Dividend Income (₹)", min_value=0.0, value=float(profile["dividend_income"]), step=5000.0)
-            i1, i2 = st.columns(2)
-            bank_interest = i1.number_input("Bank / FD Interest (HDFC, ₹)", min_value=0.0, value=float(profile["bank_interest"]), step=5000.0)
-            epf_interest = i2.number_input("EPF Taxable Interest (AIS, ₹)", min_value=0.0, value=float(profile.get("epf_interest") or 0.0), step=5000.0)
+            i1, i2 = st.columns(2, vertical_alignment="bottom")
+            bank_interest = i1.number_input("Bank / FD Interest (₹)", min_value=0.0, value=float(profile["bank_interest"]), step=5000.0, help="From HDFC / bank statement.")
+            epf_interest = i2.number_input("EPF Taxable Interest (₹)", min_value=0.0, value=float(profile.get("epf_interest") or 0.0), step=5000.0, help="From AIS.")
 
         st.markdown("**TDS / TCS Credits & Advance Tax Paid**")
-        t1, t2, t3, t4 = st.columns(4)
-        tds_lrs_tcs = t1.number_input("LRS TCS (PPFAS GIFT etc., ₹)", min_value=0.0, value=float(profile["tds_lrs_tcs"]), step=5000.0)
+        t1, t2, t3, t4 = st.columns(4, vertical_alignment="bottom")
+        tds_lrs_tcs = t1.number_input("LRS TCS (₹)", min_value=0.0, value=float(profile["tds_lrs_tcs"]), step=5000.0, help="TCS on foreign remittances (e.g. PPFAS GIFT).")
         tds_dividend = t2.number_input("Dividend TDS (₹)", min_value=0.0, value=float(profile["tds_dividend"]), step=2000.0)
         tds_interest = t3.number_input("Interest TDS (₹)", min_value=0.0, value=float(profile["tds_interest"]), step=2000.0)
         has_challans = bool(profile.get("advance_tax_challans"))
         advance_tax_paid = t4.number_input(
-            "Advance Tax Paid Till Date (₹)" + (" [auto from challans]" if has_challans else ""),
+            "Advance Tax Paid (₹)",
             min_value=0.0,
             value=float(calc["advance_tax_paid"]),
             step=10000.0,
             disabled=has_challans,
+            help="Auto-summed from logged e-Pay Tax challans." if has_challans else "Total advance tax paid till date.",
         )
 
         with st.expander("Advanced: Carry-Forward Losses, Salary Overrides & Meru Settings", expanded=False):
@@ -559,11 +569,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             {"Component": "Less: Advance Tax Paid Till Date", "Amount (₹)": -calc["advance_tax_paid"]},
             {"Component": "Net Tax Payable", "Amount (₹)": calc["net_tax_payable"]},
         ]
+        b_df = pd.DataFrame(b_rows)
+        b_df["Amount"] = b_df["Amount (₹)"].map(lambda v: format_inr(float(v or 0.0), signed=float(v or 0.0) < 0))
         st.dataframe(
-            pd.DataFrame(b_rows),
+            b_df[["Component", "Amount"]],
             width="stretch",
             hide_index=True,
-            column_config={"Amount (₹)": st.column_config.NumberColumn("Amount (₹)", format="₹%,.0f")},
         )
 
     # 7. LTCG Harvesting Planner & Schedule 112A / Tax Pack Export

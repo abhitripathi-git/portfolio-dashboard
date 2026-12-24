@@ -406,7 +406,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
     custom_start = today - timedelta(days=365)
     custom_end = today
     if preset == "Custom":
-        dc1, dc2, _ = st.columns([1, 1, 2])
+        dc1, dc2, _ = st.columns([1, 1, 2], vertical_alignment="bottom")
         with dc1:
             custom_start = st.date_input(
                 "Start Date",
