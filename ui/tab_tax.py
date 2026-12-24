@@ -165,13 +165,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     st.divider()
 
-    # 3. Statement Uploads (5paisa Tax P&L, AIS PDF & HDFC Bank Statement)
-    u1, u2, u3 = st.columns(3)
+    # 3. Statement Uploads (5paisa Tax P&L, AIS PDF & HDFC Bank Statement) — equal-height cards with zero dead space
+    u1, u2, u3 = st.columns(3, gap="medium")
     with u1:
-        with st.container(border=True):
+        with st.container(border=True, height="stretch"):
             st.markdown("##### 5paisa Tax P&L")
             fp_file = st.file_uploader(
-                "5paisa Tax P&L (.xlsx / .xls / .csv)",
+                "Upload Tax Report (.xlsx / .xls / .csv)",
                 type=["xlsx", "xls", "csv"],
                 key=f"tax_5p_up_{tax_owner}_{tax_fy}",
             )
@@ -196,20 +196,22 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 st.rerun()
             if non_5p["stcg"] or non_5p["ltcg"]:
                 syms = ", ".join(non_5p["symbols"].keys())
-                st.caption(f"Auto-includes non-5paisa CG ({syms}): STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
+                st.caption(f"Auto-adds {syms}: STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
             elif profile.get("last_5paisa_file"):
                 st.caption(f"Last: `{profile['last_5paisa_file']}`")
+            else:
+                st.caption("Parses Equity, MF, F&O, Commodity & Charges.")
 
     with u2:
-        with st.container(border=True):
+        with st.container(border=True, height="stretch"):
             st.markdown("##### AIS / Form 26AS PDF")
             ais_file = st.file_uploader(
-                "AIS (Form 168) or Form 26AS PDF",
+                "Upload AIS or Form 26AS (.pdf)",
                 type=["pdf"],
                 key=f"tax_ais_up_{tax_owner}_{tax_fy}",
             )
-            ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
             if ais_file is not None:
+                ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
                 if st.button("Scan & Preview AIS / 26AS", key=f"tax_ais_scan_{tax_owner}_{tax_fy}", width="stretch"):
                     try:
                         ais = parse_ais_or_26as_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
@@ -218,12 +220,14 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                         st.error(f"Could not parse PDF (check password): {exc}")
                 if isinstance(st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}"), dict):
                     st.caption("Preview ready below — review & confirm safe-merge.")
+            else:
+                st.caption("Password prompt appears once a PDF is selected.")
 
     with u3:
-        with st.container(border=True):
+        with st.container(border=True, height="stretch"):
             st.markdown("##### HDFC Bank Statement")
             bk_file = st.file_uploader(
-                "HDFC Statement (.csv / .xls / .xlsx)",
+                "Upload Statement (.csv / .xls / .xlsx)",
                 type=["csv", "xls", "xlsx"],
                 key=f"tax_bk_up_{tax_owner}_{tax_fy}",
             )
@@ -247,6 +251,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     st.rerun()
             elif profile.get("last_bank_file"):
                 st.caption(f"Last: `{profile['last_bank_file']}`")
+            else:
+                st.caption(f"Auto-filters dividends & interest to FY {tax_fy}.")
 
     # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
     ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")

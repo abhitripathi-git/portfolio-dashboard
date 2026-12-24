@@ -68,13 +68,16 @@ a.header-anchor {
     display: flex;
     flex-direction: column;
 }
-/* Keep upload dropzones & widget labels visually symmetrical across sibling cards */
+/* Keep upload dropzones, dividers & widget labels visually symmetrical and compact */
 [data-testid="stFileUploaderDropzone"] {
     min-height: 92px;
 }
 [data-testid="stWidgetLabel"] p {
     font-size: 0.84rem;
     line-height: 1.3;
+}
+hr {
+    margin: 1.1rem 0 !important;
 }
 [data-testid="stMetric"] {
     height: 100%;
