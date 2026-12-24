@@ -20,7 +20,7 @@ from core.db import (
     save_symbol_alias,
 )
 from core.overlap import analyze_mf_stock_overlap
-from ingestion.manual_delta import add_manual_trades
+from ingestion.manual_delta import add_manual_mf_transactions, add_manual_trades
 
 DB_PATH: Path = Path(os.environ.get("PORTFOLIO_DB_PATH") or DEFAULT_DB_PATH)
 
@@ -372,6 +372,56 @@ def add_trade_delta(
         owner=owner,
         broker=broker,
         rebuild_holdings=rebuild_holdings,
+        db_path=_get_db_path(),
+    )
+    return _json_safe(result)
+
+
+@mcp.tool()
+def add_mf_transactions(
+    mf_transactions: list[dict[str, Any]],
+    owner: str = "Abhishek",
+    broker: str = "5paisa",
+    source: str = "manual_mf",
+    filename: str = "manual_mf_entry",
+    update_holdings: bool = True,
+) -> dict[str, Any]:
+    """Insert structured mutual fund transactions (BUY/SELL) with deduplication.
+
+    Only newly inserted (non-duplicate) transactions update ``mf_holdings``, so
+    re-running with overlapping statement rows is safe and idempotent.
+
+    Each item in ``mf_transactions`` supports:
+    - ``trade_date`` (required): YYYY-MM-DD (or parseable broker date like "Dec 15 2026")
+    - ``scheme_name`` (required): Full scheme name
+    - ``side`` (required): "BUY" or "SELL"
+    - ``units`` (or ``quantity``, required): Positive number of units
+    - ``nav`` (or ``price``, optional): NAV per unit
+    - ``amount`` (optional): Total amount (defaults to units * nav)
+    - ``amfi_code`` (optional): 6-digit AMFI scheme code
+    - ``isin`` (optional): 12-character ISIN
+    - ``folio_number`` (optional): Folio number
+    - ``exchange`` (optional): Default "MF"
+    - ``remarks`` (optional): e.g., "Purchase" or "Redemption"
+
+    Args:
+        mf_transactions: List of mutual fund transaction dicts.
+        owner: Account owner ("Abhishek" or "Tanu").
+        broker: Broker name (default "5paisa").
+        source: Source tag saved on transactions and import logs.
+        filename: Optional source filename label for import logs.
+        update_holdings: Apply newly inserted deltas to ``mf_holdings``.
+
+    Returns:
+        Account info, parsed/inserted/skipped counts, import_log_id, and updated mf_holdings.
+    """
+    result = add_manual_mf_transactions(
+        mf_transactions=mf_transactions,
+        owner=owner,
+        broker=broker,
+        source=source,
+        filename=filename,
+        update_holdings=update_holdings,
         db_path=_get_db_path(),
     )
     return _json_safe(result)

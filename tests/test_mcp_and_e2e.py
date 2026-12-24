@@ -189,6 +189,7 @@ def test_mcp_server_registers_all_expected_tools():
         "compare_against_benchmark",
         "check_mf_stock_overlap",
         "add_trade_delta",
+        "add_mf_transactions",
         "add_symbol_mapping",
         "run_readonly_sql",
     }
@@ -409,6 +410,68 @@ def test_mcp_add_trade_delta_and_symbol_mapping(seeded_mcp_db: Path, mock_market
     assert resolve_yahoo_symbol("M&M", db_path=seeded_mcp_db) == "M&M.NS"
     aliases = get_symbol_aliases(db_path=seeded_mcp_db)
     assert aliases["M&M"]["sector"] == "Automobile"
+
+
+def test_mcp_add_mf_transactions_and_dedup(seeded_mcp_db: Path, mock_market):
+    payload = [
+        {
+            "trade_date": "2026-12-15",
+            "scheme_name": "Invesco India Large & Mid Cap Fund - Direct Plan - Growth",
+            "amfi_code": "120357",
+            "isin": "INF205K01MA0",
+            "side": "BUY",
+            "units": 100.0,
+            "nav": 150.0,
+            "remarks": "Purchase",
+        },
+        {
+            "trade_date": "2026-12-16",
+            "scheme_name": "Invesco India Large & Mid Cap Fund - Direct Plan - Growth",
+            "amfi_code": "120357",
+            "isin": "INF205K01MA0",
+            "side": "BUY",
+            "units": 50.0,
+            "nav": 160.0,
+            "remarks": "Purchase",
+        },
+    ]
+    res1 = mcp_server.add_mf_transactions(mf_transactions=payload, owner="Abhishek", broker="5paisa")
+    _assert_json_serializable(res1)
+    assert res1["parsed_count"] == 2
+    assert res1["inserted"] == 2
+    assert res1["skipped"] == 0
+    assert len(res1["mf_holdings_updated"]) == 1
+    updated = res1["mf_holdings_updated"][0]
+    assert updated["units"] == 150.0
+    assert updated["invested_value"] == 23000.0
+
+    # Re-entering same rows skips duplicates and does NOT double-count mf_holdings
+    res2 = mcp_server.add_mf_transactions(mf_transactions=payload, owner="Abhishek", broker="5paisa")
+    _assert_json_serializable(res2)
+    assert res2["inserted"] == 0
+    assert res2["skipped"] == 2
+    assert res2["mf_holdings_updated"] == []
+
+    # Verify redemption reduces units & invested value proportionally
+    sell_res = mcp_server.add_mf_transactions(
+        mf_transactions=[
+            {
+                "trade_date": "2026-12-20",
+                "scheme_name": "Invesco India Large & Mid Cap Fund - Direct Plan - Growth",
+                "amfi_code": "120357",
+                "isin": "INF205K01MA0",
+                "side": "SELL",
+                "units": 30.0,
+                "nav": 170.0,
+                "remarks": "Redemption",
+            }
+        ],
+        owner="Abhishek",
+        broker="5paisa",
+    )
+    assert sell_res["inserted"] == 1
+    assert sell_res["mf_holdings_updated"][0]["units"] == 120.0
+    assert sell_res["mf_holdings_updated"][0]["invested_value"] == 18400.0
 
 
 def test_mcp_run_readonly_sql_allows_select_and_blocks_mutations(seeded_mcp_db: Path):
