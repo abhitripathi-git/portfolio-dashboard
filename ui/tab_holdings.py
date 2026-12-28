@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core.analytics import compute_fee_drag
+from ui.components import render_kpi_grid
 from ui.data_service import get_cached_tab_metadata, get_data_version
 from ui.formatters import (
     GAIN_COLOR,
