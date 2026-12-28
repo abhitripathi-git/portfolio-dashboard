@@ -37,6 +37,8 @@ def render_stewardship_tab(
         st.info("No mutual fund holdings found for the current scope. Switch owner or load portfolio data first.")
         return
 
+    st.subheader("MF Intelligence")
+    st.caption("Exception-only manager monitor & focused AI prompt builder for active mutual funds.")
     c_mode, c_target, c_btn = st.columns([1.9, 1.9, 1.1], vertical_alignment="bottom")
     with c_mode:
         prompt_style = st.segmented_control(

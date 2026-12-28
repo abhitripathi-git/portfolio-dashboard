@@ -41,23 +41,25 @@ def render_empty_onboarding(selection: SidebarSelection) -> None:
     st.info(
         f"No holdings or transactions found for **{selection.owner_label}** (`{selection.db_path.name}`)."
     )
-    col1, col2 = st.columns(2)
+    col1, col2 = st.columns(2, gap="medium")
     with col1:
-        st.markdown(
-            "#### 1. Upload Broker & CAS Files\n"
-            "Go to **Data** to import:\n"
-            "- **5paisa** tradebook or holdings (`.csv`, `.xlsx`, `.pdf`)\n"
-            "- **CAMS / KFintech CAS** statement (`.pdf`, `.xlsx`, `.csv`)"
-        )
+        with st.container(border=True, height="stretch"):
+            st.markdown(
+                "#### 1. Upload Broker & CAS Files\n"
+                "Go to **Data** to import:\n"
+                "- **5paisa** tradebook or holdings (`.csv`, `.xlsx`, `.pdf`)\n"
+                "- **CAMS / KFintech CAS** statement (`.pdf`, `.xlsx`, `.csv`)"
+            )
     with col2:
-        st.markdown(
-            "#### 2. Quick Monthly Delta\n"
-            "Paste one-line trades in **Data**:\n"
-            "```text\n"
-            "2026-11-20 BUY RELIANCE 10 @ 2950\n"
-            "2026-11-21 SELL TCS 5 @ 4100\n"
-            "```"
-        )
+        with st.container(border=True, height="stretch"):
+            st.markdown(
+                "#### 2. Quick Monthly Delta\n"
+                "Paste one-line trades in **Data**:\n"
+                "```text\n"
+                "2026-11-20 BUY RELIANCE 10 @ 2950\n"
+                "2026-11-21 SELL TCS 5 @ 4100\n"
+                "```"
+            )
 
 
 def _group_breakdown_rows(

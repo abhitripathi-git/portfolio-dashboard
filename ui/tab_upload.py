@@ -65,25 +65,24 @@ def _render_fivepaisa_section(selection: SidebarSelection) -> None:
     st.markdown("#### 1. 5paisa / Broker File Upload (Tradebook or Holdings)")
     db_path = selection.db_path
 
-    col_file, col_opts = st.columns([1.3, 1.0])
-    with col_file:
-        up_file = st.file_uploader(
-            "Drag & drop 5paisa CSV, Excel, or PDF",
-            type=["csv", "xlsx", "xls", "pdf"],
-            key="fivepaisa_uploader",
-        )
-    with col_opts:
-        owner_name = _owner_picker("fivepaisa", db_path, selection.owner)
-        c_b, c_k = st.columns(2)
-        with c_b:
+    with st.container(border=True):
+        c_own, c_brk, c_knd = st.columns(3, vertical_alignment="bottom")
+        with c_own:
+            owner_name = _owner_picker("fivepaisa", db_path, selection.owner)
+        with c_brk:
             broker = st.text_input("Broker", value="5paisa", key="fivepaisa_broker").strip() or "5paisa"
-        with c_k:
+        with c_knd:
             kind = st.selectbox(
                 "File Kind",
                 options=["auto", "transactions", "holdings"],
                 index=0,
                 key="fivepaisa_kind",
             )
+        up_file = st.file_uploader(
+            "Drag & drop 5paisa CSV, Excel, or PDF",
+            type=["csv", "xlsx", "xls", "pdf"],
+            key="fivepaisa_uploader",
+        )
         cb1, cb2 = st.columns(2)
         with cb1:
             replace_holdings = st.checkbox(
@@ -102,9 +101,9 @@ def _render_fivepaisa_section(selection: SidebarSelection) -> None:
 
     if up_file is not None:
         raw_bytes = up_file.getvalue()
-        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0], vertical_alignment="center")
+        b_prev, b_imp = st.columns(2, vertical_alignment="center")
         with b_prev:
-            if st.button("Preview File", width="stretch", key="fivepaisa_preview_btn"):
+            if st.button("Preview File", icon=":material/preview:", width="stretch", key="fivepaisa_preview_btn"):
                 try:
                     parsed = parse_fivepaisa_file(raw_bytes, filename=up_file.name, kind=kind)
                     diff_note = ""
@@ -173,20 +172,21 @@ def _render_cams_section(selection: SidebarSelection) -> None:
     st.markdown("#### 2. CAMS / KFintech CAS Upload (Mutual Funds)")
     db_path = selection.db_path
 
-    col_file, col_opts = st.columns([1.3, 1.0])
-    with col_file:
+    with st.container(border=True):
+        c_own, c_pw = st.columns(2, vertical_alignment="bottom")
+        with c_own:
+            owner_name = _owner_picker("cams", db_path, selection.owner)
+        with c_pw:
+            password = st.text_input(
+                "PDF Password (optional)",
+                type="password",
+                placeholder="Usually PAN or DOB if encrypted",
+                key="cams_password",
+            )
         cas_file = st.file_uploader(
             "Drag & drop CAMS/KFintech CAS PDF, Excel, or CSV",
             type=["pdf", "xlsx", "xls", "csv"],
             key="cams_uploader",
-        )
-    with col_opts:
-        owner_name = _owner_picker("cams", db_path, selection.owner)
-        password = st.text_input(
-            "PDF Password (optional)",
-            type="password",
-            placeholder="Usually PAN or DOB if encrypted",
-            key="cams_password",
         )
         replace_mf = st.checkbox(
             "Replace existing MF holdings for this CAS account",
@@ -196,9 +196,9 @@ def _render_cams_section(selection: SidebarSelection) -> None:
 
     if cas_file is not None:
         raw_bytes = cas_file.getvalue()
-        b_prev, b_imp, _ = st.columns([1.0, 1.2, 2.0], vertical_alignment="center")
+        b_prev, b_imp = st.columns(2, vertical_alignment="center")
         with b_prev:
-            if st.button("Preview CAS", width="stretch", key="cams_preview_btn"):
+            if st.button("Preview CAS", icon=":material/preview:", width="stretch", key="cams_preview_btn"):
                 try:
                     parsed = parse_cams_cas(raw_bytes, filename=cas_file.name, password=password)
                     st.info(
@@ -262,9 +262,9 @@ def _render_manual_delta_section(selection: SidebarSelection) -> None:
             key="manual_rebuild_holdings",
         )
 
-    b1, b2, _ = st.columns([1.0, 1.2, 2.0])
+    b1, b2 = st.columns(2, vertical_alignment="center")
     with b1:
-        if st.button("Preview Trades", width="stretch", key="manual_preview_btn"):
+        if st.button("Preview Trades", icon=":material/preview:", width="stretch", key="manual_preview_btn"):
             if not delta_text.strip():
                 st.warning("Enter at least one trade line to preview.")
             else:

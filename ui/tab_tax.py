@@ -472,44 +472,65 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     st.divider()
 
-    # 4. Meru Capital Invoices (Actual vs Tentative - Zero Double Counting)
-    st.markdown("#### Meru Capital 30% Fee Tracker (Tentative vs Actual Invoices)")
-    m_status = (
-        f"Pre-Fee F&O + Comm Profit: **{format_inr(meru['net_trading_profit_pre_meru'])}** · "
-        f"Actual Invoiced (`{meru['invoice_count']}`): **{format_inr(meru['actual_invoiced_fee'])}** "
-        f"(covers {format_inr(meru['covered_profit'])} · **{meru.get('coverage_pct', 0.0):.1f}%** of YTD profit) · "
+    # 4. Meru Capital Invoices (Clean KPI strip + full-width dropzone card + collapsed history)
+    st.markdown("#### Meru Capital 30% Fee Tracker")
+    render_kpi_grid(
+        [
+            {
+                "label": "Pre-Fee F&O + Comm",
+                "value": format_inr(meru["net_trading_profit_pre_meru"]),
+                "sub": "Net of STT & charges",
+                "tone": "neu",
+            },
+            {
+                "label": f"Actual Invoiced ({meru['invoice_count']})",
+                "value": format_inr(meru["actual_invoiced_fee"]),
+                "sub": f"{meru.get('coverage_pct', 0.0):.1f}% of YTD profit",
+                "tone": "pos" if meru["actual_invoiced_fee"] > 0 else "neu",
+            },
+            {
+                "label": f"Tentative {meru['effective_meru_rate_pct']:.0f}% Est.",
+                "value": format_inr(meru["tentative_meru_fee"]),
+                "sub": (
+                    f"On {format_inr(meru['uninvoiced_profit'])} uninvoiced"
+                    if meru["has_tentative"]
+                    else "Fully covered"
+                ),
+                "tone": "warn" if meru["has_tentative"] else "pos",
+            },
+            {
+                "label": "Net Taxable F&O + Comm",
+                "value": format_inr(meru["taxable_fno_comm"]),
+                "sub": "Post actual + tentative fee",
+                "tone": "neu",
+            },
+        ],
+        cols=4,
     )
-    if meru["has_tentative"]:
-        m_status += (
-            f"**Tentative Estimate** (`{meru['effective_meru_rate_pct']:.1f}%` on remaining "
-            f"{format_inr(meru['uninvoiced_profit'])} uninvoiced profit): **{format_inr(meru['tentative_meru_fee'])}** · "
-        )
-    else:
-        m_status += "**Tentative Estimate: ₹0** (fully covered by actual invoices) · "
-    m_status += f"Net Taxable F&O/Comm: **{format_inr(meru['taxable_fno_comm'])}**"
-    st.info(m_status)
 
     invoices: list[dict[str, Any]] = list(profile.get("meru_invoices") or [])
-    mc_up1, mc_up2 = st.columns([2.4, 1.1], vertical_alignment="bottom")
-    with mc_up1:
+    with st.container(border=True):
+        st.markdown("##### Upload Meru Capital Invoice PDF")
         meru_pdf = st.file_uploader(
-            "Upload Meru Capital Invoice PDF (auto-routes to right owner & FY; additive)",
+            "Auto-routes to the right owner & FY (additive — each invoice adds on top of prior periods)",
             type=["pdf"],
             key="meru_pdf_up_global",
         )
-    with mc_up2:
-        if st.button(
-            "Scan Invoice PDF",
-            icon=":material/receipt_long:",
-            key="meru_pdf_scan_global",
-            disabled=meru_pdf is None,
-            width="stretch",
-        ) and meru_pdf is not None:
-            try:
-                mp = parse_meru_invoice_pdf(meru_pdf.getvalue(), known_owners=owner_opts)
-                st.session_state["_meru_preview_global"] = mp
-            except Exception as exc:
-                st.error(f"Could not parse Meru invoice PDF: {exc}")
+        if meru_pdf is not None:
+            if st.button(
+                "Scan Invoice PDF",
+                type="primary",
+                icon=":material/receipt_long:",
+                key="meru_pdf_scan_global",
+                width="stretch",
+            ):
+                try:
+                    mp = parse_meru_invoice_pdf(meru_pdf.getvalue(), known_owners=owner_opts)
+                    st.session_state["_meru_preview_global"] = mp
+                except Exception as exc:
+                    st.error(f"Could not parse Meru invoice PDF: {exc}")
+        else:
+            st.caption("GST-inclusive total (`Total After GST`) is used as the full 30% deductible fee.")
 
     meru_prev = st.session_state.get("_meru_preview_global")
     if isinstance(meru_prev, dict):
@@ -576,36 +597,45 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     st.session_state.pop("_meru_preview_global", None)
                     st.rerun()
 
-    if invoices:
-        inv_df = pd.DataFrame(invoices).copy()
-        for _col in ("profit_covered", "fee_amount"):
-            if _col in inv_df.columns:
-                inv_df[_col] = inv_df[_col].map(lambda v: format_inr(float(v or 0.0)))
-        st.dataframe(
-            inv_df,
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "date": "Invoice Date",
-                "period": "Quarter / Period",
-                "profit_covered": "Profit Covered",
-                "fee_amount": "Invoice Fee Deductible",
-                "notes": "Notes",
-            },
-        )
-        inv_labels = [
-            f"{i + 1}. {inv.get('date', '')} · {inv.get('period', '')} · {format_inr(float(inv.get('fee_amount') or 0.0))}"
-            for i, inv in enumerate(invoices)
-        ]
-        dc1, dc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
-        del_choice = dc1.selectbox("Remove an invoice", options=inv_labels, key=f"meru_del_{tax_owner}_{tax_fy}")
-        if dc2.button("Delete Invoice", icon=":material/delete:", key=f"meru_del_btn_{tax_owner}_{tax_fy}", width="stretch"):
-            invoices.pop(inv_labels.index(del_choice))
-            profile["meru_invoices"] = invoices
-            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-            st.rerun()
+    inv_exp_title = (
+        f"Logged Meru Invoices ({len(invoices)}) · {format_inr(meru['actual_invoiced_fee'])}"
+        if invoices
+        else "Logged Meru Invoices (0)"
+    )
+    with st.expander(inv_exp_title, expanded=False):
+        if invoices:
+            inv_ed = st.data_editor(
+                pd.DataFrame(invoices),
+                width="stretch",
+                hide_index=True,
+                key=f"meru_inv_editor_{tax_owner}_{tax_fy}",
+                column_config={
+                    "date": st.column_config.TextColumn("Invoice Date"),
+                    "period": st.column_config.TextColumn("Quarter / Period"),
+                    "profit_covered": st.column_config.NumberColumn("Profit Covered (₹)", format="₹%,.0f", min_value=0.0),
+                    "fee_amount": st.column_config.NumberColumn("Fee After GST (₹)", format="₹%,.0f", min_value=0.0),
+                    "notes": st.column_config.TextColumn("Notes / Ref"),
+                },
+            )
+            if st.button("Save Invoice Overrides", icon=":material/save:", key=f"meru_inv_save_{tax_owner}_{tax_fy}", width="stretch"):
+                profile["meru_invoices"] = [
+                    {
+                        "date": str(r.get("date") or "").strip(),
+                        "period": str(r.get("period") or "").strip(),
+                        "profit_covered": float(r.get("profit_covered") or 0.0),
+                        "fee_amount": float(r.get("fee_amount") or 0.0),
+                        "notes": str(r.get("notes") or "").strip(),
+                    }
+                    for r in inv_ed.to_dict(orient="records")
+                ]
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.toast("Saved Meru invoice overrides.")
+                st.rerun()
+        else:
+            st.caption("No invoices logged for this FY yet — tentative 30% estimate is active.")
 
-    with st.expander("Add Actual Meru Capital Invoice (overrides tentative estimate automatically)", expanded=False):
+        st.divider()
+        st.caption("Manual entry (optional)")
         ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4], vertical_alignment="bottom")
         inv_date = ic1.text_input("Invoice Date", value=f"{fy_y0}-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
         inv_period = ic2.text_input("Period", value=f"Oct-Dec {fy_y0}", key=f"inv_pd_{tax_owner}_{tax_fy}")
@@ -633,41 +663,32 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     st.divider()
 
-    # 4B. Advance Tax Challans Audit Log
-    st.markdown("#### Advance Tax Challans Paid (e-Pay Tax Log)")
+    # 4B. Advance Tax Challans Audit Log (tucked cleanly in collapsed expander)
     challans: list[dict[str, Any]] = list(profile.get("advance_tax_challans") or [])
-    if challans:
-        ch_df = pd.DataFrame(challans).copy()
-        if "amount" in ch_df.columns:
-            ch_df["amount"] = ch_df["amount"].map(lambda v: format_inr(float(v or 0.0)))
-        st.dataframe(
-            ch_df,
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "date": "Payment Date",
-                "ref": "Bank Ref / CIN",
-                "type": "Challan Type",
-                "amount": "Amount",
-                "notes": "Notes",
-            },
-        )
-        ch_labels = [
-            f"{i + 1}. {c.get('date', '')} · {c.get('ref', '')} · {format_inr(float(c.get('amount') or 0.0))}"
-            for i, c in enumerate(challans)
-        ]
-        cc1, cc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
-        del_ch = cc1.selectbox("Remove a challan", options=ch_labels, key=f"ch_del_{tax_owner}_{tax_fy}")
-        if cc2.button("Delete Challan", icon=":material/delete:", key=f"ch_del_btn_{tax_owner}_{tax_fy}", width="stretch"):
-            challans.pop(ch_labels.index(del_ch))
-            profile["advance_tax_challans"] = challans
-            profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in challans)
-            upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-            st.rerun()
-    else:
-        st.caption(f"No individual challans logged yet (using manual Advance Tax Paid: {format_inr(calc['advance_tax_paid'])}).")
-
-    with st.expander("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)", expanded=False):
+    ch_exp_title = (
+        f"Logged e-Pay Tax Challans ({len(challans)}) · {format_inr(calc['advance_tax_paid'])}"
+        if challans
+        else f"Logged e-Pay Tax Challans (0) · Manual: {format_inr(calc['advance_tax_paid'])}"
+    )
+    with st.expander(ch_exp_title, expanded=False):
+        if challans:
+            ch_df = pd.DataFrame(challans).copy()
+            if "amount" in ch_df.columns:
+                ch_df["amount"] = ch_df["amount"].map(lambda v: format_inr(float(v or 0.0)))
+            st.dataframe(
+                ch_df,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "date": "Payment Date",
+                    "ref": "Bank Ref / CIN",
+                    "type": "Challan Type",
+                    "amount": "Amount",
+                    "notes": "Notes",
+                },
+            )
+            st.divider()
+        st.caption("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)")
         ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3], vertical_alignment="bottom")
         ch_date = ac1.text_input("Date", value=f"{fy_y0}-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
         ch_ref = ac2.text_input("Bank Ref / CIN", value="", key=f"ch_rf_{tax_owner}_{tax_fy}")

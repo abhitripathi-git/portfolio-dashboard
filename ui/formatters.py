@@ -55,16 +55,30 @@ a.header-anchor {
     display: flex;
     flex-direction: column;
 }
-/* Keep upload dropzones, dividers & widget labels visually symmetrical and compact */
+/* Modern, calm dropzones & subtle alert surfaces */
 [data-testid="stFileUploaderDropzone"] {
-    min-height: 92px;
+    min-height: 76px;
+    padding: 0.85rem 1rem !important;
+    border-radius: 12px !important;
+    border: 1px dashed rgba(148, 163, 184, 0.42) !important;
+    background: rgba(148, 163, 184, 0.035) !important;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+    border-color: rgba(59, 111, 216, 0.55) !important;
+    background: rgba(59, 111, 216, 0.04) !important;
+}
+[data-testid="stAlert"] {
+    border-radius: 12px !important;
 }
 [data-testid="stWidgetLabel"] p {
-    font-size: 0.84rem;
+    font-size: 0.83rem;
+    font-weight: 500;
     line-height: 1.3;
 }
 hr {
     margin: 0.65rem 0 !important;
+    border-color: rgba(148, 163, 184, 0.16) !important;
 }
 [data-testid="stMetric"] {
     height: 100%;
