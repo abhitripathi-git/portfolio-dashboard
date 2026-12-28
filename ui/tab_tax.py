@@ -213,29 +213,33 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 key="tax_5p_up_global",
             )
             if fp_file is not None and st.button("Apply 5paisa Tax P&L", icon=":material/upload:", key="tax_5p_btn_global", width="stretch"):
-                parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name, known_owners=owner_opts)
-                cc = str(parsed.get("client_code") or "").strip()
-                tgt_owner = code_to_owner.get(cc) or parsed.get("detected_owner") or tax_owner
-                tgt_fy = parsed.get("detected_fy") or tax_fy
-                tgt_prof = _load_or_init(tgt_owner, tgt_fy, db_path)
-                tgt_non5p = compute_non_5paisa_realized_cg(tgt_owner, tgt_fy, db_path=db_path)
-                tgt_prof["stcg_equity"] = round(parsed["stcg_equity"] + tgt_non5p["stcg"], 2)
-                tgt_prof["ltcg_equity"] = round(parsed["ltcg_equity"] + tgt_non5p["ltcg"], 2)
-                tgt_prof["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
-                tgt_prof["mf_ltcg"] = round(float(parsed.get("mf_ltcg") or 0.0), 2)
-                tgt_prof["ltcg_112_other"] = round(float(tgt_non5p.get("ltcg_112_other") or 0.0), 2)
-                tgt_prof["other_cg_slab"] = round(float(tgt_non5p.get("other_cg_slab") or 0.0), 2)
-                tgt_prof["fno_pnl"] = parsed["fno_pnl"]
-                tgt_prof["commodity_pnl"] = parsed["commodity_pnl"]
-                tgt_prof["intraday_pnl"] = parsed["intraday_pnl"]
-                tgt_prof["fno_comm_charges"] = parsed["fno_comm_charges"]
-                if parsed["dividend_found"] > 0:
-                    merge_dividend_income(tgt_prof, parsed["dividend_found"], source="5paisa")
-                tgt_prof["last_5paisa_file"] = fp_file.name
-                upsert_tax_profile(tgt_owner, tgt_fy, tgt_prof, db_path=db_path)
-                st.toast(f"Applied 5paisa Tax P&L → {tgt_owner} (FY {tgt_fy})")
-                st.success(f"Saved to **{tgt_owner} (FY {tgt_fy})**: " + "; ".join(parsed["notes"]))
-                st.rerun()
+                try:
+                    parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name, known_owners=owner_opts)
+                    cc = str(parsed.get("client_code") or "").strip()
+                    tgt_owner = code_to_owner.get(cc) or parsed.get("detected_owner") or tax_owner
+                    tgt_fy = parsed.get("detected_fy") or tax_fy
+                    tgt_prof = _load_or_init(tgt_owner, tgt_fy, db_path)
+                    tgt_non5p = compute_non_5paisa_realized_cg(tgt_owner, tgt_fy, db_path=db_path)
+                    tgt_prof["stcg_equity"] = round(parsed["stcg_equity"] + tgt_non5p["stcg"], 2)
+                    tgt_prof["ltcg_equity"] = round(parsed["ltcg_equity"] + tgt_non5p["ltcg"], 2)
+                    tgt_prof["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
+                    if abs(float(parsed.get("mf_ltcg") or 0.0)) > 0.01:
+                        tgt_prof["mf_ltcg"] = round(float(parsed["mf_ltcg"]), 2)
+                    tgt_prof["ltcg_112_other"] = round(float(tgt_non5p.get("ltcg_112_other") or 0.0), 2)
+                    tgt_prof["other_cg_slab"] = round(float(tgt_non5p.get("other_cg_slab") or 0.0), 2)
+                    tgt_prof["fno_pnl"] = parsed["fno_pnl"]
+                    tgt_prof["commodity_pnl"] = parsed["commodity_pnl"]
+                    tgt_prof["intraday_pnl"] = parsed["intraday_pnl"]
+                    tgt_prof["fno_comm_charges"] = parsed["fno_comm_charges"]
+                    if parsed["dividend_found"] > 0:
+                        merge_dividend_income(tgt_prof, parsed["dividend_found"], source="5paisa")
+                    tgt_prof["last_5paisa_file"] = fp_file.name
+                    upsert_tax_profile(tgt_owner, tgt_fy, tgt_prof, db_path=db_path)
+                    st.toast(f"Applied 5paisa Tax P&L → {tgt_owner} (FY {tgt_fy})")
+                    st.success(f"Saved to **{tgt_owner} (FY {tgt_fy})**: " + "; ".join(parsed["notes"]))
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not parse 5paisa Tax P&L: {exc}")
             if non_5p["stcg"] or non_5p["ltcg"]:
                 syms = ", ".join(non_5p["symbols"].keys())
                 st.caption(f"Auto-adds {syms}: STCG {format_inr(non_5p['stcg'])}, LTCG {format_inr(non_5p['ltcg'])}")
@@ -357,7 +361,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     sal_tgt_prof["gross_salary"] = pdf_gs
                     if float(sal_prev.get("standard_deduction") or 0.0) > 0:
                         sal_tgt_prof["standard_deduction"] = float(sal_prev["standard_deduction"])
-                    if float(sal_prev.get("employer_nps") or 0.0) >= 0:
+                    if float(sal_prev.get("employer_nps") or 0.0) > 0:
                         sal_tgt_prof["employer_nps"] = float(sal_prev["employer_nps"])
                     sal_tgt_prof["last_salary_sheet_date"] = sal_prev.get("sheet_date") or date.today().isoformat()
                     sal_tgt_prof["last_salary_sheet_tds"] = float(sal_prev.get("tds_ytd_total") or 0.0)
@@ -620,11 +624,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             if st.button("Save Invoice Overrides", icon=":material/save:", key=f"meru_inv_save_{tax_owner}_{tax_fy}", width="stretch"):
                 profile["meru_invoices"] = [
                     {
-                        "date": str(r.get("date") or "").strip(),
-                        "period": str(r.get("period") or "").strip(),
-                        "profit_covered": float(r.get("profit_covered") or 0.0),
-                        "fee_amount": float(r.get("fee_amount") or 0.0),
-                        "notes": str(r.get("notes") or "").strip(),
+                        "date": "" if pd.isna(r.get("date")) else str(r.get("date")).strip(),
+                        "period": "" if pd.isna(r.get("period")) else str(r.get("period")).strip(),
+                        "profit_covered": 0.0 if pd.isna(r.get("profit_covered")) else float(r.get("profit_covered")),
+                        "fee_amount": 0.0 if pd.isna(r.get("fee_amount")) else float(r.get("fee_amount")),
+                        "notes": "" if pd.isna(r.get("notes")) else str(r.get("notes")).strip(),
                     }
                     for r in inv_ed.to_dict(orient="records")
                 ]

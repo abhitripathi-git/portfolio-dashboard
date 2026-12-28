@@ -95,14 +95,23 @@ def read_input_bytes(file_path_or_bytes: FileInput) -> tuple[bytes, Path | None]
     )
 
 
+def _is_scalar_na(val: Any) -> bool:
+    """Return True for None, float NaN, pd.NaT, or pd.NA without raising on array-like values."""
+    if val is None:
+        return True
+    try:
+        res = pd.isna(val)
+        return bool(res) if isinstance(res, (bool,)) or hasattr(res, "item") and res.ndim == 0 else False
+    except (TypeError, ValueError):
+        return False
+
+
 def normalize_header_text(val: Any) -> str:
     """Normalize a cell value into a clean lowercase string for header matching."""
-    if val is None:
-        return ""
-    if isinstance(val, float) and math.isnan(val):
+    if _is_scalar_na(val):
         return ""
     text = str(val).strip()
-    if text.lower() in {"nan", "none", "null"}:
+    if text.lower() in {"nan", "nat", "<na>", "none", "null"}:
         return ""
     return re.sub(r"\s+", " ", text).strip()
 
@@ -113,12 +122,10 @@ def _alnum_norm(text: str) -> str:
 
 def clean_symbol(raw: Any) -> str:
     """Normalize an equity ticker symbol (uppercase, strip -EQ/-BE/.NS/.BO)."""
-    if raw is None:
-        return ""
-    if isinstance(raw, float) and math.isnan(raw):
+    if _is_scalar_na(raw):
         return ""
     sym = re.sub(r"\s+", " ", str(raw)).strip().upper()
-    if not sym or sym in {"NAN", "NONE", "NULL"}:
+    if not sym or sym in {"NAN", "NAT", "<NA>", "NONE", "NULL"}:
         return ""
     # Strip trailing exchange/series markers iteratively in case of e.g. RELIANCE-EQ.NS
     cleaned = _SYMBOL_SUFFIX_RE.sub("", sym).strip()
@@ -127,17 +134,21 @@ def clean_symbol(raw: Any) -> str:
 
 def normalize_side(raw: Any) -> str | None:
     """Normalize transaction side into BUY, SELL, DIVIDEND, BONUS, or SPLIT."""
-    if raw is None:
-        return None
-    if isinstance(raw, float) and math.isnan(raw):
+    if _is_scalar_na(raw):
         return None
     token = re.sub(r"\s+", " ", str(raw)).strip().upper()
     if not token:
         return None
     if token in _SIDE_MAP:
         return _SIDE_MAP[token]
-    # Handle strings like "BUY - NSE" or "PURCHASE (SIP)"
+    # Prioritize explicit action verbs before qualifier aliases (prevents "LONG TERM SELL" -> BUY)
+    for verb in ("BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT", "REDEMPTION", "REDEEM", "PURCHASE", "SWITCH_IN", "SWITCH_OUT"):
+        if re.search(rf"\b{verb}\b", token):
+            return _SIDE_MAP[verb]
+    # Handle strings like "PURCHASE (SIP)" without letting LONG/SHORT override verbs
     for key, canonical in _SIDE_MAP.items():
+        if key in {"LONG", "SHORT"}:
+            continue
         if len(key) >= 3 and re.search(rf"\b{re.escape(key)}\b", token):
             return canonical
     return None
@@ -145,15 +156,16 @@ def normalize_side(raw: Any) -> str | None:
 
 def normalize_date(val: Any) -> str | None:
     """Normalize dates (strings, datetime, date, pandas Timestamp) to YYYY-MM-DD."""
-    if val is None:
+    if _is_scalar_na(val):
         return None
-    if isinstance(val, float):
-        if math.isnan(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        if math.isnan(fval) or math.isinf(fval):
             return None
         # Handle Excel serial dates if numeric
-        if 20000 <= val <= 80000:
+        if 20000 <= fval <= 80000:
             try:
-                ts = pd.to_datetime(val, unit="D", origin="1899-12-30")
+                ts = pd.to_datetime(fval, unit="D", origin="1899-12-30")
                 return ts.date().isoformat()
             except Exception:
                 return None
@@ -168,7 +180,7 @@ def normalize_date(val: Any) -> str | None:
         return val.isoformat()
 
     text = str(val).strip()
-    if not text or text.lower() in {"nan", "nat", "none", "null", "-", "--"}:
+    if not text or text.lower() in {"nan", "nat", "<na>", "none", "null", "-", "--"}:
         return None
 
     # Strip trailing time portion if present (e.g. "2026-11-20 14:30:00" or "20-11-2026T09:15:00")
@@ -232,12 +244,10 @@ def parse_number(val: Any, default: float | None = 0.0) -> float | None:
 
 def is_cell_empty(val: Any) -> bool:
     """Return True if a tabular cell is effectively empty."""
-    if val is None:
-        return True
-    if isinstance(val, float) and math.isnan(val):
+    if _is_scalar_na(val):
         return True
     text = str(val).strip()
-    return text == "" or text.lower() in {"nan", "none", "null"}
+    return text == "" or text.lower() in {"nan", "nat", "<na>", "none", "null"}
 
 
 def is_summary_or_total_row(cells: list[Any]) -> bool:
@@ -245,10 +255,8 @@ def is_summary_or_total_row(cells: list[Any]) -> bool:
     non_empty = [normalize_header_text(c) for c in cells if not is_cell_empty(c)]
     if not non_empty:
         return True
-    first = non_empty[0].lower()
+    first = non_empty[0].lower().rstrip(":- ")
     if first in {"total", "grand total", "sub total", "subtotal", "net total"}:
-        return True
-    if re.match(r"^(?:grand\s+|sub\s*)?total\b", first):
         return True
     if len(non_empty) == 1 and len(non_empty[0]) > 60:
         return True
@@ -529,9 +537,15 @@ def build_extra_data(row: list[Any], unmapped_cols: dict[int, str]) -> dict[str,
         val = row[col_idx]
         if is_cell_empty(val):
             continue
-        if isinstance(val, (datetime, date)):
+        if isinstance(val, pd.Timestamp):
+            if not pd.isna(val):
+                extra[col_name] = val.isoformat()
+        elif isinstance(val, (datetime, date)):
             extra[col_name] = val.isoformat()
-        elif isinstance(val, (int, float, bool)):
+        elif isinstance(val, float):
+            if math.isfinite(val):
+                extra[col_name] = val
+        elif isinstance(val, (int, bool)):
             extra[col_name] = val
         else:
             extra[col_name] = normalize_header_text(val)

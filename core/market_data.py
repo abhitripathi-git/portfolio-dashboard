@@ -272,13 +272,13 @@ def _db_exists(db_path: Path | str | None) -> bool:
 
 
 def _normalize_dt_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
-    """Ensure index is a sorted, tz-naive DatetimeIndex normalized to midnight."""
+    """Ensure index is a sorted, tz-naive DatetimeIndex normalized to midnight (ns resolution)."""
     if obj.empty:
         return obj
     idx = pd.to_datetime(obj.index)
     if getattr(idx, "tz", None) is not None:
         idx = idx.tz_localize(None)
-    idx = idx.normalize()
+    idx = idx.normalize().astype("datetime64[ns]")
     out = obj.copy()
     out.index = idx
     out = out[~out.index.duplicated(keep="last")]
@@ -649,7 +649,7 @@ def fetch_latest_prices(
         if a_row and a_row.get("yahoo_symbol"):
             resolved = str(a_row["yahoo_symbol"]).strip()
             sym_to_yahoo[sym] = resolved
-            _CACHE.set(("sym_resolve", raw_u, "", str(db_path or "")), resolved)
+            _CACHE.set(("resolve", raw_u, "", str(db_path or "")), resolved)
         else:
             still_unresolved.append(sym)
     if len(still_unresolved) > 1:
@@ -665,7 +665,7 @@ def fetch_latest_prices(
                     sym_to_yahoo[sym] = fut.result(timeout=max(0.1, deadline - _time.monotonic()))
                 except Exception:
                     timed_out = True
-                    sym_to_yahoo[sym] = f"{sym}.NS"
+                    sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
         finally:
             pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
     else:
@@ -774,7 +774,7 @@ def fetch_historical_prices(
                         sym_to_yahoo[sym] = fut.result(timeout=10)
                     except Exception:
                         r_timed_out = True
-                        sym_to_yahoo[sym] = f"{sym}.NS"
+                        sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
             finally:
                 rpool.shutdown(wait=not r_timed_out, cancel_futures=r_timed_out)
         else:
@@ -804,14 +804,14 @@ def fetch_historical_prices(
             ysym = sym_to_yahoo[sym]
             # Populate split cache from batch download so _build_split_multiplier_fn avoids 150+ individual Ticker.splits calls
             sp_raw = _extract_field_series_from_download(batch_df, ysym, field_name="Stock Splits", requested_count=len(unique_yahoo))
-            if batch_ok:
+            s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
+            # Only cache split data when this ticker actually appeared in the batch response
+            if batch_ok and (not s.empty or not sp_raw.empty):
                 sp_pos = sp_raw[sp_raw > 0] if not sp_raw.empty else pd.Series(dtype=float)
                 _CACHE.set(("splits", ysym, start_iso), sp_pos.copy())
                 prev_hit, prev_val = _CACHE.get(("splits_min_dt", ysym))
                 if not prev_hit or not isinstance(prev_val, tuple) or start_iso <= prev_val[0]:
                     _CACHE.set(("splits_min_dt", ysym), (start_iso, sp_pos.copy()))
-
-            s = _extract_close_series_from_download(batch_df, ysym, requested_count=len(unique_yahoo))
             # Only run per-ticker fallback if batch download itself failed or for <= 3 symbols
             if s.empty and (not batch_ok or (len(unique_yahoo) <= 5 and fallback_count < 3)):
                 fallback_count += 1
@@ -893,13 +893,14 @@ def fetch_benchmark_series(
                     progress=False,
                     threads=False,
                 )
-                series = _extract_close_series_from_download(df, ticker, requested_count=1)
-                if series.empty:
+            series = _extract_close_series_from_download(df, ticker, requested_count=1)
+            if series.empty:
+                with _get_yf_key_lock(ticker):
                     hist = yf.Ticker(ticker).history(start=start_iso, end=yf_end_iso, auto_adjust=True)
-                    if hist is not None and not hist.empty and "Close" in hist.columns:
-                        clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
-                        if not clean.empty:
-                            series = _normalize_dt_index(clean)
+                if hist is not None and not hist.empty and "Close" in hist.columns:
+                    clean = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                    if not clean.empty:
+                        series = _normalize_dt_index(clean)
             if not series.empty:
                 if end_iso:
                     series = series.loc[: pd.Timestamp(end_iso)]
@@ -1055,6 +1056,7 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
         return dict(result)
     except Exception as exc:
         logger.warning("MF NAV lookup failed (code=%s, name=%s): %s", code, name, exc)
+        _CACHE.set(cache_key, None, ttl_seconds=60)
         return None
 
 
@@ -1280,21 +1282,27 @@ def fetch_real_cap_allocations(
             if not q_str:
                 continue
             try:
-                res = sess.get(
+                r_srch = sess.get(
                     "https://groww.in/v1/api/search/v3/query/global/st_p_query",
                     params={"page": 0, "query": q_str, "size": 6, "web": "true"},
                     headers=headers,
                     timeout=8,
-                ).json()
+                )
+                if r_srch.status_code != 200:
+                    continue
+                res = r_srch.json()
                 candidates = [c.get("search_id") for c in (res.get("data", {}).get("content") or []) if c.get("search_id")]
                 ordered = [c for c in candidates if "direct" in c] + [c for c in candidates if "direct" not in c]
                 fallback_holdings: list[dict[str, Any]] | None = None
                 for sid in ordered:
-                    d = sess.get(
+                    r_sch = sess.get(
                         f"https://groww.in/v1/api/data/mf/web/v4/scheme/search/{sid}",
                         headers=headers,
                         timeout=8,
-                    ).json()
+                    )
+                    if r_sch.status_code != 200:
+                        continue
+                    d = r_sch.json()
                     h_list = d.get("holdings") or []
                     if not h_list:
                         continue
@@ -1345,16 +1353,10 @@ def fetch_real_cap_allocations(
 
     # 1. Direct Indian Equities (0ms lookup in Top-284 SEBI universe; stocks outside Top-250 are Small Cap)
     for ukey, meta in eq_items.items():
-        if "LIQUID" in ukey or "OVERNIGHT" in ukey:
-            rows_to_save.append(
-                {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 0.0, "mid_pct": 0.0, "small_pct": 0.0, "other_pct": 100.0}
-            )
-            resolved_keys.add(ukey)
-            continue
         sym_upper = ukey.upper()
         name_upper = str(meta.get("name") or "").upper()
-        # Explicit non-equity / ETF / SIF / foreign routing before defaulting
-        if any(tok in sym_upper or tok in name_upper for tok in ("LIQUID", "GOLD", "SILVER", "GILT", "SGB", "BOND", "SIF", "REIT", "INVIT", "MON100", "NASDAQ", "MAFANG", "N100")):
+        # Explicit non-equity / ETF / SIF / foreign routing before defaulting (word-boundary match)
+        if re.search(r"\b(LIQUID|OVERNIGHT|GOLD|SILVER|GOLDBEES|SILVERBEES|GILT|SGB|BOND|SIF|REIT|INVIT|MON100|NASDAQ|MAFANG|N100)\b", f"{sym_upper} {name_upper}"):
             rows_to_save.append(
                 {"asset_key": ukey, "asset_class": "EQUITY", "large_pct": 0.0, "mid_pct": 0.0, "small_pct": 0.0, "other_pct": 100.0}
             )

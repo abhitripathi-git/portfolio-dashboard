@@ -476,3 +476,117 @@ def test_all_seven_tabs_render_cleanly_apptest(tmp_path: Path, monkeypatch: pyte
         at.segmented_control[0].set_value(tab).run()
         assert not at.exception, f"Tab '{tab}' raised: {at.exception[0].message}"
 
+
+def test_full_sweep_regression_guards(tmp_path: Path) -> None:
+    import pandas as pd
+    from core.analytics import _compute_portfolio_xirr_from_transactions
+    from core.db import _normalize_extra_data, get_connection, upsert_holding_baselines, upsert_mf_holdings
+    from core.health import run_data_health_checks
+    from core.mf_stewardship import _classify_scheme_holdings
+    from ingestion._utils import build_extra_data, is_cell_empty, is_summary_or_total_row, normalize_date, normalize_side
+    from ingestion.cams_cas import import_cams_cas
+    from ingestion.manual_delta import add_manual_mf_transactions
+    from ingestion.tax_statements import parse_bank_statement_income, parse_fivepaisa_tax_pnl
+    from ui.formatters import format_xirr
+
+    # 1. Pandas 3.x NaT/NA + side priority + integer Excel serial date + "Total Transport"
+    assert is_cell_empty(pd.NaT) is True
+    assert is_cell_empty(pd.NA) is True
+    assert build_extra_data([pd.NaT, pd.NA, float("inf"), "ok"], {0: "a", 1: "b", 2: "c", 3: "d"}) == {"d": "ok"}
+    assert normalize_side("LONG TERM SELL") == "SELL"
+    assert normalize_side("SHORT TERM BUY") == "BUY"
+    assert normalize_date(45658) == "2025-01-01"
+    assert is_summary_or_total_row(["Total Transport Systems", 100]) is False
+    assert is_summary_or_total_row(["Grand Total:", 100]) is True
+
+    # 2. _normalize_extra_data validates strings and preserves nested dicts
+    assert _normalize_extra_data("not-valid-json") == "{}"
+    assert '"nested": {"a": 1}' in _normalize_extra_data({"nested": {"a": 1}})
+
+    # 3. Health check does not create an empty DB file for a nonexistent path
+    missing_db = tmp_path / "does_not_exist.db"
+    h_res = run_data_health_checks(db_path=missing_db)
+    assert h_res["status"] == "error"
+    assert not missing_db.exists()
+
+    # 4. Empty NSE cap universe must NOT poison cap_split as 100% small cap
+    parsed_h = _classify_scheme_holdings(
+        [{"nature_name": "EQUITY", "company_name": "Reliance Industries", "stock_search_id": "reliance-industries", "corpus_per": 100.0}],
+        {},
+    )
+    assert parsed_h["cap_lookup_ok"] is False
+    assert parsed_h["cap_split"] == {}
+
+    # 5. XIRR preserves opening baseline when post-baseline BUY exists & respects include_equity=False
+    db_x = tmp_path / "xirr.db"
+    init_db(db_x, seed_default_owners=False)
+    acc = get_or_create_account("Abhishek", "5paisa", db_path=db_x)
+    upsert_holding_baselines(
+        acc["id"],
+        [{"symbol": "TCS", "quantity": 10, "avg_price": 3000.0, "invested_value": 30000.0, "as_of_date": "2024-01-01"}],
+        db_path=db_x,
+    )
+    insert_transactions(
+        acc["id"],
+        [{"trade_date": "2025-01-01", "symbol": "TCS", "side": "BUY", "quantity": 10, "price": 4000.0, "amount": 40000.0}],
+        source="test",
+        db_path=db_x,
+    )
+    from datetime import date
+    _, eq_xirr, _ = _compute_portfolio_xirr_from_transactions(
+        "Abhishek", set(), True, 90000.0, 0.0, date(2026, 1, 1), db_x, include_equity=True
+    )
+    assert eq_xirr is not None and 0.10 < eq_xirr < 0.30
+    ov_no_eq, eq_no_eq, _ = _compute_portfolio_xirr_from_transactions(
+        "Abhishek", set(), True, 0.0, 0.0, date(2026, 1, 1), db_x, include_equity=False
+    )
+    assert ov_no_eq is None and eq_no_eq is None
+
+    # 6. Manual MF tx preserves existing tax_category="debt_slab"
+    db_mf = tmp_path / "mf_cat.db"
+    init_db(db_mf, seed_default_owners=False)
+    acc_mf = get_or_create_account("Abhishek", "cams_cas", db_path=db_mf)
+    upsert_mf_holdings(
+        acc_mf["id"],
+        [{"folio_number": "F1", "scheme_name": "HDFC Liquid Fund - Direct Growth", "amfi_code": "119063", "units": 10.0, "avg_nav": 4000.0, "invested_value": 40000.0, "tax_category": "debt_slab", "as_of_date": "2026-01-01"}],
+        db_path=db_mf,
+    )
+    add_manual_mf_transactions(
+        [{"scheme_name": "HDFC Liquid Fund - Direct Growth", "amfi_code": "119063", "folio_number": "F1", "trade_date": "2026-02-01", "side": "BUY", "units": 5.0, "nav": 4100.0}],
+        owner="Abhishek",
+        broker="cams_cas",
+        db_path=db_mf,
+    )
+    with get_connection(db_mf) as c:
+        tc = c.execute("SELECT tax_category FROM mf_holdings WHERE folio_number='F1'").fetchone()[0]
+    assert tc == "debt_slab"
+
+    # 7. Transaction-only CAMS CSV import does not wipe existing mf_holdings
+    tx_csv = (
+        "Date,Scheme Name,Transaction Type,Units,NAV,Amount\n"
+        "2026-03-01,HDFC Liquid Fund - Direct Growth,PURCHASE,1,4150,4150\n"
+        "2026-03-02,HDFC Liquid Fund - Direct Growth,STAMP_DUTY_TAX,0,0,0.2\n"
+    ).encode()
+    import_cams_cas(tx_csv, "mf_tx.csv", owner="Abhishek", replace_mf=True, db_path=db_mf)
+    with get_connection(db_mf) as c:
+        cnt = c.execute("SELECT COUNT(*) FROM mf_holdings").fetchone()[0]
+        bad_sides = c.execute("SELECT COUNT(*) FROM transactions WHERE side NOT IN ('BUY','SELL','DIVIDEND','BONUS','SPLIT')").fetchone()[0]
+    assert cnt == 1 and bad_sides == 0
+
+    # 8. Duplicate headers in tabular P&L and bank statement + March 31 timestamp
+    dup_csv = b"Scrip,Short Term,Short Term\nTCS,100,200\n"
+    parsed_pnl = parse_fivepaisa_tax_pnl(dup_csv, "pnl.csv")
+    assert parsed_pnl["stcg_equity"] == 300.0
+    assert "client_code" in parsed_pnl
+
+    bank_csv = (
+        "Date,Narration,Credit,Credit\n"
+        "31/03/2027 14:30:00,DIVIDEND INFY,1200,\n"
+    ).encode()
+    scanned = parse_bank_statement_income(bank_csv, "bank.csv", fy="2026-27")
+    assert scanned["dividend_total"] == 1200.0
+
+    # 9. format_xirr handles non-numeric input safely
+    assert format_xirr("bad") == "N/A"  # type: ignore[arg-type]
+
+

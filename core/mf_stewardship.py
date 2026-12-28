@@ -166,7 +166,13 @@ def _fetch_single_groww_scheme(
             fallback: tuple[dict[str, Any], str] | None = None
             for sid in ordered[:4]:
                 url = f"https://groww.in/v1/api/data/mf/web/v4/scheme/search/{sid}"
-                d = sess.get(url, headers=headers, timeout=8).json()
+                try:
+                    r_d = sess.get(url, headers=headers, timeout=8)
+                    if r_d.status_code != 200:
+                        continue
+                    d = r_d.json()
+                except Exception:
+                    continue
                 if not isinstance(d, dict) or not (d.get("holdings") or d.get("aum")):
                     continue
                 if amfi_code and str(d.get("scheme_code") or "").strip() == amfi_code:
@@ -258,10 +264,14 @@ def _classify_scheme_holdings(
         sid = str(h.get("stock_search_id") or "").strip()
         clean_name = _strip_futures_company_name(cname).lower()
         is_foreign_like = bool(re.search(r"\b(inc|corp|plc|adr|alphabet|microsoft|meta|amazon|apple|nvidia)\b", clean_name))
-        bucket = by_sid.get(sid) or by_name.get(clean_name)
-        if bucket is None:
-            bucket = "cash" if (is_foreign_like or "futures" in cname.lower() or not sid) else "small"
-        cap_totals[bucket] += w
+        if not by_sid and not by_name:
+            bucket = "other"
+        else:
+            bucket = by_sid.get(sid) or by_name.get(clean_name)
+            if bucket is None:
+                bucket = "cash" if (is_foreign_like or "futures" in cname.lower() or not sid) else "small"
+        if bucket != "other":
+            cap_totals[bucket] += w
 
         sector = str(h.get("sector_name") or "Other").strip() or "Other"
         sector_totals[sector] = sector_totals.get(sector, 0.0) + w
@@ -288,10 +298,12 @@ def _classify_scheme_holdings(
     ]
     top10_weight = round(sum(r["weight_pct"] for r in eq_rows[:10]), 1)
 
+    cap_lookup_ok = bool(by_sid or by_name)
     return {
         "stock_count": len(eq_rows),
         "top10_weight_pct": top10_weight,
-        "cap_split": cap_split,
+        "cap_split": cap_split if cap_lookup_ok else {},
+        "cap_lookup_ok": cap_lookup_ok,
         "top_sectors": top_sectors,
         "top_holdings": eq_rows[:12],
         "all_holdings": eq_rows,
@@ -331,49 +343,58 @@ def fetch_mf_deep_disclosures(
     if not positions:
         return {"schemes": [], "skipped": skipped, "market_regime_hits": [], "timings": {}}
 
-    sess = _get_http_session()
     headers = {"User-Agent": "Mozilla/5.0"}
 
     t0 = time.perf_counter()
     universe: dict[str, Any] = {}
     payloads: dict[str, tuple[dict[str, Any], str]] = {}
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        uni_fut = pool.submit(_fetch_bulk_nse_cap_universe, sess, headers)
+    pool = ThreadPoolExecutor(max_workers=10)
+    timed_out = False
+    try:
+        uni_fut = pool.submit(lambda: _fetch_bulk_nse_cap_universe(_get_http_session(), headers))
         scheme_futs = {
-            p["scheme_name"]: pool.submit(_fetch_single_groww_scheme, sess, headers, p["scheme_name"], p["amfi_code"])
+            p["scheme_name"]: pool.submit(
+                lambda sn=p["scheme_name"], ac=p["amfi_code"]: _fetch_single_groww_scheme(_get_http_session(), headers, sn, ac)
+            )
             for p in positions
         }
         regime_fut = (
-            pool.submit(_news_rss_snippets, sess, "India equity market regime momentum smallcap midcap outlook", 4)
+            pool.submit(lambda: _news_rss_snippets(_get_http_session(), "India equity market regime momentum smallcap midcap outlook", 4))
             if include_web_intel
             else None
         )
         try:
             universe = uni_fut.result(timeout=10) or {}
         except Exception as exc:
+            timed_out = True
             logger.debug("Bulk NSE universe fetch failed: %s", exc)
         for sname, fut in scheme_futs.items():
             try:
                 payloads[sname] = fut.result(timeout=12) or ({}, "")
             except Exception:
+                timed_out = True
                 payloads[sname] = ({}, "")
         try:
             market_regime_hits = regime_fut.result(timeout=10) if regime_fut else []
         except Exception as exc:
+            timed_out = True
             logger.debug("Market regime RSS fetch failed: %s", exc)
             market_regime_hits = []
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
     t_disclosures = round(time.perf_counter() - t0, 2)
 
     t1 = time.perf_counter()
     web_intel_map: dict[str, dict[str, Any]] = {}
     if include_web_intel:
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        wpool = ThreadPoolExecutor(max_workers=8)
+        w_timed_out = False
+        try:
             intel_futs = {
-                p["scheme_name"]: pool.submit(
-                    _fetch_fund_web_intelligence,
-                    sess,
-                    p["scheme_name"],
-                    [m["name"] for m in _extract_managers((payloads.get(p["scheme_name"]) or ({}, ""))[0])],
+                p["scheme_name"]: wpool.submit(
+                    lambda sn=p["scheme_name"], mgrs=[m["name"] for m in _extract_managers((payloads.get(p["scheme_name"]) or ({}, ""))[0])]: _fetch_fund_web_intelligence(
+                        _get_http_session(), sn, mgrs
+                    )
                 )
                 for p in positions
             }
@@ -381,10 +402,13 @@ def fetch_mf_deep_disclosures(
                 try:
                     web_intel_map[sname] = fut.result(timeout=12) or {}
                 except Exception:
+                    w_timed_out = True
                     web_intel_map[sname] = {}
+        finally:
+            wpool.shutdown(wait=not w_timed_out, cancel_futures=w_timed_out)
     t_web = round(time.perf_counter() - t1, 2)
 
-    retrieved_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    retrieved_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     enriched: list[dict[str, Any]] = []
     for pos in positions:
         payload, src_url = payloads.get(pos["scheme_name"]) or ({}, "")
@@ -1153,8 +1177,10 @@ def build_mf_intelligence_prompt_packet(
                     },
                 }
                 for s in schemes
+                if s.get("cap_lookup_ok", True)
             ]
-            save_mf_source_snapshots_batch(batch_items, db_path=db_path)
+            if batch_items:
+                save_mf_source_snapshots_batch(batch_items, db_path=db_path)
 
     xray = compute_portfolio_xray(schemes, direct_holdings=direct_holdings)
     diff = compute_snapshot_diff(schemes, prev_snapshots)

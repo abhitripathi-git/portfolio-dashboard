@@ -678,31 +678,37 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
                     payload = [(f.name, f.getvalue()) for f in up_files]
                     preview = parse_smart_upload_batch(payload, pdf_password=pdf_pw or None)
                     st.session_state["smart_upload_preview"] = preview
-            try:
-                with st.spinner("Importing core rows & summary-only tax patches..."):
-                    res = apply_smart_upload_batch(
-                        result=preview,
-                        owner=owner_name,
-                        db_path=db_path,
-                        broker=broker,
-                        pdf_password=pdf_pw or None,
-                        replace_holdings=replace_holdings,
-                        replace_mf=replace_mf,
-                        rebuild_holdings=True,
-                    )
-                invalidate_all_caches(clear_live_market=False)
-                st.session_state.pop("smart_upload_preview", None)
-                st.success(
-                    f"Imported batch for **{res['account']['owner']}** "
-                    f"(`{res['account']['account_name']}`) · "
-                    f"{res['duplicates_skipped']} duplicate(s) skipped"
-                    + (f" · Tax FYs updated: {', '.join(res['tax_updated_fys'])}" if res["tax_updated_fys"] else "")
+            if len(preview.get("client_codes") or []) > 1:
+                st.error(
+                    f"Import blocked: multiple client codes detected ({', '.join(preview['client_codes'])}). "
+                    "Upload one account's files at a time."
                 )
-                with st.expander("Import details", expanded=True):
-                    for act in res["actions"]:
-                        st.caption(f"• {act}")
-            except Exception as exc:
-                st.error(f"Smart import failed: {exc}")
+            else:
+                try:
+                    with st.spinner("Importing core rows & summary-only tax patches..."):
+                        res = apply_smart_upload_batch(
+                            result=preview,
+                            owner=owner_name,
+                            db_path=db_path,
+                            broker=broker,
+                            pdf_password=pdf_pw or None,
+                            replace_holdings=replace_holdings,
+                            replace_mf=replace_mf,
+                            rebuild_holdings=True,
+                        )
+                    invalidate_all_caches(clear_live_market=False)
+                    st.session_state.pop("smart_upload_preview", None)
+                    st.success(
+                        f"Imported batch for **{res['account']['owner']}** "
+                        f"(`{res['account']['account_name']}`) · "
+                        f"{res['duplicates_skipped']} duplicate(s) skipped"
+                        + (f" · Tax FYs updated: {', '.join(res['tax_updated_fys'])}" if res["tax_updated_fys"] else "")
+                    )
+                    with st.expander("Import details", expanded=True):
+                        for act in res["actions"]:
+                            st.caption(f"• {act}")
+                except Exception as exc:
+                    st.error(f"Smart import failed: {exc}")
 
     preview = st.session_state.get("smart_upload_preview")
     if preview is not None:

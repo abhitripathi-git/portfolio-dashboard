@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -118,12 +119,12 @@ def _fetch_nse_index_constituents(index_name: str) -> dict[str, float]:
         "Referer": "https://www.nseindia.com/",
     }
     try:
-        session = requests.Session()
-        session.get("https://www.nseindia.com", headers=headers, timeout=5)
-        url = f"https://www.nseindia.com/api/equity-stockIndices?index={quote(index_name)}"
-        resp = session.get(url, headers=headers, timeout=8)
-        resp.raise_for_status()
-        payload = resp.json()
+        with requests.Session() as session:
+            session.get("https://www.nseindia.com", headers=headers, timeout=5)
+            url = f"https://www.nseindia.com/api/equity-stockIndices?index={quote(index_name)}"
+            resp = session.get(url, headers=headers, timeout=8)
+            resp.raise_for_status()
+            payload = resp.json()
         rows = payload.get("data", []) if isinstance(payload, dict) else []
 
         raw_weights: dict[str, float] = {}
@@ -174,7 +175,7 @@ def _normalize_constituent_weights(raw_map: dict[str, Any]) -> dict[str, float]:
             continue
         try:
             w = float(wt)
-            if w > 0:
+            if math.isfinite(w) and w > 0:
                 out[clean_sym] = round(w, 4)
         except (TypeError, ValueError):
             continue
@@ -291,10 +292,11 @@ def analyze_mf_stock_overlap(
         if isinstance(row.get("extra_data"), dict):
             extra_by_scheme.setdefault(key, {}).update(row["extra_data"])
 
-    # Aggregate direct equity holdings by symbol
+    # Aggregate direct equity holdings by normalized NSE symbol (fall back to raw DB symbol)
     direct_by_symbol: dict[str, float] = {}
     for h in snapshot["equity_holdings"]:
-        sym = str(h["symbol"]).strip().upper()
+        ysym = str(h.get("yahoo_symbol") or "").strip().upper()
+        sym = ysym.split(".")[0] if ysym else str(h["symbol"]).strip().upper()
         direct_by_symbol[sym] = direct_by_symbol.get(sym, 0.0) + float(h["current_value"])
 
     # Aggregate MF holdings by scheme_name (preserving resolved amfi_code)

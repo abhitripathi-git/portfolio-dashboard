@@ -279,7 +279,7 @@ def add_manual_trades(
         "trades": trades,
         **tx_res,
     }
-    if rebuild_holdings and trades:
+    if rebuild_holdings and trades and tx_res.get("inserted", 0) > 0:
         result["rebuilt"] = rebuild_holdings_from_transactions(
             account_id=account["id"],
             db_path=db_path,
@@ -318,7 +318,8 @@ def _normalize_mf_tx(raw: dict[str, Any], idx: int, source: str) -> dict[str, An
 
     raw_amount = raw.get("amount")
     if raw_amount is not None and str(raw_amount).strip() != "":
-        amount = round(abs(float(parse_number(raw_amount, default=0.0) or 0.0)), 2)
+        parsed_amt = abs(float(parse_number(raw_amount, default=0.0) or 0.0))
+        amount = round(parsed_amt if parsed_amt > 0 else units * nav, 2)
     else:
         amount = round(units * nav, 2)
 
@@ -330,6 +331,9 @@ def _normalize_mf_tx(raw: dict[str, Any], idx: int, source: str) -> dict[str, An
     extra_data.setdefault("scheme_name", scheme_name)
     if raw.get("remarks"):
         extra_data.setdefault("remarks", str(raw["remarks"]).strip())
+    for ref_k in ("trade_id", "order_id"):
+        if raw.get(ref_k):
+            extra_data.setdefault(ref_k, str(raw[ref_k]).strip())
     if folio_number:
         extra_data.setdefault("folio_number", folio_number)
 
@@ -448,7 +452,7 @@ def add_manual_mf_transactions(
                 """
                 SELECT id, folio_number, scheme_name, amfi_code, isin, units, avg_nav,
                        invested_value, as_of_date, source, region, advisory_source,
-                       advisory_notes, extra_data
+                       advisory_notes, tax_category, extra_data
                 FROM mf_holdings
                 WHERE account_id = ?
                 """,
@@ -456,8 +460,8 @@ def add_manual_mf_transactions(
             ).fetchall()
             existing = [dict(r) for r in rows]
 
-            # Apply in chronological order for accurate average NAV and as_of_date
-            for item in sorted(inserted_txs, key=lambda x: x["trade_date"]):
+            # Apply in chronological order (BUY before SELL on same day) for accurate avg NAV
+            for item in sorted(inserted_txs, key=lambda x: (x["trade_date"], 0 if x["side"] == "BUY" else 1)):
                 scheme_name = item["_scheme_name"]
                 amfi_code = item["_amfi_code"]
                 folio_number = item["_folio_number"]

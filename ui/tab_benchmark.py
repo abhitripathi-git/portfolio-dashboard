@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import math
 from typing import Any
 
 import pandas as pd
@@ -423,6 +424,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 key="bench_custom_end",
             )
 
+    if preset == "Custom" and custom_start > custom_end:
+        st.warning("Start Date must be on or before End Date.")
+        return
+
     start_iso, end_iso = _resolve_date_window(preset, custom_start, custom_end)
     sec_arg = None if sec_bench_key == "NONE" else sec_bench_key
     excl_tuple = tuple(sorted(excluded_scrips))
@@ -726,8 +731,12 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 board_lookup = {str(r.get("name", "")): r for r in peer_board}
                 for tr in peer_traces:
                     tname = str(tr.get("name", ""))
-                    raw_end_ret = float(tr["returns"][-1]) if tr.get("returns") else None
-                    if raw_end_ret is None:
+                    raw_last = tr["returns"][-1] if tr.get("returns") else None
+                    try:
+                        raw_end_ret = float(raw_last) if (raw_last is not None and not pd.isna(raw_last)) else None
+                    except (TypeError, ValueError):
+                        raw_end_ret = None
+                    if raw_end_ret is None or not math.isfinite(raw_end_ret):
                         continue
                     # Annualize 3Y cumulative returns to CAGR so bars match cat_median_3y_pct (annualized)
                     is_partial = " (since " in tname

@@ -280,11 +280,12 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
     render_attention_strip(_build_attention_items(holdings, other_rows, cur_total))
 
     # 4. Symmetrical 50/50 Row 1: Asset Allocation + Family Split / Top 5
-    nw_total_val = cur_total + alt_current
+    eff_alt_current = alt_current if selection.account_id is None else 0.0
+    nw_total_val = cur_total + eff_alt_current
     alloc_html = build_segmented_bar_html(
         title="Asset Allocation",
-        subtitle=f"Total net worth · {format_inr_compact(nw_total_val)}" if alt_current > 0 else f"Market portfolio · {format_inr_compact(cur_total)}",
-        segments=_asset_class_segments(holdings, alt_current=alt_current),
+        subtitle=f"Total net worth · {format_inr_compact(nw_total_val)}" if eff_alt_current > 0 else f"Market portfolio · {format_inr_compact(cur_total)}",
+        segments=_asset_class_segments(holdings, alt_current=eff_alt_current),
     )
     if selection.owner is None and selection.account_id is None and holdings:
         side_html = build_breakdown_card_html(

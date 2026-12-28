@@ -228,6 +228,10 @@ def _write_sync_meta(dest_dir: Path, source_db: Path, encrypted: bool) -> dict[s
         "encrypted": bool(encrypted),
     }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    try:
+        os.chmod(meta_path, 0o600)
+    except OSError:
+        pass
     return meta
 
 
@@ -326,12 +330,14 @@ def sync_backup_to_cloud(
     if effective_pass:
         db_dest = dest_dir / "portfolio.db.enc"
         encrypt_file(tmp_db, db_dest, effective_pass)
+        snap_sha = _file_sha256(tmp_db)
         tmp_db.unlink(missing_ok=True)
         # Do not leave stale unencrypted snapshot alongside encrypted backup
         (dest_dir / "portfolio.db").unlink(missing_ok=True)
         encrypted = True
     else:
         db_dest = dest_dir / "portfolio.db"
+        snap_sha = _file_sha256(tmp_db)
         tmp_db.replace(db_dest)
         try:
             os.chmod(db_dest, 0o600)
@@ -377,6 +383,7 @@ def sync_backup_to_cloud(
         "dest_dir": dest_dir,
         "db_backup_path": db_dest,
         "zip_backup_path": zip_dest,
+        "db_sha256": snap_sha,
         "message": f"Synced to {mode}{enc_tag} at {ts}",
     }
 
@@ -617,9 +624,10 @@ def sync_data_to_github_private_repo(
     if head_sha:
         try:
             state_file.write_text(json.dumps({"last_pushed_sha": head_sha, "synced_at": ts}, indent=2), encoding="utf-8")
+            os.chmod(state_file, 0o600)
         except Exception:
             pass
-    return {"ok": True, "repo_url": target_url, "message": f"Pushed latest DB to private GitHub repo at {ts}"}
+    return {"ok": True, "repo_url": target_url, "head_sha": head_sha, "message": f"Pushed latest DB to private GitHub repo at {ts}"}
 
 
 def sync_online(db_path: Path, backup_dir: Path | None = None, force: bool = False) -> dict[str, object]:
@@ -756,7 +764,7 @@ def compute_db_content_hash(db_path: Path) -> str:
     if not p.exists() or p.stat().st_size == 0:
         return ""
     h = hashlib.sha256()
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=15)
+    conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=15)
     try:
         existing = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for tbl in _SYNC_TRACKED_TABLES:
@@ -801,8 +809,8 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
         except sqlite3.Error:
             return None
 
-    loc_conn = sqlite3.connect(f"file:{local_db}?mode=ro", uri=True, timeout=15)
-    rem_conn = sqlite3.connect(f"file:{remote_db}?mode=ro", uri=True, timeout=15)
+    loc_conn = sqlite3.connect(f"{Path(local_db).resolve().as_uri()}?mode=ro", uri=True, timeout=15)
+    rem_conn = sqlite3.connect(f"{Path(remote_db).resolve().as_uri()}?mode=ro", uri=True, timeout=15)
     try:
         reasons: list[str] = []
 
@@ -820,6 +828,10 @@ def _detect_local_ahead_of_remote(local_db: Path, remote_db: Path, source_label:
 
         # Check mutable user-edited tables by logical key + updated_at (so an updated row doesn't trigger a false conflict)
         mutable_specs = (
+            ("accounts", ("owner", "broker", "account_name"), "account edits"),
+            ("holdings", ("account_id", "symbol", "asset_type"), "equity holdings edits"),
+            ("holding_baselines", ("account_id", "symbol", "asset_type"), "baseline edits"),
+            ("mf_holdings", ("account_id", "folio_number", "scheme_name"), "MF holdings edits"),
             ("other_assets", ("owner", "name"), "alt asset edits"),
             ("tax_profiles", ("owner", "fy"), "tax profile edits"),
             ("cap_allocations", ("asset_key",), "cap allocation edits"),
@@ -892,8 +904,8 @@ def _summarize_db_diff(db_a: Path, db_b: Path) -> str:
     p_a, p_b = Path(db_a), Path(db_b)
     if not p_a.exists() or not p_b.exists():
         return "missing DB"
-    conn_a = sqlite3.connect(f"file:{p_a}?mode=ro", uri=True, timeout=15)
-    conn_b = sqlite3.connect(f"file:{p_b}?mode=ro", uri=True, timeout=15)
+    conn_a = sqlite3.connect(f"{p_a.resolve().as_uri()}?mode=ro", uri=True, timeout=15)
+    conn_b = sqlite3.connect(f"{p_b.resolve().as_uri()}?mode=ro", uri=True, timeout=15)
     parts: list[str] = []
     try:
         for tbl, short in (
@@ -1115,6 +1127,7 @@ def _save_sync_receipt(db_path: Path, db_hash: str, remote_sha: str = "", drive_
     }
     try:
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.chmod(p, 0o600)
     except OSError:
         pass
 
@@ -1166,7 +1179,12 @@ def smart_sync(
                 g_res = sync_data_to_github_private_repo(db_path, repo_url=repo_url, stage_dir=stage_dir, force=force_flag)
                 ok_push = bool(d_res.get("ok")) and (bool(g_res.get("ok")) or bool(g_res.get("skipped")))
                 if ok_push:
-                    _save_sync_receipt(db_path, local_hash, remote_sha=meta_out.get("remote_sha", ""), drive_sha=_file_sha256(db_path) if db_path.exists() else "")
+                    _save_sync_receipt(
+                        db_path,
+                        local_hash,
+                        remote_sha=str(g_res.get("head_sha") or meta_out.get("remote_sha") or ""),
+                        drive_sha=str(d_res.get("db_sha256") or ""),
+                    )
                 msg = f"Pushed local DB to cloud at {ts}" if ok_push else f"Push partial: {d_res.get('message', '')} · {g_res.get('message', '')}"
                 return {
                     "ok": ok_push,

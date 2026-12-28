@@ -198,7 +198,7 @@ def main() -> None:
     elif active_tab == "upload":
         render_upload_tab(selection)
 
-    if is_live_refreshing:
+    if is_live_refreshing and not st.session_state.get("_live_poll_timed_out", False):
         _ready_fn = getattr(_data_service, "is_snapshot_live_ready", None)
         if _ready_fn is not None:
             import time as _time
@@ -208,14 +208,17 @@ def main() -> None:
             def _poll_live_snapshot() -> None:
                 if _ready_fn(selection.owner, selection.db_path, get_data_version(selection.db_path)):
                     st.session_state.pop("_live_poll_started_at", None)
+                    st.session_state.pop("_live_poll_timed_out", None)
                     st.rerun(scope="app")
                 elif (_time.monotonic() - _poll_start) > 45.0:
                     st.session_state.pop("_live_poll_started_at", None)
+                    st.session_state["_live_poll_timed_out"] = True
                     st.rerun(scope="app")
 
             _poll_live_snapshot()
-    else:
+    elif not is_live_refreshing:
         st.session_state.pop("_live_poll_started_at", None)
+        st.session_state.pop("_live_poll_timed_out", None)
 
 
 if __name__ == "__main__":

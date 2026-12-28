@@ -91,16 +91,37 @@ def _infer_service_fy_from_period(period: str, fallback_date_iso: str = "") -> s
     return ""
 
 
+def _dedupe_headers(headers: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for h in headers:
+        if h not in seen:
+            seen[h] = 1
+            out.append(h)
+        else:
+            seen[h] += 1
+            out.append(f"{h}__{seen[h]}")
+    return out
+
+
 def _read_all_sheets(file_bytes: bytes, filename: str) -> dict[str, pd.DataFrame]:
     lower = filename.lower()
-    buf = io.BytesIO(file_bytes)
     if lower.endswith(".csv"):
-        return {"Sheet1": pd.read_csv(buf, header=None, dtype=str)}
-    xls = pd.ExcelFile(buf)
-    return {
-        str(name): pd.read_excel(xls, sheet_name=name, header=None, dtype=str)
-        for name in xls.sheet_names
-    }
+        text = ""
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                text = file_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = file_bytes.decode("utf-8", errors="replace")
+        return {"Sheet1": pd.read_csv(io.StringIO(text), header=None, dtype=str)}
+    with pd.ExcelFile(io.BytesIO(file_bytes)) as xls:
+        return {
+            str(name): pd.read_excel(xls, sheet_name=name, header=None, dtype=str)
+            for name in xls.sheet_names
+        }
 
 
 def _try_parse_fivepaisa_tax_report_xlsx(
@@ -246,11 +267,16 @@ def parse_fivepaisa_tax_pnl(
             notes.append(f"Parsed summary rows from '{sname}'")
         return matched
 
+    mf_ltcg_val = 0.0
     for sname, df in sheets.items():
         sl = sname.lower()
-        # Look for summary sheet first, or tabular trade-level sheets
+        # Look for summary sheet first (avoid false positives on single-sheet trade CSVs with a clear header)
         if "summary" in sl or "p&l" in sl or "tax" in sl or len(sheets) == 1:
-            if _scan_summary_sheet(df, sname):
+            has_tabular_hdr = any(
+                all(k in " ".join(str(c).lower() for c in row.tolist() if pd.notna(c)) for k in ("scrip", "quantity"))
+                for _, row in df.head(20).iterrows()
+            )
+            if not has_tabular_hdr and _scan_summary_sheet(df, sname):
                 continue
 
         # Fallback: locate header row in tabular sheet
@@ -263,12 +289,13 @@ def parse_fivepaisa_tax_pnl(
         if hdr_idx is None:
             continue
 
-        headers = [str(c).strip().lower() if pd.notna(c) else "" for c in df.iloc[hdr_idx].tolist()]
+        raw_headers = [str(c).strip().lower() if pd.notna(c) else f"col_{i}" for i, c in enumerate(df.iloc[hdr_idx].tolist())]
+        headers = _dedupe_headers(raw_headers)
         data = df.iloc[hdr_idx + 1 :].copy()
         data.columns = headers
 
-        st_cols = [c for c in headers if "short term" in c or c == "stcg"]
-        lt_cols = [c for c in headers if "long term" in c or c == "ltcg"]
+        st_cols = [c for c in headers if "short term" in c or c == "stcg" or c.startswith("stcg__")]
+        lt_cols = [c for c in headers if "long term" in c or c == "ltcg" or c.startswith("ltcg__")]
         # Prefer gross P&L before net P&L so charges aren't double-subtracted
         gross_pnl_cols = [c for c in headers if any(k in c for k in ("gross p&l", "gross pnl", "realised p&l", "realized p&l", "profit/loss", "profit / loss", "p&l", "pnl")) and "net" not in c]
         pnl_cols = gross_pnl_cols or [c for c in headers if "net p&l" in c or "net pnl" in c]
@@ -277,10 +304,19 @@ def parse_fivepaisa_tax_pnl(
         chg_cols = [c for c in headers if ("total charges" in c if has_total_chg else any(k in c for k in ("stt", "ctt", "brokerage", "other charges", "expenses")))]
 
         if st_cols or lt_cols:
+            is_mf_sheet = any(k in sl for k in ("mutual", "mf"))
             if st_cols:
-                stcg_eq += sum(data[c].map(_to_float).sum() for c in st_cols)
+                st_sum = sum(data[c].map(_to_float).sum() for c in st_cols)
+                if is_mf_sheet:
+                    mf_stcg_val += st_sum
+                else:
+                    stcg_eq += st_sum
             if lt_cols:
-                ltcg_eq += sum(data[c].map(_to_float).sum() for c in lt_cols)
+                lt_sum = sum(data[c].map(_to_float).sum() for c in lt_cols)
+                if is_mf_sheet:
+                    mf_ltcg_val += lt_sum
+                else:
+                    ltcg_eq += lt_sum
             notes.append(f"Parsed CG columns from '{sname}'")
         elif pnl_cols:
             tot_pnl = data[pnl_cols[0]].map(_to_float).sum()
@@ -303,7 +339,7 @@ def parse_fivepaisa_tax_pnl(
         "stcg_equity": round(stcg_eq, 2),
         "ltcg_equity": round(ltcg_eq, 2),
         "mf_stcg": round(mf_stcg_val, 2),
-        "mf_ltcg": 0.0,
+        "mf_ltcg": round(mf_ltcg_val, 2),
         "fno_pnl": round(fno_pnl, 2),
         "commodity_pnl": round(commodity_pnl, 2),
         "intraday_pnl": round(intraday_pnl, 2),
@@ -311,6 +347,7 @@ def parse_fivepaisa_tax_pnl(
         "dividend_found": round(dividend_found, 2),
         "detected_fy": detected_fy,
         "detected_owner": detected_owner,
+        "client_code": "",
         "notes": notes or ["No standard P&L headers auto-matched; verify or enter numbers manually."],
     }
 
@@ -334,7 +371,7 @@ def parse_bank_statement_income(file_bytes: bytes, filename: str, fy: str | None
         try:
             y0 = int(fy.split("-")[0])
             fy_start = pd.Timestamp(f"{y0}-04-01")
-            fy_end = pd.Timestamp(f"{y0 + 1}-03-31")
+            fy_end = pd.Timestamp(f"{y0 + 1}-03-31 23:59:59")
         except ValueError:
             fy_start = fy_end = None
     div_total = 0.0
@@ -355,7 +392,8 @@ def parse_bank_statement_income(file_bytes: bytes, filename: str, fy: str | None
         if hdr_idx is None:
             continue
 
-        headers = [str(c).strip().lower() if pd.notna(c) else f"col_{i}" for i, c in enumerate(df.iloc[hdr_idx].tolist())]
+        raw_headers = [str(c).strip().lower() if pd.notna(c) else f"col_{i}" for i, c in enumerate(df.iloc[hdr_idx].tolist())]
+        headers = _dedupe_headers(raw_headers)
         data = df.iloc[hdr_idx + 1 :].copy()
         data.columns = headers
 
@@ -385,8 +423,6 @@ def parse_bank_statement_income(file_bytes: bytes, filename: str, fy: str | None
                 if tval in ("CR", "CREDIT", "C") or (not tval and raw_a > 0):
                     credit = abs(raw_a)
             if credit <= 0.0:
-                continue
-            if dr_col and _to_float(r.get(dr_col)) > 0 and credit == 0.0:
                 continue
 
             dt_str = str(r.get(date_col) or "").strip() if date_col else ""
@@ -570,7 +606,7 @@ def parse_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -
                 low = line.lower()
 
                 # Match exact Form 26AS roman numerals in descending order (prevents 'part-i' matching 'part-iii')
-                if re.search(r"\bpart[\s\-]+(iv|vii|viii|ix|x)\b", low):
+                if re.search(r"\bpart[\s\-]+(ii|iv|v|vii|viii|ix|x)\b", low):
                     section = ""
                     cur_is_epf = False
                     continue

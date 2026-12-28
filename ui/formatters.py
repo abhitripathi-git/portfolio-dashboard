@@ -404,7 +404,8 @@ hr {
     opacity: 0.72;
     margin-top: 0.15rem;
 }
-/* Modern Segmented Pill Tabs — evenly spaced across full width */
+/* Modern Segmented Pill Tabs — evenly spaced across full width (Streamlit 1.67+) */
+[data-testid="stTabs"] [role="tablist"],
 [data-baseweb="tab-list"] {
     display: flex;
     flex-wrap: wrap;
@@ -417,12 +418,11 @@ hr {
     border-radius: 13px;
     border-bottom: 1px solid rgba(148, 163, 184, 0.18);
 }
-[data-baseweb="tab-highlight"] {
-    display: none !important;
-}
+[data-baseweb="tab-highlight"],
 [data-baseweb="tab-border"] {
     display: none !important;
 }
+[data-testid="stTab"],
 [data-baseweb="tab"] {
     flex: 1 1 0;
     min-width: max-content;
@@ -434,24 +434,29 @@ hr {
     letter-spacing: -0.01em;
     transition: background 0.15s ease, color 0.15s ease;
 }
+[data-testid="stTab"][aria-selected="true"],
 [data-baseweb="tab"][aria-selected="true"] {
     background: rgba(59, 111, 216, 0.12);
     color: #3B6FD8;
     box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
 }
-/* Segmented Pill Controls — full-width styling scoped strictly to top nav bar */
+/* Segmented Pill Controls (Streamlit 1.67+ uses stButtonGroup + data-variant + data-selected) */
+.st-key-main_nav_control [data-testid="stButtonGroup"],
 .st-key-main_nav_control [data-testid="stSegmentedControl"] {
     width: 100%;
     margin-bottom: 0.85rem;
 }
+.st-key-main_nav_control [data-testid="stButtonGroup"] > div,
 .st-key-main_nav_control [data-testid="stSegmentedControl"] > div,
 .st-key-main_nav_control [data-testid="stSegmentedControl"] [role="radiogroup"] {
     width: 100% !important;
 }
+.st-key-main_nav_control [data-testid="stButtonGroup"] button,
 .st-key-main_nav_control [data-testid="stSegmentedControl"] button {
     flex: 1 1 0 !important;
     padding: 0.46rem 0.68rem !important;
 }
+[data-testid="stButtonGroup"] > div,
 [data-testid="stSegmentedControl"] > div,
 [data-testid="stSegmentedControl"] [role="radiogroup"] {
     display: flex !important;
@@ -463,6 +468,7 @@ hr {
     border: 1px solid rgba(148, 163, 184, 0.18);
     border-radius: 10px;
 }
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"],
 [data-testid="stSegmentedControl"] button {
     min-width: max-content;
     justify-content: center;
@@ -474,15 +480,17 @@ hr {
     white-space: nowrap !important;
     transition: all 0.15s ease;
 }
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"][data-selected]:not([data-disabled]),
 [data-testid="stSegmentedControl"] button[aria-checked="true"],
 [data-testid="stSegmentedControl"] button[aria-pressed="true"],
 [data-testid="stSegmentedControl"] button[kind="segmented_controlActive"],
 [data-testid="stSegmentedControl"] button[data-testid="stBaseButton-segmented_controlActive"] {
-    background-color: rgba(59, 111, 216, 0.11) !important;
-    border-color: rgba(59, 111, 216, 0.42) !important;
+    background-color: rgba(59, 111, 216, 0.12) !important;
+    border-color: rgba(59, 111, 216, 0.45) !important;
     color: #3B6FD8 !important;
     box-shadow: 0 1px 3px rgba(59, 111, 216, 0.10);
 }
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"]:hover:not([data-selected]),
 [data-testid="stSegmentedControl"] button:hover:not([aria-checked="true"]):not([aria-pressed="true"]) {
     background-color: rgba(148, 163, 184, 0.11) !important;
 }
@@ -683,7 +691,11 @@ def format_xirr(xirr_decimal: float | None) -> str:
     """Format decimal XIRR (e.g. 0.154 -> '+15.40%')."""
     if xirr_decimal is None:
         return "N/A"
-    return format_pct(float(xirr_decimal) * 100.0, decimals=2, signed=True)
+    try:
+        val = float(xirr_decimal)
+    except (TypeError, ValueError):
+        return "N/A"
+    return format_pct(val * 100.0, decimals=2, signed=True)
 
 
 def _format_extra_val(val: Any) -> Any:

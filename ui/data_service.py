@@ -182,6 +182,16 @@ def request_or_peek_bg_task(
     """Wait briefly (`<= quick_wait`s) so fast slices render inline; otherwise return `(None, None, True)` without blocking UI."""
     from concurrent.futures import TimeoutError as FuturesTimeoutError
 
+    now = time.monotonic()
+    with _BG_LOCK:
+        cached = _BG_BENCH_RESULTS.get(bg_key)
+        if cached is not None and (now - cached[0]) < _BG_TTL_SECONDS:
+            return cached[1], None, False
+        last_err = _BG_TASK_ERRORS.get(bg_key)
+        err_ts = _BG_TASK_ERR_TS.get(bg_key, 0.0)
+        if last_err and (now - err_ts) < _BG_ERR_BACKOFF_SECONDS:
+            return None, last_err, False
+
     payload, fut = _ensure_bg_future(bg_key, fn, _FG_EXECUTOR)
     if payload is not None:
         return payload, None, False
@@ -501,6 +511,8 @@ def _enrich_raw_snapshot(
             "equity_current_value": round(eq_val, 2),
             "mf_invested": round(mf_inv, 2),
             "mf_current_value": round(mf_val, 2),
+            "mf_day_change": 0.0,
+            "usdinr_rate": raw_snap.get("totals", {}).get("usdinr_rate"),
             "holdings_count": len(eq_out),
             "mf_count": len(mf_out),
         },
@@ -592,6 +604,7 @@ def start_cap_split_refresh(
         existing = _CAP_JOBS.get(job_key)
         if existing and existing.get("state") == "running":
             return
+        captured_epoch = _CACHE_EPOCH
         _CAP_JOBS[job_key] = {"state": "running", "res": None, "error": None}
 
     holdings_copy = [dict(h) for h in holdings]
@@ -618,14 +631,16 @@ def start_cap_split_refresh(
             elif saved_total == 0 and unresolved and not (api_key and api_key.strip()):
                 raise ValueError("Could not resolve public disclosures and GEMINI_API_KEY is missing for fallback.")
             with _BG_LOCK:
-                _CAP_JOBS[job_key] = {
-                    "state": "done",
-                    "res": {"saved": saved_total, "model": model_note},
-                    "error": None,
-                }
+                if _CACHE_EPOCH == captured_epoch:
+                    _CAP_JOBS[job_key] = {
+                        "state": "done",
+                        "res": {"saved": saved_total, "model": model_note},
+                        "error": None,
+                    }
         except Exception as exc:
             with _BG_LOCK:
-                _CAP_JOBS[job_key] = {"state": "error", "res": None, "error": str(exc) or type(exc).__name__}
+                if _CACHE_EPOCH == captured_epoch:
+                    _CAP_JOBS[job_key] = {"state": "error", "res": None, "error": str(exc) or type(exc).__name__}
 
     _CAP_EXECUTOR.submit(_run)
 

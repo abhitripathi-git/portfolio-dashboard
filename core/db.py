@@ -305,10 +305,17 @@ def _normalize_extra_data(extra_data: dict[str, Any] | str | None) -> str:
     if extra_data is None:
         return "{}"
     if isinstance(extra_data, str):
-        return extra_data
-    clean = {str(k): (None if v is None else str(v) if not isinstance(v, (int, float, bool)) else v)
-             for k, v in extra_data.items()}
-    return json.dumps(clean, ensure_ascii=False)
+        raw = extra_data.strip()
+        if not raw:
+            return "{}"
+        try:
+            parsed = json.loads(raw)
+            return json.dumps(parsed, ensure_ascii=False) if isinstance(parsed, dict) else "{}"
+        except json.JSONDecodeError:
+            return "{}"
+    if not isinstance(extra_data, dict):
+        return "{}"
+    return json.dumps(extra_data, ensure_ascii=False, default=str)
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -532,8 +539,7 @@ def preview_transaction_dedup(
         existing_hashes = {
             str(r["dedup_hash"])
             for r in conn.execute(
-                "SELECT dedup_hash FROM transactions WHERE account_id = ? AND dedup_hash IS NOT NULL",
-                (account_id,),
+                "SELECT dedup_hash FROM transactions WHERE dedup_hash IS NOT NULL"
             ).fetchall()
         }
     seen: set[str] = set(existing_hashes)

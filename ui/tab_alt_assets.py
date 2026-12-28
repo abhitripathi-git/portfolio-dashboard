@@ -58,8 +58,8 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
         or "land" in str(r.get("category") or "").lower()
     )
     other_cat_val = max(0.0, alt_current - ret_val - re_val)
-    total_net_worth = market_val + alt_current
-    alt_share_pct = (alt_current / total_net_worth * 100.0) if total_net_worth > 0 else 0.0
+    total_net_worth = market_val + (alt_current if selection.account_id is None else 0.0)
+    alt_share_pct = (alt_current / total_net_worth * 100.0) if (selection.account_id is None and total_net_worth > 0) else 0.0
 
     st.subheader("Alternative & Fixed Assets")
     st.caption(
@@ -171,7 +171,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
 
         edited_alt_df = st.data_editor(
             alt_df,
-            key=f"other_assets_editor_{selection.owner or 'all'}",
+            key=f"other_assets_editor_{selection.owner or 'all'}_{'meta' if alt_show_meta else 'compact'}",
             width="stretch",
             hide_index=True,
             num_rows="dynamic",

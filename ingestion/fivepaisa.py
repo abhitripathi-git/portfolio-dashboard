@@ -184,8 +184,9 @@ def _parse_transaction_rows(
         qty = parse_number(_get_field(row, field_to_col, "quantity"), default=None)
         # Handle brokers with separate Buy Qty / Sell Qty columns if side/qty missing
         if side is None:
-            buy_qty = parse_number(extra_data.get("Buy Qty") or extra_data.get("buy_qty"), default=0.0) or 0.0
-            sell_qty = parse_number(extra_data.get("Sell Qty") or extra_data.get("sell_qty"), default=0.0) or 0.0
+            ex_low = {str(k).strip().lower(): v for k, v in extra_data.items()}
+            buy_qty = parse_number(ex_low.get("buy qty") or ex_low.get("buy_qty") or ex_low.get("buy quantity"), default=0.0) or 0.0
+            sell_qty = parse_number(ex_low.get("sell qty") or ex_low.get("sell_qty") or ex_low.get("sell quantity"), default=0.0) or 0.0
             if buy_qty > 0 and sell_qty == 0:
                 side = "BUY"
                 qty = buy_qty if qty is None else qty
@@ -214,9 +215,9 @@ def _parse_transaction_rows(
         if price is not None:
             price = abs(price)
 
-        if price is None and amount is not None and qty > 0:
+        if (price is None or price == 0.0) and amount is not None and amount > 0 and qty > 0:
             price = round(amount / qty, 4)
-        elif amount is None and price is not None:
+        elif (amount is None or amount == 0.0) and price is not None and price > 0:
             amount = round(qty * price, 4)
         elif price is None and amount is None:
             price = 0.0
@@ -270,10 +271,14 @@ def _parse_holding_rows(
 
         avg_price = parse_number(_get_field(row, field_to_col, "avg_price"), default=None)
         invested = parse_number(_get_field(row, field_to_col, "invested_value"), default=None)
+        if avg_price is not None:
+            avg_price = abs(avg_price)
+        if invested is not None:
+            invested = abs(invested)
 
-        if avg_price is None and invested is not None and qty > 0:
+        if (avg_price is None or avg_price == 0.0) and invested is not None and invested > 0 and qty > 0:
             avg_price = round(invested / qty, 4)
-        elif invested is None and avg_price is not None:
+        elif (invested is None or invested == 0.0) and avg_price is not None and avg_price > 0 and qty > 0:
             invested = round(qty * avg_price, 2)
         elif avg_price is None and invested is None:
             avg_price = 0.0
@@ -326,13 +331,16 @@ def parse_fivepaisa_file(
         raise ValueError(f"No readable tabular data found in '{filename}'.")
 
     detection = None
+    best_score = -1
     chosen_sheet: list[list[Any]] = []
     for sheet in sheets:
         cand = detect_header_and_kind(sheet, alias_maps=alias_maps, min_matches=2)
         if cand is not None:
-            detection = cand
-            chosen_sheet = sheet
-            break
+            score = len(cand[3])
+            if score > best_score:
+                best_score = score
+                detection = cand
+                chosen_sheet = sheet
 
     if detection is None:
         raise ValueError(

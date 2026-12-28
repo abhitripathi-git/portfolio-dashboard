@@ -790,6 +790,8 @@ def compute_non_5paisa_realized_cg(
             """,
             (owner.strip(),),
         ).fetchall()
+        cap_rows = conn.execute("SELECT asset_key, tax_category, large_pct, mid_pct, small_pct, other_pct FROM cap_allocations").fetchall()
+    cap_map = {str(cr["asset_key"]).upper(): dict(cr) for cr in cap_rows}
 
     lots: dict[tuple[int, str], deque[list[Any]]] = defaultdict(deque)
     tx_min_dt: dict[tuple[int, str], str] = {}
@@ -866,7 +868,7 @@ def compute_non_5paisa_realized_cg(
         rem = qty
         in_fy = fy_start <= dt_str <= fy_end
         is_foreign = region.lower() == "foreign"
-        mf_cat = classify_mf_tax_category(key[1]) if atype == "MF" else "equity_oriented"
+        mf_cat = classify_mf_tax_category(key[1], cap_map.get(key[1])) if atype == "MF" else "equity_oriented"
         while rem > Decimal("0.000001") and lots[key]:
             lot = lots[key][0]
             take = min(rem, lot[0])
@@ -924,7 +926,7 @@ def compute_non_5paisa_realized_cg(
                 "cg_slab": _r2(v["cg_slab"]),
             }
             for k, v in breakdown.items()
-            if abs(v["stcg"]) > Decimal("0.01") or abs(v["ltcg"]) > Decimal("0.01")
+            if abs(v["stcg"]) > Decimal("0.01") or abs(v["ltcg"]) > Decimal("0.01") or abs(v["ltcg_112_other"]) > Decimal("0.01") or abs(v["cg_slab"]) > Decimal("0.01")
         },
     }
 
@@ -1058,7 +1060,12 @@ def compute_tax_harvesting_plan(
             tx_qty = sum((lot[0] for lot in dq), Decimal("0"))
             missing_qty = b_qty - tx_qty
             if missing_qty > Decimal("0.01"):
-                dq.appendleft([missing_qty, b_unit_cost, date.fromisoformat(bdate_str), True, region_default, False])
+                try:
+                    b_extra = json.loads(br["extra_data"]) if isinstance(br["extra_data"], str) and br["extra_data"] else (br["extra_data"] if isinstance(br["extra_data"], dict) else {})
+                except Exception:
+                    b_extra = {}
+                b_is_orig = bool(isinstance(b_extra, dict) and b_extra.get("is_original_subscriber"))
+                dq.appendleft([missing_qty, b_unit_cost, date.fromisoformat(bdate_str), True, region_default, b_is_orig])
 
         lots[key] = dq
 

@@ -168,7 +168,7 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
             cost_val = parse_number(valuation.get("cost"), default=None)
 
             raw_txs = scheme.get("transactions") or []
-            if cost_val is None and raw_txs:
+            if (cost_val is None or cost_val == 0) and units > 1e-6 and raw_txs:
                 cost_val = _estimate_cost_from_transactions(raw_txs)
 
             invested_value = round(float(cost_val), 2) if cost_val is not None else 0.0
@@ -226,6 +226,7 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if side in ("TAX_STAMP", "TAX_STT", "TAX_TDS", "MISC"):
                     continue
+                db_side = "BUY" if side == "DIVIDEND_REINVEST" else side
                 mf_transactions.append(
                     {
                         "trade_date": tx_date,
@@ -235,20 +236,20 @@ def _parse_casparser_dict(data: dict[str, Any]) -> dict[str, Any]:
                         "isin": isin,
                         "amfi_code": amfi_code,
                         "asset_type": "MF",
-                        "side": side,
+                        "side": db_side,
                         "quantity": round(tx_units, 6),
                         "price": round(tx_nav, 4),
                         "amount": round(tx_amt, 2),
                         "fees": 0.0,
                         "description": desc,
                         "extra_data": {
-                            "cas_type": str(tx.get("type") or ""),
+                            "cas_type": str(tx.get("type") or side),
                             "balance_units": parse_number(tx.get("balance"), default=0.0) or 0.0,
                             "registrar": str(scheme.get("rta") or "").strip(),
                         },
                     }
                 )
-                if side == "BUY":
+                if db_side == "BUY":
                     pending_tx_idx_by_date[tx_date] = len(mf_transactions) - 1
 
     # NSDL / CDSL Depository CAS structure (if casparser detects depository CAS)
@@ -405,6 +406,7 @@ def _parse_pdf_with_pdfplumber(raw_bytes: bytes, password: str = "") -> dict[str
         f_match = folio_re.search(stripped)
         if f_match:
             current_folio = f_match.group(1).strip()
+            current_advisor = ""
 
         if "mutual fund" in stripped.lower() and len(stripped) < 80 and "isin" not in stripped.lower():
             current_amc = stripped
@@ -417,11 +419,9 @@ def _parse_pdf_with_pdfplumber(raw_bytes: bytes, password: str = "") -> dict[str
             scheme_part = re.sub(r"^[A-Z0-9]+\s*-\s*", "", scheme_part).strip()
             current_scheme = re.sub(r"\s+", " ", scheme_part)
             r_match = rta_re.search(stripped)
-            if r_match:
-                current_rta = r_match.group(1).strip()
+            current_rta = r_match.group(1).strip() if r_match else ""
             a_match = advisor_re.search(stripped)
-            if a_match:
-                current_advisor = a_match.group(1).strip()
+            current_advisor = a_match.group(1).strip() if a_match else ""
             pending = {
                 "folio_number": current_folio,
                 "scheme_name": current_scheme or current_isin,
@@ -511,10 +511,19 @@ def _parse_tabular_mf_sheet(
             nav = abs(parse_number(_cell(row, "nav"), default=0.0) or 0.0)
             amount = abs(parse_number(_cell(row, "amount"), default=0.0) or 0.0)
             raw_side = normalize_header_text(_cell(row, "side"))
-            side = normalize_side(raw_side) or "BUY"
+            mapped_side = _map_cas_tx_side(raw_side, raw_side)
+            if mapped_side in ("TAX_STAMP", "TAX_STT", "TAX_TDS", "MISC"):
+                continue
+            side = "BUY" if mapped_side == "DIVIDEND_REINVEST" else mapped_side
+            if side not in {"BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT"}:
+                warnings.append(f"Row {idx} ({scheme_name}): skipped unrecognized side '{raw_side}'.")
+                continue
             amfi = normalize_header_text(_cell(row, "amfi_code"))
             isin = normalize_header_text(_cell(row, "isin")).upper()
             folio = normalize_header_text(_cell(row, "folio_number"))
+            extra = build_extra_data(row, unmapped_cols)
+            if mapped_side == "DIVIDEND_REINVEST":
+                extra["cas_type"] = "DIVIDEND_REINVEST"
             mf_transactions.append(
                 {
                     "trade_date": tx_date,
@@ -529,7 +538,7 @@ def _parse_tabular_mf_sheet(
                     "price": round(nav, 4),
                     "amount": round(amount or units * nav, 2),
                     "description": raw_side,
-                    "extra_data": build_extra_data(row, unmapped_cols),
+                    "extra_data": extra,
                 }
             )
         return {
@@ -652,7 +661,7 @@ def import_cams_cas(
         upsert_res = upsert_mf_holdings(
             account_id=account["id"],
             mf_holdings=parsed["mf_holdings"],
-            replace_account_mf=replace_mf,
+            replace_account_mf=(replace_mf and bool(parsed["mf_holdings"])),
             source="cams_cas",
             filename=filename,
             db_path=db_path,

@@ -64,6 +64,13 @@ _FOOTER_MARKERS = (
 )
 
 
+def _cell_at(row: Any, col: dict[str, int], key: str) -> Any:
+    idx = col.get(key)
+    if idx is None or idx >= len(row):
+        return None
+    return row[idx]
+
+
 def _cell_str(val: Any) -> str:
     if val is None:
         return ""
@@ -100,7 +107,7 @@ def _iso_date(val: Any, us_date_first: bool = False) -> str:
         except ValueError:
             pass
     norm = normalize_date(s)
-    return norm or s[:10]
+    return norm or ""
 
 
 def _indian_fy_for_iso_date(iso_dt: str) -> str:
@@ -195,15 +202,14 @@ def _match_canonical_equity_symbol(
     if not in_toks:
         return _default_canonical_equity_symbol(raw_name)
 
-    # Prefix/truncated token match (e.g. "capillary technologi" -> "capillary technologies")
+    # Prefix/truncated token match only with equal token counts (prevents "RELIANCE POWER" -> "RELIANCE")
     candidates: list[str] = []
     for cand_toks, sym in token_entries:
-        if not cand_toks or cand_toks[0] != in_toks[0]:
+        if not cand_toks or len(cand_toks) != len(in_toks) or cand_toks[0] != in_toks[0]:
             continue
-        shorter, longer = (in_toks, cand_toks) if len(in_toks) <= len(cand_toks) else (cand_toks, in_toks)
         if all(
             lt == st or (len(st) >= 3 and lt.startswith(st)) or (len(lt) >= 3 and st.startswith(lt))
-            for st, lt in zip(shorter, longer)
+            for st, lt in zip(in_toks, cand_toks)
         ):
             candidates.append(sym)
     unique_cands = sorted(set(candidates))
@@ -218,8 +224,20 @@ def _match_existing_mf(raw_name: str, mf_exact_map: dict[str, dict[str, str]]) -
         return None
     if key in mf_exact_map:
         return mf_exact_map[key]
-    # Unique prefix match when transaction truncates "Growth"
-    hits = [val for k, val in mf_exact_map.items() if k.startswith(key) or key.startswith(k)]
+    key_toks = set(key.split())
+    key_plan = "direct" if "direct" in key_toks else ("regular" if "regular" in key_toks else "")
+    key_opt = "idcw" if (key_toks & {"idcw", "dividend", "div"}) else ("growth" if "growth" in key_toks else "")
+    # Unique prefix match only when plan/option markers don't conflict
+    hits = []
+    for k, val in mf_exact_map.items():
+        if not (k.startswith(key) or key.startswith(k)):
+            continue
+        kt = set(k.split())
+        k_plan = "direct" if "direct" in kt else ("regular" if "regular" in kt else "")
+        k_opt = "idcw" if (kt & {"idcw", "dividend", "div"}) else ("growth" if "growth" in kt else "")
+        if (key_plan and k_plan and key_plan != k_plan) or (key_opt and k_opt and key_opt != k_opt):
+            continue
+        hits.append(val)
     unique_names = {h["scheme_name"] for h in hits}
     if len(unique_names) == 1:
         return hits[0]
@@ -353,17 +371,18 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
         for r in rows[hdr_idx + 1 :]:
             if _is_footer_row(list(r)):
                 continue
-            dt = _iso_date(r[col["transaction date"]])
-            company = _cell_str(r[col["company name"]])
-            if not dt or not company or _is_total_or_subheader(company):
+            dt = _iso_date(_cell_at(r, col, "transaction date"))
+            company = _cell_str(_cell_at(r, col, "company name"))
+            if not dt or not re.match(r"^\d{4}-\d{2}-\d{2}$", dt) or not company or _is_total_or_subheader(company):
                 continue
-            remarks = _cell_str(r[col["remarks"]]) if "remarks" in col and col["remarks"] < len(r) else ""
+            remarks = _cell_str(_cell_at(r, col, "remarks"))
             rem_low = remarks.lower()
-            raw_side = normalize_side(r[col["type"]]) or _cell_str(r[col["type"]]).upper()
-            qty = _num(r[col["quantity"]])
-            price = _num(r[col["price"]])
-            taxes = _num(r[col["tax/charges"]]) if "tax/charges" in col else 0.0
-            brok = _num(r[col["brokerage"]]) if "brokerage" in col else 0.0
+            raw_type_cell = _cell_at(r, col, "type")
+            raw_side = normalize_side(raw_type_cell) or _cell_str(raw_type_cell).upper()
+            qty = abs(_num(_cell_at(r, col, "quantity")))
+            price = abs(_num(_cell_at(r, col, "price")))
+            taxes = abs(_num(_cell_at(r, col, "tax/charges")))
+            brok = abs(_num(_cell_at(r, col, "brokerage")))
             extra_data: dict[str, Any] = {}
             if remarks:
                 extra_data["remarks"] = remarks
@@ -381,7 +400,9 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
                 extra_data["corp_action"] = "SPLIT"
                 split_count += 1
             else:
-                side = raw_side if raw_side in {"BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT"} else "BUY"
+                if raw_side not in {"BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT"}:
+                    continue
+                side = raw_side
                 amount = round(qty * price, 2)
                 if "offmarket" in rem_low or "off-market" in rem_low or "off market" in rem_low:
                     extra_data["transfer_type"] = "OFF_MARKET"
@@ -391,7 +412,7 @@ def _parse_equity_transactions(ws: Any) -> dict[str, Any]:
                 {
                     "trade_date": dt,
                     "symbol": company,
-                    "exchange": _cell_str(r[col["exchange"]]).upper() or "NSE",
+                    "exchange": _cell_str(_cell_at(r, col, "exchange")).upper() or "NSE",
                     "asset_type": "EQUITY",
                     "side": side,
                     "quantity": qty,
@@ -475,13 +496,17 @@ def _parse_mf_transactions(ws: Any) -> dict[str, Any]:
         for r in rows[hdr_idx + 1 :]:
             if _is_footer_row(list(r)):
                 continue
-            dt = _iso_date(r[col["transaction date"]])
-            scheme = _cell_str(r[col["scheme name"]])
-            if not dt or not scheme:
+            dt = _iso_date(_cell_at(r, col, "transaction date"))
+            scheme = _cell_str(_cell_at(r, col, "scheme name"))
+            if not dt or not re.match(r"^\d{4}-\d{2}-\d{2}$", dt) or not scheme:
                 continue
-            side = normalize_side(r[col["type"]]) or _cell_str(r[col["type"]]).upper()
-            qty = _num(r[col["quantity"]])
-            price = _num(r[col["price"]])
+            raw_side = normalize_side(_cell_at(r, col, "type"))
+            if raw_side not in {"BUY", "SELL", "DIVIDEND", "BONUS", "SPLIT"}:
+                continue
+            side = raw_side
+            qty = abs(_num(_cell_at(r, col, "quantity")))
+            price = abs(_num(_cell_at(r, col, "price")))
+            remarks = _cell_str(_cell_at(r, col, "remarks"))
             records.append(
                 {
                     "trade_date": dt,
@@ -493,7 +518,8 @@ def _parse_mf_transactions(ws: Any) -> dict[str, Any]:
                     "price": round(price, 4),
                     "amount": round(qty * price, 2),
                     "fees": 0.0,
-                    "remarks": _cell_str(r[col["remarks"]]) if "remarks" in col else "",
+                    "remarks": remarks,
+                    "extra_data": {"remarks": remarks} if remarks else {},
                 }
             )
     dates = sorted(r["trade_date"] for r in records if r["trade_date"])
@@ -524,13 +550,14 @@ def _parse_dividend_report(ws: Any) -> dict[str, Any]:
         for r in rows[hdr_idx + 1 :]:
             if _is_footer_row(list(r)):
                 continue
-            dt = _iso_date(r[col["record date"]])
-            company = _cell_str(r[col["company name"]])
-            if not dt or not company or company.lower() in {"total", "grand total"}:
+            dt = _iso_date(_cell_at(r, col, "record date"))
+            company = _cell_str(_cell_at(r, col, "company name"))
+            if not dt or not re.match(r"^\d{4}-\d{2}-\d{2}$", dt) or not company or company.lower() in {"total", "grand total"}:
                 continue
-            qty = _num(r[col["quantity"]])
-            dps = _num(r[col["dividend per share"]]) if "dividend per share" in col else 0.0
-            total_div = _num(r[col["total dividend"]])
+            qty = abs(_num(_cell_at(r, col, "quantity")))
+            dps = abs(_num(_cell_at(r, col, "dividend per share")))
+            total_div = abs(_num(_cell_at(r, col, "total dividend")))
+            div_type = _cell_str(_cell_at(r, col, "type"))
             records.append(
                 {
                     "trade_date": dt,
@@ -542,7 +569,8 @@ def _parse_dividend_report(ws: Any) -> dict[str, Any]:
                     "price": round(dps, 4),
                     "amount": round(total_div, 2),
                     "fees": 0.0,
-                    "dividend_type": _cell_str(r[col["type"]]) if "type" in col else "",
+                    "dividend_type": div_type,
+                    "extra_data": {"dividend_type": div_type} if div_type else {},
                 }
             )
     dates = sorted(r["trade_date"] for r in records if r["trade_date"])
@@ -1167,29 +1195,40 @@ def parse_fivepaisa_report_file(path: Path, pdf_password: str | None = None) -> 
         res.update({"filename": path.name, "size_kb": size_kb, "md5": md5})
         return res
 
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
-        sheet_names = [s.lower() for s in wb.sheetnames]
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:
+        res = {
+            "kind": "unreadable_workbook",
+            "client_code": "",
+            "summary": {"error": f"{type(exc).__name__}: {exc}"},
+            "records": [],
+        }
+        res.update({"filename": path.name, "size_kb": size_kb, "md5": md5})
+        return res
+    try:
+        sheet_map = {s.lower(): s for s in wb.sheetnames}
+        sheet_names = list(sheet_map.keys())
         if set(("equity", "derivatives", "commodity", "holdings", "charges")).issubset(sheet_names):
             res = _parse_tax_report_summary(wb)
         elif set(("equity", "derivatives", "commodity", "mutualfunds")).issubset(sheet_names):
             res = _parse_booked_pnl_summary(wb)
-        elif "chargesreport" in sheet_names:
-            res = _parse_charges_report_summary(wb[wb.sheetnames[0]])
-        elif "ledgerreport" in sheet_names:
-            res = _parse_ledger_report_summary(wb[wb.sheetnames[0]])
-        elif "dividendreport" in sheet_names:
-            res = _parse_dividend_report(wb[wb.sheetnames[0]])
-        elif "mf portfolio" in sheet_names:
-            res = _parse_mf_portfolio(wb[wb.sheetnames[0]])
-        elif "portfolioreport" in sheet_names:
-            ws = wb[wb.sheetnames[0]]
+        elif "chargesreport" in sheet_map:
+            res = _parse_charges_report_summary(wb[sheet_map["chargesreport"]])
+        elif "ledgerreport" in sheet_map:
+            res = _parse_ledger_report_summary(wb[sheet_map["ledgerreport"]])
+        elif "dividendreport" in sheet_map:
+            res = _parse_dividend_report(wb[sheet_map["dividendreport"]])
+        elif "mf portfolio" in sheet_map:
+            res = _parse_mf_portfolio(wb[sheet_map["mf portfolio"]])
+        elif "portfolioreport" in sheet_map:
+            ws = wb[sheet_map["portfolioreport"]]
             if "fno" in lower or "derivative" in lower or _sniff_portfolioreport_is_fno(ws):
                 res = _parse_fno_portfolio_summary(ws)
             else:
                 res = _parse_equity_portfolio(ws)
-        elif "transactionreport" in sheet_names:
-            ws = wb[wb.sheetnames[0]]
+        elif "transactionreport" in sheet_map:
+            ws = wb[sheet_map["transactionreport"]]
             tx_kind = _sniff_transactionreport_kind(ws, lower)
             if tx_kind in {"derivatives_tx", "commodity_tx"}:
                 res = _parse_derivative_or_commodity_tx_summary(ws, tx_kind)
@@ -1676,6 +1715,8 @@ def apply_smart_upload_batch(
 
     actions: list[str] = []
     touched_equity_tx = False
+    replaced_eq_once = False
+    replaced_mf_once = False
 
     for rep in result.get("reports") or []:
         kind = rep["kind"]
@@ -1704,11 +1745,12 @@ def apply_smart_upload_batch(
             out = upsert_holdings(
                 acct_id,
                 rows,
-                replace_account_holdings=replace_holdings,
+                replace_account_holdings=(replace_holdings and not replaced_eq_once),
                 source="fivepaisa_suite",
                 filename=fname,
                 db_path=db_path,
             )
+            replaced_eq_once = True
             actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} equity holdings")
 
         elif kind == "mf_portfolio" and recs:
@@ -1728,11 +1770,12 @@ def apply_smart_upload_batch(
             out = upsert_mf_holdings(
                 acct_id,
                 rows,
-                replace_account_mf=replace_mf,
+                replace_account_mf=(replace_mf and not replaced_mf_once),
                 source="fivepaisa_suite",
                 filename=fname,
                 db_path=db_path,
             )
+            replaced_mf_once = True
             actions.append(f"{fname}: upserted {out.get('upserted', len(rows))} MF holdings")
 
         elif kind in {"equity_transactions", "mf_transactions", "dividend_report"} and recs:

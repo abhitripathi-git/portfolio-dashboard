@@ -54,7 +54,7 @@ def render_stewardship_tab(
         else:
             mode_key = "pulse"
 
-    exclude_noise = st.session_state.get("steward_exclude_noise", True)
+    exclude_noise = bool(st.session_state.get("_steward_exclude_noise_saved", True))
     preview_active, _ = _aggregate_user_mf_positions(mf_holdings, exclude_noise=exclude_noise)
     active_names = [f["scheme_name"] for f in preview_active]
 
@@ -71,10 +71,11 @@ def render_stewardship_tab(
         else:
             exclude_noise = st.toggle(
                 "Core active MFs only",
-                value=True,
+                value=exclude_noise,
                 key="steward_exclude_noise",
                 help="Hides Liquid, Index, and positions under ₹2L.",
             )
+            st.session_state["_steward_exclude_noise_saved"] = bool(exclude_noise)
             preview_active, _ = _aggregate_user_mf_positions(mf_holdings, exclude_noise=exclude_noise)
 
     with c_btn:
@@ -216,9 +217,9 @@ def _render_minimal_summary_and_prompt(
         if active_funds:
             sel_scheme = st.selectbox("Fund", options=[f["scheme_name"] for f in active_funds], key="thesis_edit_scheme")
             existing = theses.get(sel_scheme.upper()) or {}
-            with st.form("thesis_baseline_form", clear_on_submit=False):
-                role = st.text_input("Role", value=str(existing.get("role") or ""))
-                triggers = st.text_input("Red Line / Trigger", value=str(existing.get("invalidation_triggers") or ""))
+            with st.form(f"thesis_baseline_form_{sel_scheme}", clear_on_submit=False):
+                role = st.text_input("Role", value=str(existing.get("role") or ""), key=f"thesis_role_{sel_scheme}")
+                triggers = st.text_input("Red Line / Trigger", value=str(existing.get("invalidation_triggers") or ""), key=f"thesis_triggers_{sel_scheme}")
                 if st.form_submit_button("Save & Approve", type="primary", icon=":material/check_circle:", width="stretch"):
                     upsert_mf_thesis(
                         scheme_name=sel_scheme,

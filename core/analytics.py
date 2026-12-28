@@ -174,6 +174,7 @@ def _compute_portfolio_xirr_from_transactions(
     mf_current_value: float,
     as_of: date,
     db_path: Path | str | None,
+    include_equity: bool = True,
 ) -> tuple[float | None, float | None, list[str]]:
     """Compute (overall_xirr, equity_xirr, notes) from DB transactions."""
     warnings: list[str] = []
@@ -185,6 +186,35 @@ def _compute_portfolio_xirr_from_transactions(
     mf_cfs: list[tuple[date, float]] = []
     tx_fx: float | None = None
     fx_fallback_warned = False
+
+    def _conv_usd(val: float) -> float:
+        nonlocal tx_fx, fx_fallback_warned
+        if tx_fx is None:
+            fetched_fx = fetch_usdinr_rate()
+            if fetched_fx is not None and fetched_fx > 0:
+                tx_fx = fetched_fx
+            else:
+                tx_fx = 85.0
+                if not fx_fallback_warned:
+                    warnings.append("Live USD/INR unavailable for historical USD transactions; used 85.0 fallback.")
+                    fx_fallback_warned = True
+        return val * tx_fx
+
+    # Load baselines first so tx_net_qty_before tracks only transactions on/before each position's as_of_date
+    try:
+        baselines = query_holding_baselines(owner=owner, db_path=db_path) if include_equity else []
+    except Exception:
+        baselines = []
+    base_cutoff: dict[tuple[int, str], date] = {}
+    for b in baselines:
+        bsym = str(b.get("symbol", "")).strip().upper()
+        if bsym in excluded or str(b.get("asset_type", "EQUITY")).strip().upper() == "MF":
+            continue
+        aid = int(b["account_id"]) if b.get("account_id") is not None else -1
+        b_dt = _to_date(b["as_of_date"]) if b.get("as_of_date") else as_of
+        if (aid, bsym) not in base_cutoff or b_dt > base_cutoff[(aid, bsym)]:
+            base_cutoff[(aid, bsym)] = b_dt
+
     tx_net_qty_before: dict[tuple[int, str], float] = {}
 
     for tx in txs:
@@ -192,6 +222,8 @@ def _compute_portfolio_xirr_from_transactions(
         if sym in excluded:
             continue
         asset_type = str(tx.get("asset_type", "EQUITY")).strip().upper()
+        if asset_type != "MF" and not include_equity:
+            continue
         side = str(tx.get("side", "")).strip().upper()
         extra = tx.get("extra_data") if isinstance(tx.get("extra_data"), dict) else {}
         remarks = str(extra.get("remarks") or extra.get("Remarks") or "").strip().lower()
@@ -201,30 +233,38 @@ def _compute_portfolio_xirr_from_transactions(
         amt = float(tx.get("amount") or (float(tx.get("quantity", 0.0)) * float(tx.get("price", 0.0))))
         qty_tx = abs(float(tx.get("quantity") or 0.0))
         fees = float(tx.get("fees") or 0.0)
-        if str(extra.get("currency") or "INR").strip().upper() == "USD":
-            if tx_fx is None:
-                fetched_fx = fetch_usdinr_rate()
-                if fetched_fx is not None and fetched_fx > 0:
-                    tx_fx = fetched_fx
-                else:
-                    tx_fx = 85.0
-                    if not fx_fallback_warned:
-                        warnings.append("Live USD/INR unavailable for historical USD transactions; used 85.0 fallback.")
-                        fx_fallback_warned = True
-            amt *= tx_fx
-            fees *= tx_fx
+        tx_ccy = str(extra.get("cost_currency") or extra.get("currency") or "INR").strip().upper()
+        if tx_ccy == "USD":
+            amt = _conv_usd(amt)
+            fees = _conv_usd(fees)
         dt = _to_date(tx["trade_date"])
+
+        k_q = (int(tx["account_id"]), sym) if (tx.get("account_id") is not None and asset_type != "MF") else None
+        cutoff = base_cutoff.get(k_q) if k_q is not None else None
+        within_base = (k_q is not None and cutoff is not None and dt <= cutoff)
 
         if side == "BUY":
             cf = -(amt + fees)
-            if tx.get("account_id") is not None and asset_type != "MF":
-                k_q = (int(tx["account_id"]), sym)
+            if within_base and k_q is not None:
                 tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) + qty_tx
         elif side == "SELL":
             cf = max(amt - fees, 0.0)
-            if tx.get("account_id") is not None and asset_type != "MF":
-                k_q = (int(tx["account_id"]), sym)
+            if within_base and k_q is not None:
                 tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) - qty_tx
+        elif side == "BONUS" and within_base and k_q is not None:
+            tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) + qty_tx
+            continue
+        elif side == "SPLIT" and within_base and k_q is not None:
+            sr_raw = extra.get("split_ratio")
+            try:
+                sr = float(sr_raw) if sr_raw is not None else 0.0
+            except (TypeError, ValueError):
+                sr = 0.0
+            if sr > 0:
+                tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) * sr
+            else:
+                tx_net_qty_before[k_q] = tx_net_qty_before.get(k_q, 0.0) + qty_tx
+            continue
         elif side == "DIVIDEND":
             cf = amt
         else:
@@ -235,11 +275,7 @@ def _compute_portfolio_xirr_from_transactions(
         else:
             eq_cfs.append((dt, cf))
 
-    # Include holding_baselines for missing pre-history opening shares (delta when earlier txs partially cover qty)
-    try:
-        baselines = query_holding_baselines(owner=owner, db_path=db_path)
-    except Exception:
-        baselines = []
+    # Include holding_baselines for missing pre-history opening shares (delta vs tx_net_qty_before <= b_dt)
     for b in baselines:
         bsym = str(b.get("symbol", "")).strip().upper()
         if bsym in excluded:
@@ -252,6 +288,10 @@ def _compute_portfolio_xirr_from_transactions(
         b_qty = float(b.get("quantity") or 0.0)
         b_avg = float(b.get("avg_price") or 0.0)
         b_val = float(b.get("invested_value") or (b_qty * b_avg))
+        b_extra = b.get("extra_data") if isinstance(b.get("extra_data"), dict) else {}
+        if str(b_extra.get("cost_currency") or b_extra.get("currency") or "INR").strip().upper() == "USD":
+            b_avg = _conv_usd(b_avg)
+            b_val = _conv_usd(b_val)
         replayed_qty = tx_net_qty_before.get((aid, bsym), 0.0)
         if replayed_qty <= 1e-6:
             if b_val > 0:
@@ -263,12 +303,12 @@ def _compute_portfolio_xirr_from_transactions(
                 eq_cfs.append((b_dt, -missing_val))
 
     equity_xirr: float | None = None
-    if eq_cfs and equity_current_value >= 0:
+    if include_equity and eq_cfs and equity_current_value >= 0:
         equity_xirr = compute_xirr(eq_cfs + [(as_of, equity_current_value)])
 
     overall_xirr = equity_xirr
     if include_mf and mf_cfs:
-        combined_cfs = eq_cfs + mf_cfs + [(as_of, equity_current_value + mf_current_value)]
+        combined_cfs = eq_cfs + mf_cfs + [(as_of, (equity_current_value if include_equity else 0.0) + mf_current_value)]
         overall_xirr = compute_xirr(combined_cfs)
     elif include_mf and mf_current_value > 0 and not mf_cfs and eq_cfs:
         warnings.append("MF transaction history unavailable; XIRR reflects equity cashflows only.")
@@ -445,7 +485,7 @@ def get_portfolio_snapshot(
                 "avg_price": round(avg_price, 4),
                 "invested_value": round(invested, 2),
                 "current_price": round(curr_price, 4) if curr_price is not None else None,
-                "prev_close": round(float(prev_close), 4) if prev_close is not None else None,
+                "prev_close": round(prev, 4) if (curr_price is not None) else None,
                 "current_value": round(curr_val, 2),
                 "unrealized_pnl": round(pnl, 2),
                 "unrealized_pnl_pct": round(pnl_pct, 2),
@@ -567,6 +607,7 @@ def get_portfolio_snapshot(
             mf_current_value=mf_current_value,
             as_of=today,
             db_path=db_path,
+            include_equity=include_equity,
         )
         warnings.extend(xirr_notes)
 
@@ -1069,7 +1110,9 @@ def _simulate_transactions_vs_benchmark(
                     sym = tx["symbol"]
                     if tx["adj_price"] > 0:
                         last_known_price[sym] = tx["adj_price"]
-                    if tx["side"] in ("BUY", "BONUS", "SPLIT"):
+                    if tx["side"] == "SPLIT" and tx.get("split_ratio") and float(tx["split_ratio"]) > 0:
+                        qmap[sym] = qmap.get(sym, 0.0) / float(tx["split_ratio"])
+                    elif tx["side"] in ("BUY", "BONUS", "SPLIT"):
                         qmap[sym] = qmap.get(sym, 0.0) - tx["adj_qty"]
                     elif tx["side"] == "SELL":
                         qmap[sym] = qmap.get(sym, 0.0) + tx["adj_qty"]
@@ -1161,7 +1204,7 @@ def _simulate_transactions_vs_benchmark(
 
         # Update TWR
         if not portfolio_active:
-            if day_ext_flow > 0 or port_val > 0:
+            if port_val > 0:
                 portfolio_active = True
                 if day_ext_flow > 0:
                     daily_ret = (port_val / day_ext_flow) - 1.0
@@ -1301,7 +1344,7 @@ def _simulate_holdings_vs_benchmark(
 
     v0 = val_on(calendar[0])
     b0 = float(aligned_bench.iloc[0]) if aligned_bench is not None and float(aligned_bench.iloc[0]) > 0 else None
-    bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
+    bench_units = (v0 / 100.0) if (b0 and v0 > 0) else 0.0
 
     timeseries: list[dict[str, Any]] = []
     for ts in calendar:
@@ -1411,12 +1454,12 @@ def compare_mf_vs_benchmark(
     warnings: list[str] = []
 
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
-    if region and region.strip():
-        reg_l = region.strip().lower()
-        mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
-    if advisory_source and advisory_source.strip():
-        adv_l = advisory_source.strip().lower()
-        mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
+    reg_norm = region.strip().lower() if region and region.strip().lower() not in ("all", "combined", "") else None
+    adv_norm = advisory_source.strip().lower() if advisory_source and advisory_source.strip().lower() not in ("all", "combined", "") else None
+    if reg_norm:
+        mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_norm]
+    if adv_norm:
+        mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_norm]
     target_filter = (scheme_filter or "").strip()
     filter_active = bool(target_filter and target_filter.upper() != "ALL")
 
@@ -1426,12 +1469,10 @@ def compare_mf_vs_benchmark(
             t for t in all_txs
             if str(t.get("side", "")).strip().upper() in ("BUY", "SELL")
         ]
-        if region and region.strip():
-            reg_l = region.strip().lower()
-            mf_txs = [t for t in mf_txs if str(t.get("region") or "India").strip().lower() == reg_l]
-        if advisory_source and advisory_source.strip():
-            adv_l = advisory_source.strip().lower()
-            mf_txs = [t for t in mf_txs if str(t.get("advisory_source") or "Self").strip().lower() == adv_l]
+        if reg_norm:
+            mf_txs = [t for t in mf_txs if str(t.get("region") or "India").strip().lower() == reg_norm]
+        if adv_norm:
+            mf_txs = [t for t in mf_txs if str(t.get("advisory_source") or "Self").strip().lower() == adv_norm]
 
         # Build canonical metadata maps (ISIN -> AMFI code, code -> scheme_name)
         isin_to_code: dict[str, str] = {}
@@ -1699,7 +1740,7 @@ def compare_mf_vs_benchmark(
                                 b_val = max(0.0, bench_units * bx) if bench_units >= 0 else bench_units * bx
 
                         if not portfolio_active:
-                            if day_ext_flow > 0 or pv > 0:
+                            if pv > 0:
                                 portfolio_active = True
                                 if day_ext_flow > 0:
                                     twr_index = 100.0 * (pv / day_ext_flow)
@@ -1908,7 +1949,7 @@ def compare_mf_vs_benchmark(
     v0 = sum(prev_vals.values())
     net_inv = v0
     b0 = float(aligned_bench.iloc[0]) if (aligned_bench is not None and not aligned_bench.dropna().empty and float(aligned_bench.iloc[0]) > 0) else None
-    bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
+    bench_units = (v0 / 100.0) if (b0 and v0 > 0) else 0.0
     twr_index = 100.0
     xirr_p_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if v0 > 0 else []
     xirr_b_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if (v0 > 0 and b0) else []
@@ -2064,7 +2105,11 @@ def compare_combined_portfolio_vs_benchmark(
             else None
         )
 
-        eq_res = eq_fut.result(timeout=45)
+        try:
+            eq_res = eq_fut.result(timeout=45)
+        except Exception:
+            timed_out = True
+            raise
         mf_res = None
         if mf_fut is not None:
             try:
@@ -2086,12 +2131,12 @@ def compare_combined_portfolio_vs_benchmark(
     static_mf_inr = 0.0
     if include_mf:
         mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
-        if region and region.strip():
-            reg_l = region.strip().lower()
-            mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == reg_l]
-        if advisory_source and advisory_source.strip():
-            adv_l = advisory_source.strip().lower()
-            mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == adv_l]
+        c_reg = region.strip().lower() if region and region.strip().lower() not in ("all", "combined", "") else None
+        c_adv = advisory_source.strip().lower() if advisory_source and advisory_source.strip().lower() not in ("all", "combined", "") else None
+        if c_reg:
+            mf_rows = [m for m in mf_rows if str(m.get("region") or "India").strip().lower() == c_reg]
+        if c_adv:
+            mf_rows = [m for m in mf_rows if str(m.get("advisory_source") or "Self").strip().lower() == c_adv]
         usdinr: float | None = None
         for m in mf_rows:
             code = str(m.get("amfi_code") or "").strip()
@@ -2123,7 +2168,7 @@ def compare_combined_portfolio_vs_benchmark(
     mf_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_value"]) for d in mf_map}).reindex(dt_index).ffill().fillna(0.0) if mf_map else pd.Series(0.0, index=dt_index)
     mf_idx_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["portfolio_index"]) for d in mf_map}).reindex(dt_index).ffill().fillna(100.0) if mf_map else pd.Series(100.0, index=dt_index)
     bench_ser = pd.Series({pd.Timestamp(d): float(eq_map[d]["benchmark_index"]) for d in eq_map if eq_map[d].get("benchmark_index") is not None}).reindex(dt_index).ffill().bfill() if eq_map else pd.Series(dtype=float)
-    if bench_ser.empty and mf_map:
+    if bench_ser.dropna().empty and mf_map:
         bench_ser = pd.Series({pd.Timestamp(d): float(mf_map[d]["benchmark_index"]) for d in mf_map if mf_map[d].get("benchmark_index") is not None}).reindex(dt_index).ffill().bfill()
 
     sec_aligned = None
@@ -2142,7 +2187,7 @@ def compare_combined_portfolio_vs_benchmark(
     # Chain daily value-weighted TWR returns from active sleeves + build matched benchmark from combined net flows
     eq_ext_map = {str(r["date"]): float(r.get("daily_ext_flow") or 0.0) for r in eq_ts}
     mf_ext_map = {str(r["date"]): float(r.get("daily_ext_flow") or 0.0) for r in mf_ts}
-    bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
+    bench_units = (v0 / 100.0) if (b0 and v0 > 0) else 0.0
     comb_cap_in = v0
     comb_cap_out = 0.0
     comb_xirr_p: list[tuple[date, float]] = [(dt_index[0].date(), -v0)] if v0 > 0 else []
@@ -2186,7 +2231,7 @@ def compare_combined_portfolio_vs_benchmark(
             p_idx = float(eq_map[d_str]["portfolio_index"]) if d_str in eq_map else ((float(tracked_total_ser.loc[dt_ts]) / v0 * 100.0) if v0 > 0 else 100.0)
         p_ret = p_idx - 100.0
 
-        b_val = (bench_units * b_idx) if (b_idx is not None and bench_units > 0) else ((v0 * (b_idx / 100.0)) if (b_idx is not None and v0 > 0) else None)
+        b_val = (bench_units * b_idx) if (b_idx is not None and b0) else None
         s_idx = (float(sec_aligned.loc[dt_ts]) / s0 * 100.0) if (s0 and sec_aligned is not None and pd.notna(sec_aligned.loc[dt_ts])) else None
         s_ret = (s_idx - 100.0) if s_idx is not None else None
 
@@ -2307,7 +2352,7 @@ def compute_cap_distribution(
         val = max(0.0, float(h.get("current_value") or 0.0))
         region = str(h.get("region") or "India").strip().lower()
         is_eq = h.get("asset_class") == "EQUITY"
-        key = str(h.get("symbol") if is_eq else h.get("scheme_name") or "").strip().upper()
+        key = str((h.get("symbol") if is_eq else h.get("scheme_name")) or "").strip().upper()
         cls_name = "EQUITY" if is_eq else "MF"
         if region == "foreign":
             foreign_val += val
@@ -2637,8 +2682,14 @@ def compute_fee_drag(
         name = str(mf.get("scheme_name") or "MF")
         extra = mf.get("extra_data") if isinstance(mf.get("extra_data"), dict) else {}
         explicit_ter = extra.get("ter_pct")
+        parsed_ter: float | None = None
         if explicit_ter is not None and str(explicit_ter).strip() != "":
-            ter_pct = max(0.0, float(explicit_ter))
+            try:
+                parsed_ter = max(0.0, float(str(explicit_ter).strip().rstrip("%")))
+            except (TypeError, ValueError):
+                parsed_ter = None
+        if parsed_ter is not None:
+            ter_pct = parsed_ter
             ter_source = "custom"
         elif "regular" in name.lower():
             ter_pct = default_regular_ter_pct
@@ -2806,11 +2857,25 @@ def build_rolling_drawdown_lab(
     win_days = win_map[eff_label]
 
     end_iso = date.today().isoformat()
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    pool = ThreadPoolExecutor(max_workers=2)
+    timed_out = False
+    bm_ser = pd.Series(dtype=float)
+    try:
         f_mf = pool.submit(fetch_mf_historical_nav, code, scheme_name, "2013-01-01", end_iso)
         f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
-        mf_ser = f_mf.result()
-        bm_ser = f_bm.result()
+        try:
+            mf_ser = f_mf.result(timeout=20)
+        except Exception:
+            timed_out = True
+            raise
+        try:
+            bm_ser = f_bm.result(timeout=20)
+        except Exception as exc:
+            timed_out = True
+            logger.warning("Benchmark fetch failed in Rolling Lab (%s): %s", benchmark_key, exc)
+            bm_ser = pd.Series(dtype=float)
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
     if mf_ser is None or mf_ser.empty:
         raise ValueError(f"No historical AMFI NAV data returned for scheme code {code}.")

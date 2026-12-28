@@ -71,6 +71,13 @@ def run_data_health_checks(
     checks: list[dict[str, Any]] = []
 
     # 1. SQLite integrity
+    if not target_db.exists():
+        checks.append(_check_item("SQLite Integrity", "error", f"Database file not found: {target_db}"))
+        return {
+            "status": "error",
+            "summary": {"ok": 0, "warn": 0, "error": 1},
+            "checks": checks,
+        }
     try:
         with get_connection(target_db) as conn:
             res_rows = conn.execute("PRAGMA integrity_check").fetchall()
@@ -105,7 +112,7 @@ def run_data_health_checks(
         extra = h.get("extra_data") if isinstance(h.get("extra_data"), dict) else {}
         if not sym or atype == "MF":
             continue
-        if atype == "SIF" and extra.get("manual_ltp") is not None:
+        if extra.get("manual_ltp") is not None:
             continue
         if sym not in aliases:
             missing_aliases.append(sym)
@@ -187,30 +194,41 @@ def run_data_health_checks(
 
     # 5. Baseline vs current holdings consistency
     if baselines:
+        base_qty_map: dict[tuple[int, str, str], float] = {}
         base_dates: dict[tuple[int, str, str], str] = {}
         for b in baselines:
-            if float(b.get("quantity") or 0) > 0:
+            if b.get("account_id") is None:
+                continue
+            bq = float(b.get("quantity") or 0)
+            if bq > 0:
                 bk = (int(b["account_id"]), str(b["symbol"]).upper(), str(b.get("asset_type") or "EQUITY").upper())
                 b_dt = str(b.get("as_of_date") or "")[:10]
                 if bk not in base_dates or b_dt > base_dates[bk]:
                     base_dates[bk] = b_dt
+                    base_qty_map[bk] = bq
         hold_keys = {
             (int(h["account_id"]), str(h["symbol"]).upper(), str(h.get("asset_type") or "EQUITY").upper())
             for h in holdings
-            if float(h.get("quantity") or 0) > 0
+            if h.get("account_id") is not None and float(h.get("quantity") or 0) > 0
         }
-        # Only count SELL transactions dated on/after the position's baseline snapshot date
-        sell_keys = set()
+        # Track net post-baseline delta so a partial SELL doesn't hide a missing full position
+        post_delta: dict[tuple[int, str, str], float] = {}
         for t in txs:
-            if str(t.get("side") or "").upper() != "SELL":
+            if t.get("account_id") is None:
                 continue
             tk = (int(t["account_id"]), str(t["symbol"]).upper(), str(t.get("asset_type") or "EQUITY").upper())
-            if tk in base_dates and str(t.get("trade_date") or "")[:10] >= base_dates[tk]:
-                sell_keys.add(tk)
+            if tk not in base_dates or str(t.get("trade_date") or "")[:10] < base_dates[tk]:
+                continue
+            side = str(t.get("side") or "").upper()
+            tq = abs(float(t.get("quantity") or 0.0))
+            if side == "SELL":
+                post_delta[tk] = post_delta.get(tk, 0.0) - tq
+            elif side in ("BUY", "BONUS"):
+                post_delta[tk] = post_delta.get(tk, 0.0) + tq
         missing_from_holdings = sorted(
             f"acct {aid}:{sym}"
             for (aid, sym, _at) in (set(base_dates.keys()) - hold_keys)
-            if (aid, sym, _at) not in sell_keys
+            if (base_qty_map[(aid, sym, _at)] + post_delta.get((aid, sym, _at), 0.0)) > 0.01
         )
         if missing_from_holdings:
             checks.append(

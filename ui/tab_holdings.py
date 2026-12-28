@@ -175,10 +175,12 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 "day_change", "day_change_pct", "weight_pct",
             },
         )
-        if region_filter and "region" in eq_df.columns:
-            eq_df = eq_df[eq_df["region"].isin(region_filter)]
-        if adv_filter and "advisory_source" in eq_df.columns:
-            eq_df = eq_df[eq_df["advisory_source"].isin(adv_filter)]
+        if "region" in eq_df.columns:
+            norm_reg = eq_df["region"].fillna("India").astype(str).str.strip().replace("", "India")
+            eq_df = eq_df[norm_reg.isin(region_filter)]
+        if "advisory_source" in eq_df.columns:
+            norm_adv = eq_df["advisory_source"].fillna("Self").astype(str).str.strip().replace("", "Self")
+            eq_df = eq_df[norm_adv.isin(adv_filter)]
         if search_eq:
             mask = eq_df.astype(str).apply(lambda col: col.str.lower().str.contains(search_eq, regex=False, na=False)).any(axis=1)
             eq_df = eq_df[mask]
@@ -356,7 +358,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     textposition="middle right",
                     showlegend=False,
                     hoverinfo="skip",
-                    textfont=dict(size=11, color="#334155"),
+                    textfont=dict(size=11),
                 )
             )
             fig.update_layout(barmode="stack")
@@ -388,7 +390,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 data=grp.to_csv(index=False).encode("utf-8"),
                 file_name=f"mf_holdings_grouped_{selection.owner_label.lower()}.csv",
                 mime="text/csv",
-                key="dl_mf_holdings_csv",
+                key="dl_mf_holdings_grouped_csv",
                 width="stretch",
             )
         else:
