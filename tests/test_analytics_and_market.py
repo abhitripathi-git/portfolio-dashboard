@@ -755,3 +755,50 @@ def test_per_account_baseline_replay_and_cas_tx_persistence(tmp_path: Path, monk
     assert r2["transactions_skipped"] == 1
     assert len(query_transactions(owner="Abhishek", db_path=db_path)) == 1
 
+
+def test_rolling_and_drawdown_lab_vectorized(monkeypatch: pytest.MonkeyPatch):
+    """Verify vectorized rolling returns, drawdown recovery, short-history handling, and parallel lab wrapper."""
+    import pandas as pd
+    import core.analytics as analytics
+
+    # 2+ years of daily points: rises 100 -> 150, drops to 120 (-20% DD), recovers to 150, ends at 165
+    dates = pd.date_range("2024-01-01", "2026-06-30", freq="D")
+    vals = []
+    for d in dates:
+        if d <= pd.Timestamp("2024-12-31"):
+            frac = (d - pd.Timestamp("2024-01-01")).days / 365.0
+            vals.append(100.0 + 50.0 * frac)
+        elif d <= pd.Timestamp("2025-03-31"):
+            frac = (d - pd.Timestamp("2024-12-31")).days / 90.0
+            vals.append(150.0 - 30.0 * frac)  # trough 120 on 2025-03-31 (-20.0%)
+        else:
+            frac = (d - pd.Timestamp("2025-03-31")).days / 456.0
+            vals.append(120.0 + 45.0 * frac)
+    ser = pd.Series(vals, index=dates)
+
+    res_1y = analytics.compute_rolling_and_drawdown(ser, window_years=1)
+    assert res_1y["has_data"] is True
+    assert res_1y["drawdown"]["max_dd_pct"] == pytest.approx(-20.0, abs=0.2)
+    assert res_1y["drawdown"]["trough_date"] == "2025-03-31"
+    assert res_1y["drawdown"]["recovery_days"] is not None and res_1y["drawdown"]["recovery_days"] > 0
+    assert res_1y["rolling"]["obs_count"] > 400
+    assert res_1y["rolling"]["min_pct"] < 0.0
+    assert res_1y["rolling"]["max_pct"] > 30.0
+
+    # Short (<1Y) series returns drawdown cleanly and rolling=None
+    short_res = analytics.compute_rolling_and_drawdown(ser.iloc[:120], window_years=1)
+    assert short_res["has_data"] is True
+    assert short_res["rolling"] is None
+    assert short_res["drawdown"] is not None
+
+    # End-to-end wrapper reusing cached fetchers
+    monkeypatch.setattr(analytics, "fetch_mf_historical_nav", lambda *_a, **_kw: ser)
+    monkeypatch.setattr(analytics, "fetch_benchmark_series", lambda *_a, **_kw: ser * 0.9)
+    lab = analytics.build_rolling_drawdown_lab("151753", scheme_name="Samco Active", benchmark_key="NIFTY_500", window_years=1)
+    assert lab["amfi_code"] == "151753"
+    assert lab["fund"]["rolling"]["obs_count"] > 400
+    assert lab["benchmark"]["rolling"]["obs_count"] > 400
+
+    with pytest.raises(ValueError, match="numeric AMFI"):
+        analytics.build_rolling_drawdown_lab("INVALID")
+

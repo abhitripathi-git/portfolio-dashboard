@@ -2677,3 +2677,142 @@ def compute_fee_drag(
         "total_drag_pct": round(total_drag_pct, 3),
         "schemes": schemes,
     }
+
+
+def compute_rolling_and_drawdown(
+    series: pd.Series,
+    window_years: int = 1,
+) -> dict[str, Any]:
+    """Compute vectorized rolling returns (simple % for 1Y, CAGR for >1Y) and underwater drawdown.
+
+    Uses ``pd.merge_asof(..., direction='backward', tolerance=10 days)`` so weekends/holidays
+    resolve cleanly in ``O(n log n)`` without Python loops.
+    """
+    if series is None or series.empty:
+        return {"has_data": False, "rolling": None, "drawdown": None}
+
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    s = s[s > 0]
+    if s.empty:
+        return {"has_data": False, "rolling": None, "drawdown": None}
+
+    idx = pd.to_datetime(s.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    s = pd.Series(s.to_numpy(dtype=float), index=idx).sort_index()
+    s = s[~s.index.duplicated(keep="last")]
+
+    win_y = max(1, int(window_years))
+    win_days = 365 * win_y
+
+    # 1. Underwater Drawdown (always available with >= 2 points)
+    cum_max = s.cummax()
+    dd = (s / cum_max - 1.0) * 100.0
+    max_dd = float(dd.min())
+    trough_dt = dd.idxmin()
+    peak_slice = s.loc[:trough_dt]
+    peak_dt = peak_slice.idxmax()
+    post_trough = s.loc[trough_dt:]
+    recovered = post_trough[post_trough >= float(peak_slice.loc[peak_dt])]
+    recovery_dt = recovered.index[0] if not recovered.empty else None
+    recovery_days = int((recovery_dt - peak_dt).days) if recovery_dt is not None else None
+
+    dd_payload = {
+        "dates": [d.strftime("%Y-%m-%d") for d in dd.index],
+        "values": [round(float(v), 2) for v in dd.to_numpy()],
+        "max_dd_pct": round(max_dd, 2),
+        "peak_date": peak_dt.strftime("%Y-%m-%d"),
+        "trough_date": trough_dt.strftime("%Y-%m-%d"),
+        "recovery_date": recovery_dt.strftime("%Y-%m-%d") if recovery_dt is not None else None,
+        "recovery_days": recovery_days,
+    }
+
+    # 2. Vectorized Rolling Returns
+    df_cur = pd.DataFrame({"dt": s.index, "val": s.to_numpy(), "target_dt": s.index - pd.Timedelta(days=win_days)})
+    df_base = pd.DataFrame({"base_dt": s.index, "base_val": s.to_numpy()})
+    merged = pd.merge_asof(
+        df_cur.sort_values("target_dt"),
+        df_base,
+        left_on="target_dt",
+        right_on="base_dt",
+        direction="backward",
+        tolerance=pd.Timedelta(days=10),
+    ).dropna(subset=["base_val"])
+
+    if merged.empty:
+        rolling_payload = None
+    else:
+        merged = merged.sort_values("dt")
+        ratio = merged["val"].to_numpy() / merged["base_val"].to_numpy()
+        if win_y == 1:
+            rets = (ratio - 1.0) * 100.0
+        else:
+            rets = (ratio ** (1.0 / win_y) - 1.0) * 100.0
+        ret_ser = pd.Series(rets, index=merged["dt"])
+        rolling_payload = {
+            "dates": [d.strftime("%Y-%m-%d") for d in ret_ser.index],
+            "values": [round(float(v), 2) for v in ret_ser.to_numpy()],
+            "obs_count": int(len(ret_ser)),
+            "min_pct": round(float(ret_ser.min()), 2),
+            "min_date": ret_ser.idxmin().strftime("%Y-%m-%d"),
+            "median_pct": round(float(ret_ser.median()), 2),
+            "mean_pct": round(float(ret_ser.mean()), 2),
+            "max_pct": round(float(ret_ser.max()), 2),
+            "max_date": ret_ser.idxmax().strftime("%Y-%m-%d"),
+            "neg_pct": round(float((ret_ser < 0.0).mean() * 100.0), 1),
+            "gt_12_pct": round(float((ret_ser > 12.0).mean() * 100.0), 1),
+        }
+
+    return {
+        "has_data": True,
+        "window_years": win_y,
+        "start_date": s.index[0].strftime("%Y-%m-%d"),
+        "end_date": s.index[-1].strftime("%Y-%m-%d"),
+        "span_years": round((s.index[-1] - s.index[0]).days / 365.25, 2),
+        "rolling": rolling_payload,
+        "drawdown": dd_payload,
+    }
+
+
+def build_rolling_drawdown_lab(
+    amfi_code: str,
+    scheme_name: str = "",
+    benchmark_key: str = "NIFTY_500",
+    window_years: int = 1,
+) -> dict[str, Any]:
+    """Fetch MF NAV & benchmark series in parallel (reusing TTL caches) and compute rolling + drawdown stats."""
+    code = str(amfi_code or "").strip()
+    if not code or not code.isdigit():
+        raise ValueError("Enter a valid numeric AMFI scheme code (e.g., 153738).")
+
+    end_iso = date.today().isoformat()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_mf = pool.submit(fetch_mf_historical_nav, code, scheme_name, "2013-01-01", end_iso)
+        f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
+        mf_ser = f_mf.result()
+        bm_ser = f_bm.result()
+
+    if mf_ser is None or mf_ser.empty:
+        raise ValueError(f"No historical AMFI NAV data returned for scheme code {code}.")
+
+    fund_res = compute_rolling_and_drawdown(mf_ser, window_years=window_years)
+    # Align benchmark start to fund's inception so underwater drawdown compares apples-to-apples
+    bm_res = {"has_data": False, "rolling": None, "drawdown": None}
+    if bm_ser is not None and not bm_ser.empty and fund_res.get("start_date"):
+        bm_idx = pd.to_datetime(bm_ser.index)
+        if getattr(bm_idx, "tz", None) is not None:
+            bm_idx = bm_idx.tz_localize(None)
+        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx).sort_index()
+        bm_aligned = bm_aligned.loc[pd.Timestamp(fund_res["start_date"]):]
+        if not bm_aligned.empty:
+            bm_res = compute_rolling_and_drawdown(bm_aligned, window_years=window_years)
+
+    return {
+        "amfi_code": code,
+        "scheme_name": scheme_name or f"AMFI {code}",
+        "benchmark_key": benchmark_key,
+        "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
+        "window_years": max(1, int(window_years)),
+        "fund": fund_res,
+        "benchmark": bm_res,
+    }

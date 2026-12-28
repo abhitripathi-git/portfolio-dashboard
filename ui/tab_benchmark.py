@@ -12,6 +12,7 @@ import streamlit as st
 from config import BENCHMARKS
 from core.analytics import (
     build_mf_peer_comparison,
+    build_rolling_drawdown_lab,
     compare_combined_portfolio_vs_benchmark,
     compare_mf_vs_benchmark,
 )
@@ -899,6 +900,211 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             return False
 
         _run_section_with_live_poll("_poll_mf_peer", _sec3_body)
+
+    # ── SECTION 4: Rolling Returns & Underwater Drawdown Lab ──
+    st.divider()
+
+    def _sec4_rolling_lab() -> bool:
+        st.subheader("Rolling Returns & Drawdown Lab")
+        st.caption(
+            "Eliminates starting-point luck by computing every daily rolling window and peak-to-trough drawdown. "
+            "Works on any held MF or any external AMFI code."
+        )
+        lab_mf_opts: list[tuple[str, str]] = []
+        seen_codes: set[str] = set()
+        for m in mf_rows:
+            code = str(m.get("amfi_code") or "").strip()
+            sname = str(m.get("scheme_name") or "").strip()
+            if code.isdigit() and code not in seen_codes:
+                seen_codes.add(code)
+                lab_mf_opts.append((code, f"{sname} ({code})"))
+
+        l1, l2, l3, l4 = st.columns([2.2, 1.0, 1.3, 0.9], vertical_alignment="bottom")
+        with l1:
+            if lab_mf_opts:
+                picked = st.selectbox(
+                    "Held Mutual Fund",
+                    options=lab_mf_opts,
+                    format_func=lambda x: x[1],
+                    key="roll_lab_mf_select",
+                )
+            else:
+                picked = ("153738", "Capitalmind Flexi Cap (153738)")
+        with l2:
+            custom_amfi = st.text_input(
+                "Or AMFI Code",
+                value="",
+                placeholder="e.g. 151753",
+                key="roll_lab_amfi_override",
+                help="Overrides the dropdown so you can inspect any external fund (e.g., Samco 151753, Nippon 153274).",
+            ).strip()
+        with l3:
+            lab_bm = st.selectbox(
+                "Benchmark",
+                options=["NIFTY_500", "NIFTY_50", "NIFTY_MIDCAP_150", "NIFTY_SMALLCAP_250"],
+                format_func=lambda k: BENCHMARKS.get(k, {}).get("label", k),
+                key="roll_lab_bm_select",
+            )
+        with l4:
+            win_lbl = st.segmented_control(
+                "Window",
+                options=["1Y", "3Y"],
+                default="1Y",
+                key="roll_lab_win",
+            ) or "1Y"
+
+        use_code = custom_amfi if custom_amfi else picked[0]
+        use_name = f"AMFI {custom_amfi}" if custom_amfi else picked[1].rsplit(" (", 1)[0]
+        win_years = 3 if win_lbl == "3Y" else 1
+
+        if not use_code.isdigit():
+            st.warning("Enter a valid numeric AMFI scheme code (e.g., `151753`).")
+            return False
+
+        lab_bg_key = ("roll_lab", use_code, lab_bm, win_years, version)
+        lab_res, lab_err, lab_running = request_or_peek_bg_task(
+            lab_bg_key,
+            lambda: build_rolling_drawdown_lab(
+                amfi_code=use_code,
+                scheme_name=use_name,
+                benchmark_key=lab_bm,
+                window_years=win_years,
+            ),
+            quick_wait=0.35,
+        )
+        if lab_running:
+            st.info("Computing rolling returns & drawdown curves in background...")
+            return True
+        if lab_err or lab_res is None:
+            st.warning(f"Could not load Rolling Lab data: {lab_err or 'unknown error'}.")
+            return False
+
+        f_res = lab_res["fund"]
+        b_res = lab_res["benchmark"]
+        roll = f_res.get("rolling")
+        dd = f_res.get("drawdown")
+        b_label = lab_res["benchmark_label"]
+
+        if dd:
+            rec_sub = (
+                f"Recovered in {dd['recovery_days']}d"
+                if dd.get("recovery_days") is not None
+                else "Still underwater"
+            )
+        else:
+            rec_sub = "—"
+
+        if roll:
+            render_kpi_grid(
+                [
+                    {
+                        "label": f"Median {win_lbl} Rolling",
+                        "value": f"{roll['median_pct']:+.2f}%",
+                        "sub": f"{roll['obs_count']} daily windows",
+                        "tone": "pos" if roll["median_pct"] > 0 else "neg",
+                    },
+                    {
+                        "label": f"Min / Max {win_lbl}",
+                        "value": f"{roll['min_pct']:+.1f}% / {roll['max_pct']:+.1f}%",
+                        "sub": f"Mean {roll['mean_pct']:+.1f}%",
+                        "tone": "neu",
+                    },
+                    {
+                        "label": f"% Negative {win_lbl}",
+                        "value": f"{roll['neg_pct']:.1f}%",
+                        "sub": f">12% hit rate: {roll['gt_12_pct']:.1f}%",
+                        "tone": "warn" if roll["neg_pct"] >= 25 else "pos",
+                    },
+                    {
+                        "label": "Max Drawdown",
+                        "value": f"{dd['max_dd_pct']:.2f}%" if dd else "—",
+                        "sub": rec_sub,
+                        "tone": "neg" if (dd and dd["max_dd_pct"] <= -20) else "neu",
+                    },
+                ],
+                cols=4,
+            )
+        else:
+            st.info(
+                f"**{use_name}** has **{f_res.get('span_years', 0):.2f} yrs** of history "
+                f"({f_res.get('start_date')} → {f_res.get('end_date')}) — needs ≥{win_years}Y for rolling {win_lbl} returns. "
+                "Showing underwater drawdown below."
+            )
+
+        c_left, c_right = st.columns(2, gap="medium")
+        with c_left:
+            if roll:
+                fig_r = go.Figure()
+                fig_r.add_trace(
+                    go.Scatter(
+                        x=pd.to_datetime(roll["dates"]),
+                        y=roll["values"],
+                        mode="lines",
+                        name=use_name,
+                        line=dict(color=COLOR_PALETTE[0], width=2.4),
+                        hovertemplate="%{x|%d %b %Y}: %{y:+.2f}%<extra></extra>",
+                    )
+                )
+                b_roll = b_res.get("rolling")
+                if b_roll:
+                    fig_r.add_trace(
+                        go.Scatter(
+                            x=pd.to_datetime(b_roll["dates"]),
+                            y=b_roll["values"],
+                            mode="lines",
+                            name=b_label,
+                            line=dict(color="#64748B", width=1.8, dash="dash"),
+                            hovertemplate=f"{b_label}: " + "%{y:+.2f}%<extra></extra>",
+                        )
+                    )
+                fig_r.add_hline(y=0.0, line_dash="dot", line_color="rgba(148,163,184,0.55)")
+                style_plotly_fig(
+                    fig_r,
+                    title=f"Rolling {win_lbl} {'CAGR' if win_years > 1 else 'Return'} (%)",
+                    height=340,
+                )
+                fig_r.update_yaxes(title_text="%")
+                st.plotly_chart(fig_r, width="stretch")
+            else:
+                st.caption(f"Switch window to **1Y** or pick a fund with ≥{win_years}Y history to view rolling curves.")
+
+        with c_right:
+            if dd:
+                fig_dd = go.Figure()
+                fig_dd.add_trace(
+                    go.Scatter(
+                        x=pd.to_datetime(dd["dates"]),
+                        y=dd["values"],
+                        mode="lines",
+                        fill="tozeroy",
+                        fillcolor="rgba(220, 38, 38, 0.14)",
+                        name=use_name,
+                        line=dict(color=LOSS_COLOR, width=2.0),
+                        hovertemplate="%{x|%d %b %Y}: %{y:.2f}%<extra></extra>",
+                    )
+                )
+                b_dd = b_res.get("drawdown")
+                if b_dd:
+                    fig_dd.add_trace(
+                        go.Scatter(
+                            x=pd.to_datetime(b_dd["dates"]),
+                            y=b_dd["values"],
+                            mode="lines",
+                            name=b_label,
+                            line=dict(color="#64748B", width=1.5, dash="dash"),
+                            hovertemplate=f"{b_label}: " + "%{y:.2f}%<extra></extra>",
+                        )
+                    )
+                style_plotly_fig(
+                    fig_dd,
+                    title=f"Underwater Drawdown (Peak {dd['peak_date']} → Trough {dd['trough_date']})",
+                    height=340,
+                )
+                fig_dd.update_yaxes(title_text="Drawdown %")
+                st.plotly_chart(fig_dd, width="stretch")
+        return False
+
+    _run_section_with_live_poll("_poll_rolling_lab", _sec4_rolling_lab)
 
     if pending_bg_keys:
         @st.fragment(run_every="1.0s")
