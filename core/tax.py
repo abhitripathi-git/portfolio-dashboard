@@ -202,6 +202,61 @@ def _surcharge_rate_new_regime(total_income: float, non_capped_income: float | N
     return 0.0
 
 
+def _compute_slab_tax_with_87a(total_slab_income: float, non_div_slab_income: float) -> tuple[float, float]:
+    """Compute (non_div_slab_tax, div_slab_tax) after Sec 87A rebate (up to ₹12L) & marginal relief."""
+    slab_tax_total = _compute_slab_tax(total_slab_income)
+    slab_tax_ex_div = _compute_slab_tax(non_div_slab_income)
+    basic_div_tax = max(0.0, slab_tax_total - slab_tax_ex_div)
+    basic_slab_non_div_tax = slab_tax_ex_div
+    if total_slab_income <= 1_200_000.0:
+        rebate = min(slab_tax_total, 60_000.0)
+        nd_cut = min(rebate, basic_slab_non_div_tax)
+        basic_slab_non_div_tax -= nd_cut
+        basic_div_tax = max(0.0, basic_div_tax - (rebate - nd_cut))
+    elif total_slab_income > 1_200_000.0:
+        excess_over_12l = total_slab_income - 1_200_000.0
+        if slab_tax_total > excess_over_12l:
+            relief = slab_tax_total - excess_over_12l
+            nd_cut = min(relief, basic_slab_non_div_tax)
+            basic_slab_non_div_tax -= nd_cut
+            basic_div_tax = max(0.0, basic_div_tax - (relief - nd_cut))
+    return basic_slab_non_div_tax, basic_div_tax
+
+
+def _apply_basic_exemption_shift(
+    total_slab_income: float,
+    net_stcg: float,
+    net_ltcg_other: float,
+    net_ltcg: float,
+) -> tuple[float, float, float, float]:
+    """Absorb unexhausted ₹4L New Regime basic exemption against STCG/LTCG (resident individual provisos).
+
+    Order minimizes tax: 20% STCG -> 12.5% Sec 112 LTCG -> 12.5% Sec 112A LTCG (after ₹1.25L exemption).
+    Returns (rem_basic_used, eff_stcg, eff_ltcg_other, eff_ltcg_above_125k).
+    """
+    rem_basic = max(0.0, 400_000.0 - max(0.0, total_slab_income))
+    eff_stcg = max(0.0, net_stcg)
+    eff_ltcg_other = max(0.0, net_ltcg_other)
+    eff_ltcg_112a = max(0.0, net_ltcg - LTCG_112A_EXEMPTION)
+    used = 0.0
+    if rem_basic > 0.0:
+        c = min(rem_basic, eff_stcg)
+        eff_stcg -= c
+        rem_basic -= c
+        used += c
+    if rem_basic > 0.0:
+        c = min(rem_basic, eff_ltcg_other)
+        eff_ltcg_other -= c
+        rem_basic -= c
+        used += c
+    if rem_basic > 0.0:
+        c = min(rem_basic, eff_ltcg_112a)
+        eff_ltcg_112a -= c
+        rem_basic -= c
+        used += c
+    return used, eff_stcg, eff_ltcg_other, eff_ltcg_112a
+
+
 def _compute_surcharge_with_caps(
     total_income: float,
     basic_slab_non_div_tax: float,
@@ -259,16 +314,16 @@ def _compute_surcharge_with_caps(
         lt_at -= cut_lt
 
         if non_div_slab_income is not None:
-            nd_tax_t = _compute_slab_tax(nd_at)
-            div_tax_t = max(0.0, _compute_slab_tax(nd_at + div_at) - nd_tax_t)
-            st_tax_t = st_at * 0.20
-            lt_o_tax_t = lt_o_at * 0.125
-            lt_tax_t = max(0.0, lt_at - LTCG_112A_EXEMPTION) * 0.125
+            nd_tax_t, div_tax_t = _compute_slab_tax_with_87a(nd_at + div_at, nd_at)
+            _, st_eff_t, lto_eff_t, lt_eff_t = _apply_basic_exemption_shift(nd_at + div_at, st_at, lt_o_at, lt_at)
+            st_tax_t = st_eff_t * 0.20
+            lt_o_tax_t = lto_eff_t * 0.125
+            lt_tax_t = lt_eff_t * 0.125
             prev_capped = min(prev_rate, 0.15)
             return (nd_tax_t * (1.0 + prev_rate)) + ((div_tax_t + st_tax_t + lt_o_tax_t + lt_tax_t) * (1.0 + prev_capped))
 
         # Fallback when caller only supplied basic taxes (pure slab salary test)
-        nd_tax_t = _compute_slab_tax(nd_at)
+        nd_tax_t, _ = _compute_slab_tax_with_87a(nd_at, nd_at)
         return nd_tax_t * (1.0 + prev_rate)
 
     # Check exact marginal relief at applicable surcharge tier threshold
@@ -394,17 +449,23 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         + float(profile.get("mf_ltcg") or 0.0)
         - max(0.0, float(profile.get("cf_ltcl") or 0.0))
     )
-    net_ltcg_other = max(0.0, float(profile.get("ltcg_112_other") or 0.0))
+    net_ltcg_other = float(profile.get("ltcg_112_other") or 0.0)
 
-    # STCL offsets STCG first, then LTCG (112_other before 112A preserves ₹1.25L exemption!), then carry forward
+    # Set off negative ltcg_112_other against net_ltcg and vice versa (Sec 70(3))
     net_stcg = stcg_raw
     net_ltcg = ltcg_raw
     cf_out_stcl = 0.0
     cf_out_ltcl = 0.0
+    taxable_other_cg_slab = max(0.0, other_cg_slab)
 
+    # STCL offsets positive slab CG (Sec 50AA, 30%) first, then STCG (20%), then LTCG (12.5%)
     if net_stcg < 0.0:
         stcl = -net_stcg
         net_stcg = 0.0
+        if taxable_other_cg_slab > 0.0:
+            used = min(stcl, taxable_other_cg_slab)
+            taxable_other_cg_slab -= used
+            stcl -= used
         if net_ltcg_other > 0.0:
             used = min(stcl, net_ltcg_other)
             net_ltcg_other -= used
@@ -415,6 +476,15 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
             stcl -= used
         cf_out_stcl = stcl
 
+    if net_ltcg_other < 0.0:
+        ltcl_o = -net_ltcg_other
+        net_ltcg_other = 0.0
+        if net_ltcg > 0.0:
+            used = min(ltcl_o, net_ltcg)
+            net_ltcg -= used
+            ltcl_o -= used
+        cf_out_ltcl += ltcl_o
+
     if net_ltcg < 0.0:
         ltcl = -net_ltcg
         net_ltcg = 0.0
@@ -422,11 +492,10 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
             used = min(ltcl, net_ltcg_other)
             net_ltcg_other -= used
             ltcl -= used
-        cf_out_ltcl = ltcl
+        cf_out_ltcl += ltcl
 
     # Only CURRENT-YEAR non-speculative F&O business loss can do inter-head set-off u/s 71(2A) (never Salary)
     cf_out_fno_loss = cf_fno_rem
-    taxable_other_cg_slab = max(0.0, other_cg_slab)
     if other_cg_slab < 0.0:
         # Allow slab-rate capital loss (e.g. debt/gold MF) to offset STCG/LTCG (Sec 70), carrying remainder forward
         rem_ocg_loss = -other_cg_slab
@@ -484,34 +553,19 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     total_slab_income = non_div_slab_income + taxable_div
     total_taxable_income = total_slab_income + net_stcg + net_ltcg + net_ltcg_other
 
-    # Basic Tax
-    slab_tax_total = _compute_slab_tax(total_slab_income)
-    # Split dividend portion of slab tax (incremental tax attributable to dividend) for 15% surcharge cap
-    slab_tax_ex_div = _compute_slab_tax(non_div_slab_income)
-    basic_div_tax = max(0.0, slab_tax_total - slab_tax_ex_div)
-    basic_slab_non_div_tax = slab_tax_ex_div
+    # Basic Tax (includes Sec 87A rebate/marginal relief and unexhausted ₹4L basic exemption shift for CG)
+    basic_slab_non_div_tax, basic_div_tax = _compute_slab_tax_with_87a(total_slab_income, non_div_slab_income)
+    slab_tax_total = basic_slab_non_div_tax + basic_div_tax
 
-    basic_stcg_tax = net_stcg * 0.20
-    taxable_ltcg_above_125k = max(0.0, net_ltcg - LTCG_112A_EXEMPTION)
+    basic_exemp_shifted_to_cg, eff_stcg, eff_ltcg_other, taxable_ltcg_above_125k = _apply_basic_exemption_shift(
+        total_slab_income=total_slab_income,
+        net_stcg=net_stcg,
+        net_ltcg_other=net_ltcg_other,
+        net_ltcg=net_ltcg,
+    )
+    basic_stcg_tax = eff_stcg * 0.20
+    basic_ltcg_other_tax = eff_ltcg_other * 0.125
     basic_ltcg_tax = taxable_ltcg_above_125k * 0.125
-    basic_ltcg_other_tax = net_ltcg_other * 0.125
-
-    # Sec 87A rebate under New Regime (Finance Act 2025: up to ₹12L normal slab income, excluding special-rate 111A/112A CG)
-    if total_slab_income <= 1_200_000.0:
-        rebate = min(slab_tax_total, 60_000.0)
-        slab_tax_total -= rebate
-        nd_cut = min(rebate, basic_slab_non_div_tax)
-        basic_slab_non_div_tax -= nd_cut
-        basic_div_tax = max(0.0, basic_div_tax - (rebate - nd_cut))
-    elif total_slab_income > 1_200_000.0:
-        # Sec 87A marginal relief: tax on normal slab income cannot exceed income over ₹12L
-        excess_over_12l = total_slab_income - 1_200_000.0
-        if slab_tax_total > excess_over_12l:
-            relief = slab_tax_total - excess_over_12l
-            slab_tax_total -= relief
-            nd_cut = min(relief, basic_slab_non_div_tax)
-            basic_slab_non_div_tax -= nd_cut
-            basic_div_tax = max(0.0, basic_div_tax - (relief - nd_cut))
 
     total_basic_tax = slab_tax_total + basic_stcg_tax + basic_ltcg_tax + basic_ltcg_other_tax
 
@@ -569,20 +623,32 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "Q1": f"{fy_start_yr}-06-15",
         "Q2": f"{fy_start_yr}-09-15",
         "Q3": f"{fy_start_yr}-12-15",
-        "Q4": f"{fy_start_yr + 1}-03-31",
+        "Q4": f"{fy_start_yr + 1}-03-15",
     }
     quarters = []
+    sec_234c_est = 0.0
     for q_name, due, cum_pct in ADVANCE_TAX_QUARTERS:
         cum_req = 0.0 if sec208_exempt else advance_tax_base * cum_pct
         if challans:
             paid_by_due = sum(
                 max(0.0, float(c.get("amount") or 0.0))
                 for c in challans
-                if not c.get("date") or str(c.get("date"))[:10] <= q_cutoffs[q_name]
+                if (str(c.get("date") or "")[:10] != "" and str(c.get("date"))[:10] <= q_cutoffs[q_name])
+                or (not str(c.get("date") or "").strip() and q_name == "Q4")
             )
         else:
             paid_by_due = advance_paid
         due_now = max(0.0, cum_req - advance_paid)
+        # Sec 234C estimate (ex-CG/dividend timing proviso): Q1 safe harbor 12%, Q2 36%, Q3 75%, Q4 100%
+        if not sec208_exempt:
+            if q_name == "Q1" and paid_by_due < advance_tax_base * 0.12:
+                sec_234c_est += (advance_tax_base * 0.15 - paid_by_due) * 0.03
+            elif q_name == "Q2" and paid_by_due < advance_tax_base * 0.36:
+                sec_234c_est += (advance_tax_base * 0.45 - paid_by_due) * 0.03
+            elif q_name == "Q3" and paid_by_due < advance_tax_base * 0.75:
+                sec_234c_est += (advance_tax_base * 0.75 - paid_by_due) * 0.03
+            elif q_name == "Q4" and paid_by_due < advance_tax_base:
+                sec_234c_est += (advance_tax_base - paid_by_due) * 0.01
         quarters.append(
             {
                 "quarter": q_name,
@@ -594,6 +660,21 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
                 "net_due_now": round(due_now, 0),
             }
         )
+    # Sec 234B monthly interest estimate (1%/mo if paid by 31 Mar < 90% of assessed tax)
+    paid_by_mar31 = (
+        sum(
+            max(0.0, float(c.get("amount") or 0.0))
+            for c in challans
+            if not str(c.get("date") or "").strip() or str(c.get("date"))[:10] <= f"{fy_start_yr + 1}-03-31"
+        )
+        if challans
+        else advance_paid
+    )
+    sec_234b_monthly_est = (
+        max(0.0, advance_tax_base - paid_by_mar31) * 0.01
+        if (not sec208_exempt and paid_by_mar31 < advance_tax_base * 0.90)
+        else 0.0
+    )
 
     return {
         "taxable_salary": round(taxable_salary, 2),
@@ -604,6 +685,8 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "bank_interest": round(bank_int, 2),
         "epf_interest": round(epf_int, 2),
         "taxable_bank_other": round(taxable_bank_other, 2),
+        "taxable_other_cg_slab": round(taxable_other_cg_slab, 2),
+        "basic_exemp_shifted_to_cg": round(basic_exemp_shifted_to_cg, 2),
         "net_stcg": round(net_stcg, 2),
         "net_ltcg": round(net_ltcg, 2),
         "net_ltcg_other": round(net_ltcg_other, 2),
@@ -627,6 +710,8 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "advance_tax_paid": round(advance_paid, 2),
         "advance_tax_base": round(advance_tax_base, 2),
         "sec208_exempt": sec208_exempt,
+        "sec_234c_est": round(sec_234c_est, 0),
+        "sec_234b_monthly_est": round(sec_234b_monthly_est, 0),
         "net_tax_payable": round(net_tax_payable, 2),
         "refund_due": round(refund_due, 2),
         "quarters": quarters,
@@ -715,7 +800,9 @@ def compute_non_5paisa_realized_cg(
             bq = _d(b["quantity"])
             b_cost = _d(b["invested_value"]) if b["invested_value"] else bq * _d(b["avg_price"])
             if bq > Decimal("0.000001"):
-                lots[k].append([bq, b_cost / bq, date.fromisoformat(b_dt), str(b["region"] or "India"), str(b["asset_type"] or "EQUITY").upper(), False])
+                b_extra = _json.loads(b["extra_data"]) if b["extra_data"] else {}
+                b_is_orig = bool(isinstance(b_extra, dict) and b_extra.get("is_original_subscriber"))
+                lots[k].append([bq, b_cost / bq, date.fromisoformat(b_dt), str(b["region"] or "India"), str(b["asset_type"] or "EQUITY").upper(), b_is_orig])
                 baseline_dates[k] = b_dt
 
     stcg = Decimal("0")
@@ -788,24 +875,27 @@ def compute_non_5paisa_realized_cg(
             sgb_exempt = is_sgb and lot_orig_sgb and held_days >= 2920
             if in_fy and not sgb_exempt:
                 sym = key[1]
-                entry = breakdown.setdefault(sym, {"stcg": Decimal("0"), "ltcg": Decimal("0")})
+                entry = breakdown.setdefault(sym, {"stcg": Decimal("0"), "ltcg": Decimal("0"), "ltcg_112_other": Decimal("0"), "cg_slab": Decimal("0")})
                 if atype == "MF" and mf_cat == "debt_slab":
                     cg_slab += gain
+                    entry["cg_slab"] += gain
                 else:
                     lt_days = 730 if (lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112")) else 365
                     is_lt = held_days > lt_days
                     if is_lt:
                         if lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112"):
                             ltcg_other += gain
+                            entry["ltcg_112_other"] += gain
                         else:
                             ltcg += gain
-                        entry["ltcg"] += gain
+                            entry["ltcg"] += gain
                     else:
                         if lot_region.lower() == "foreign" or (atype == "MF" and mf_cat == "foreign_or_other_112"):
                             cg_slab += gain
+                            entry["cg_slab"] += gain
                         else:
                             stcg += gain
-                        entry["stcg"] += gain
+                            entry["stcg"] += gain
             lot[0] -= take
             rem -= take
             if lot[0] <= Decimal("0.000001"):
@@ -821,7 +911,12 @@ def compute_non_5paisa_realized_cg(
         "other_cg_slab": _r2(cg_slab),
         "warnings": warnings,
         "symbols": {
-            k: {"stcg": _r2(v["stcg"]), "ltcg": _r2(v["ltcg"])}
+            k: {
+                "stcg": _r2(v["stcg"]),
+                "ltcg": _r2(v["ltcg"]),
+                "ltcg_112_other": _r2(v["ltcg_112_other"]),
+                "cg_slab": _r2(v["cg_slab"]),
+            }
             for k, v in breakdown.items()
             if abs(v["stcg"]) > Decimal("0.01") or abs(v["ltcg"]) > Decimal("0.01")
         },

@@ -123,12 +123,12 @@ def build_breakdown_card_html(
             tone = "pos" if float(pnl_pct) > 0 else ("neg" if float(pnl_pct) < 0 else "neu")
             pnl_html = f'<span class="kpi-pill {tone} privacy-blur">{float(pnl_pct):+.1f}%</span>'
         else:
-            pnl_html = ""
+            pnl_html = '<span class="kpi-pill neu" style="visibility:hidden;">+0.0%</span>'
         fill_style = f"width:{wt:.2f}%;background:{bar_color};" + ("min-width:6px;" if wt > 0 else "")
         body_parts.append(
             '<div class="bd-row">'
             '<div class="bd-top">'
-            f'<div class="bd-name">{lbl}{cnt_html}</div>'
+            f'<div class="bd-name" title="{lbl}">{lbl}{cnt_html}</div>'
             f'<div class="bd-nums"><span class="bd-wt">{wt:.1f}%</span>'
             f'<span class="bd-val privacy-blur">{cur_txt}</span>{pnl_html}</div>'
             "</div>"

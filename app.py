@@ -166,12 +166,13 @@ def main() -> None:
     nav_keys = [k for k, _ in nav_items]
     if "active_nav_tab" not in st.session_state or st.session_state["active_nav_tab"] not in nav_labels:
         st.session_state["active_nav_tab"] = "overview"
+    if "main_nav_control" not in st.session_state or st.session_state["main_nav_control"] not in nav_labels:
+        st.session_state["main_nav_control"] = st.session_state["active_nav_tab"]
 
     chosen_tab = st.segmented_control(
         "Navigation",
         options=nav_keys,
         format_func=lambda k: nav_labels.get(k, k),
-        default=st.session_state["active_nav_tab"],
         key="main_nav_control",
         label_visibility="collapsed",
     )
@@ -200,12 +201,21 @@ def main() -> None:
     if is_live_refreshing:
         _ready_fn = getattr(_data_service, "is_snapshot_live_ready", None)
         if _ready_fn is not None:
+            import time as _time
+            _poll_start = st.session_state.setdefault("_live_poll_started_at", _time.monotonic())
+
             @st.fragment(run_every="0.9s")
             def _poll_live_snapshot() -> None:
                 if _ready_fn(selection.owner, selection.db_path, get_data_version(selection.db_path)):
+                    st.session_state.pop("_live_poll_started_at", None)
+                    st.rerun(scope="app")
+                elif (_time.monotonic() - _poll_start) > 45.0:
+                    st.session_state.pop("_live_poll_started_at", None)
                     st.rerun(scope="app")
 
             _poll_live_snapshot()
+    else:
+        st.session_state.pop("_live_poll_started_at", None)
 
 
 if __name__ == "__main__":

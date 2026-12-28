@@ -191,6 +191,8 @@ def _render_minimal_summary_and_prompt(
         if proposed_funds and st.button(
             f"Approve All Proposed ({len(proposed_funds)})",
             type="primary",
+            icon=":material/done_all:",
+            width="stretch",
             key="approve_all_proposed_theses",
         ):
             for f in proposed_funds:
@@ -215,7 +217,7 @@ def _render_minimal_summary_and_prompt(
             with st.form("thesis_baseline_form", clear_on_submit=False):
                 role = st.text_input("Role", value=str(existing.get("role") or ""))
                 triggers = st.text_input("Red Line / Trigger", value=str(existing.get("invalidation_triggers") or ""))
-                if st.form_submit_button("Save & Approve", type="primary"):
+                if st.form_submit_button("Save & Approve", type="primary", icon=":material/check_circle:", width="stretch"):
                     upsert_mf_thesis(
                         scheme_name=sel_scheme,
                         role=role,

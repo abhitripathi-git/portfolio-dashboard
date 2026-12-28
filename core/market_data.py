@@ -88,8 +88,11 @@ def _latest_price_key(symbol: str, db_path: Path | str | None = None) -> tuple[s
     return ("latest_price", str(symbol).strip().upper(), str(db_path or ""))
 
 
-def _mf_nav_key(amfi_code: str = "", scheme_name: str = "") -> tuple[str, str, str]:
-    return ("mf_nav", str(amfi_code or "").strip(), str(scheme_name or "").strip().lower())
+def _mf_nav_key(amfi_code: str = "", scheme_name: str = "") -> tuple[str, str]:
+    code = str(amfi_code or "").strip()
+    if code:
+        return ("mf_nav", code)
+    return ("mf_nav_name", str(scheme_name or "").strip().lower())
 
 
 def _get_yf_key_lock(key: str) -> threading.RLock:
@@ -160,9 +163,16 @@ def save_disk_price_cache(
         }
         _DISK_PRICE_CACHE_MEM = payload
         try:
-            tmp_path = _DISK_PRICE_CACHE_FILE.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp_path, _DISK_PRICE_CACHE_FILE)
+            fd, tmp_name = _tempfile.mkstemp(dir=str(_DISK_PRICE_CACHE_FILE.parent), suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            try:
+                os.chmod(tmp_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                os.replace(tmp_path, _DISK_PRICE_CACHE_FILE)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
         except Exception:
             pass
 
@@ -979,7 +989,7 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
         return None
 
     # Key by AMFI code alone when present so slightly different scheme names share one cached fetch
-    cache_key = ("mf_nav", code) if code else ("mf_nav_name", name.lower())
+    cache_key = _mf_nav_key(code, name)
     hit, cached = _CACHE.get(cache_key)
     if hit:
         return dict(cached) if cached is not None else None
@@ -1210,8 +1220,7 @@ def _fetch_bulk_nse_cap_universe(sess: Any, headers: dict[str, str]) -> dict[str
 
     for idx, rec in enumerate(recs):
         rank = idx + 1
-        mc_cr = float(rec.get("marketCap") or 0.0) / 1e9
-        bucket = "large" if (rank <= 100 or mc_cr >= SEBI_LARGE_CAP_CUTOFF_CR) else ("mid" if (rank <= 250 or mc_cr >= SEBI_MID_CAP_CUTOFF_CR) else "small")
+        bucket = "large" if rank <= 100 else ("mid" if rank <= 250 else "small")
         sid = str(rec.get("searchId") or "").strip()
         sym = str(rec.get("nseScriptCode") or "").strip().upper()
         isin = str(rec.get("isin") or "").strip().upper()

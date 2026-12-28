@@ -48,9 +48,13 @@ def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connec
 def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True) -> Path:
     """Initialize SQLite tables and indexes if they do not exist."""
     path = Path(db_path) if db_path else DB_PATH
-    cache_key = (str(path.resolve()), bool(seed_default_owners))
+    try:
+        st_ino = path.stat().st_ino if path.exists() else None
+    except OSError:
+        st_ino = None
+    cache_key = (str(path.resolve()), bool(seed_default_owners), st_ino)
     with _INIT_LOCK:
-        if cache_key in _INITIALIZED_DB_KEYS and path.exists():
+        if st_ino is not None and cache_key in _INITIALIZED_DB_KEYS:
             return path
     with get_connection(path) as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -289,7 +293,11 @@ def init_db(db_path: Path | str | None = None, seed_default_owners: bool = True)
                 )
         conn.commit()
     with _INIT_LOCK:
-        _INITIALIZED_DB_KEYS.add(cache_key)
+        try:
+            _ino = path.stat().st_ino if path.exists() else None
+        except OSError:
+            _ino = None
+        _INITIALIZED_DB_KEYS.add((str(path.resolve()), bool(seed_default_owners), _ino))
     return path
 
 
@@ -745,16 +753,17 @@ def upsert_mf_holdings(
 
     def _run(c: sqlite3.Connection) -> None:
         nonlocal upserted
-        preserved_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
+        preserved_meta: dict[tuple[str, str], tuple[str, str, str, str]] = {}
         if replace_account_mf:
             for prev_row in c.execute(
-                "SELECT folio_number, scheme_name, region, advisory_source, advisory_notes FROM mf_holdings WHERE account_id = ?",
+                "SELECT folio_number, scheme_name, region, advisory_source, advisory_notes, tax_category FROM mf_holdings WHERE account_id = ?",
                 (account_id,),
             ).fetchall():
                 preserved_meta[(str(prev_row["folio_number"] or "").strip(), str(prev_row["scheme_name"] or "").strip().lower())] = (
                     str(prev_row["region"] or "India").strip(),
                     str(prev_row["advisory_source"] or "Self").strip(),
                     str(prev_row["advisory_notes"] or "").strip(),
+                    str(prev_row["tax_category"] or "equity_oriented").strip(),
                 )
             c.execute("DELETE FROM mf_holdings WHERE account_id = ?", (account_id,))
         for mf in mf_holdings:
@@ -765,14 +774,19 @@ def upsert_mf_holdings(
             prev_m = preserved_meta.get((str(mf.get("folio_number", "")).strip(), str(mf["scheme_name"]).strip().lower()))
             reg_val = str(mf.get("region") or (prev_m[0] if prev_m else "India")).strip()
             adv_src = str(mf.get("advisory_source") or (prev_m[1] if prev_m else "Self")).strip()
-            adv_notes = str(mf.get("advisory_notes") or (prev_m[2] if prev_m else "")).strip()
+            adv_notes = (
+                str(mf["advisory_notes"]).strip()
+                if mf.get("advisory_notes") is not None
+                else (prev_m[2] if prev_m else "")
+            )
+            tax_cat = str(mf.get("tax_category") or (prev_m[3] if prev_m else "equity_oriented")).strip()
             c.execute(
                 """
                 INSERT INTO mf_holdings (
                     account_id, folio_number, scheme_name, amfi_code, isin,
                     units, avg_nav, invested_value, as_of_date, source,
-                    region, advisory_source, advisory_notes, extra_data, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    region, advisory_source, advisory_notes, tax_category, extra_data, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id, folio_number, scheme_name) DO UPDATE SET
                     amfi_code = CASE WHEN excluded.amfi_code != '' THEN excluded.amfi_code ELSE mf_holdings.amfi_code END,
                     isin = CASE WHEN excluded.isin != '' THEN excluded.isin ELSE mf_holdings.isin END,
@@ -784,7 +798,8 @@ def upsert_mf_holdings(
                     region = CASE WHEN excluded.region != '' THEN excluded.region ELSE mf_holdings.region END,
                     advisory_source = CASE WHEN excluded.advisory_source != '' THEN excluded.advisory_source ELSE mf_holdings.advisory_source END,
                     advisory_notes = CASE WHEN excluded.advisory_notes != '' THEN excluded.advisory_notes ELSE mf_holdings.advisory_notes END,
-                    extra_data = excluded.extra_data,
+                    tax_category = CASE WHEN excluded.tax_category != '' THEN excluded.tax_category ELSE mf_holdings.tax_category END,
+                    extra_data = CASE WHEN excluded.extra_data != '{}' THEN excluded.extra_data ELSE mf_holdings.extra_data END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -801,6 +816,7 @@ def upsert_mf_holdings(
                     reg_val,
                     adv_src,
                     adv_notes,
+                    tax_cat,
                     _normalize_extra_data(mf.get("extra_data")),
                     now,
                 ),
@@ -1226,22 +1242,33 @@ def rebuild_holdings_from_transactions(
             )
     target_path = Path(db_path) if db_path else DB_PATH
     if create_backup and conn is None and target_path.exists() and target_path.resolve() == DB_PATH.resolve():
+        import os as _os
+        import tempfile as _tempfile
+
         bak3 = DATA_DIR / "portfolio.pre_rebuild.3.bak"
         bak2 = DATA_DIR / "portfolio.pre_rebuild.2.bak"
         bak1 = DATA_DIR / "portfolio.pre_rebuild.1.bak"
-        bak_tmp = DATA_DIR / "portfolio.pre_rebuild.tmp.bak"
-        src_conn = sqlite3.connect(str(target_path), timeout=15.0)
-        dst_conn = sqlite3.connect(str(bak_tmp), timeout=15.0)
+        fd, tmp_bak_name = _tempfile.mkstemp(dir=str(DATA_DIR), prefix="portfolio.pre_rebuild.", suffix=".tmp")
+        _os.close(fd)
+        bak_tmp = Path(tmp_bak_name)
         try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
-        if bak2.exists():
-            bak2.replace(bak3)
-        if bak1.exists():
-            bak1.replace(bak2)
-        bak_tmp.replace(bak1)
+            _os.chmod(bak_tmp, 0o600)
+            src_conn = sqlite3.connect(str(target_path), timeout=15.0)
+            dst_conn = sqlite3.connect(str(bak_tmp), timeout=15.0)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            if bak2.exists():
+                bak2.replace(bak3)
+            if bak1.exists():
+                bak1.replace(bak2)
+            bak_tmp.replace(bak1)
+            _os.chmod(bak1, 0o600)
+        except Exception:
+            bak_tmp.unlink(missing_ok=True)
+            raise
     return _upsert_equity_table(
         table="holdings",
         account_id=account_id,
@@ -1475,7 +1502,7 @@ def run_readonly_query(
         return []
 
     deadline = time.monotonic() + max(0.2, float(timeout_seconds))
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.set_authorizer(_readonly_sqlite_authorizer)

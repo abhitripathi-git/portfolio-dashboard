@@ -23,6 +23,7 @@ from ingestion.tax_statements import (
     parse_ais_or_26as_pdf,
     parse_bank_statement_income,
     parse_fivepaisa_tax_pnl,
+    parse_salary_tax_sheet_pdf,
 )
 from ui.components import render_kpi_grid
 from ui.formatters import format_inr
@@ -63,10 +64,16 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             key="tax_owner_select",
         )
     with c_fy:
+        today_fy_start = date.today().year if date.today().month >= 4 else date.today().year - 1
+        fy_options = [
+            f"{yr}-{str(yr + 1)[-2:]}"
+            for yr in (today_fy_start + 1, today_fy_start, today_fy_start - 1)
+        ]
+        default_fy_idx = 1 if len(fy_options) > 1 else 0
         tax_fy = st.selectbox(
             "Financial Year",
-            options=["2026-27", "2025-26"],
-            index=0,
+            options=fy_options,
+            index=default_fy_idx,
             key="tax_fy_select",
         )
 
@@ -118,21 +125,37 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         cols=4,
     )
 
-    # 2. Smart Next-Action Banner + Quarterly Advance Tax Schedule
+    # 2. Smart Next-Action Banner + Quarterly Advance Tax Schedule (FY-aware)
     st.markdown("#### Quarterly Advance Tax Schedule (Non-Salary Liability)")
     today = date.today()
-    mmdd = (today.month, today.day)
-    if mmdd <= (6, 15):
+    fy_y0 = int(str(tax_fy).split("-")[0])
+    fy_cutoffs = [
+        date(fy_y0, 6, 15),
+        date(fy_y0, 9, 15),
+        date(fy_y0, 12, 15),
+        date(fy_y0 + 1, 3, 15),
+    ]
+    is_past_fy = today > date(fy_y0 + 1, 3, 31)
+    is_future_fy = today < date(fy_y0, 4, 1)
+    if is_past_fy:
+        next_q = calc["quarters"][3]
+    elif is_future_fy:
         next_q = calc["quarters"][0]
-    elif mmdd <= (9, 15):
+    elif today <= fy_cutoffs[0]:
+        next_q = calc["quarters"][0]
+    elif today <= fy_cutoffs[1]:
         next_q = calc["quarters"][1]
-    elif mmdd <= (12, 15):
+    elif today <= fy_cutoffs[2]:
         next_q = calc["quarters"][2]
     else:
         next_q = calc["quarters"][3]
 
     if calc["refund_due"] > 0:
         st.success(f"All taxes covered for FY {tax_fy} — excess credit / refund: **{format_inr(calc['refund_due'])}**.")
+    elif is_past_fy and calc["net_tax_payable"] > 0:
+        st.warning(
+            f"**FY {tax_fy} ended** — remaining self-assessment balance: **{format_inr(calc['net_tax_payable'])}**."
+        )
     elif next_q["net_due_now"] > 0:
         st.info(
             f"**Next Due: {next_q['quarter']} ({next_q['due_date']}, {next_q['cumulative_pct']}% cumulative)** → "
@@ -142,6 +165,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         st.success(
             f"**{next_q['quarter']} ({next_q['due_date']}) is already covered** (Paid {format_inr(calc['advance_tax_paid'])}). "
             f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(calc['net_tax_payable'])}**."
+        )
+    if calc.get("sec_234c_est", 0) > 0 or calc.get("sec_234b_monthly_est", 0) > 0:
+        st.caption(
+            f"Estimated interest (ex-CG/dividend timing proviso): "
+            f"**Sec 234C** ≈ {format_inr(calc['sec_234c_est'])} · "
+            f"**Sec 234B** ≈ {format_inr(calc['sec_234b_monthly_est'])}/mo."
         )
 
     q_df = pd.DataFrame(calc["quarters"]).copy()
@@ -175,7 +204,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 type=["xlsx", "xls", "csv"],
                 key=f"tax_5p_up_{tax_owner}_{tax_fy}",
             )
-            if fp_file is not None and st.button("Apply 5paisa Tax P&L", key=f"tax_5p_btn_{tax_owner}_{tax_fy}", width="stretch"):
+            if fp_file is not None and st.button("Apply 5paisa Tax P&L", icon=":material/upload:", key=f"tax_5p_btn_{tax_owner}_{tax_fy}", width="stretch"):
                 parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name)
                 det_fy = parsed.get("detected_fy") or ""
                 if det_fy and det_fy != tax_fy:
@@ -184,6 +213,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
                 profile["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
                 profile["mf_ltcg"] = round(float(parsed.get("mf_ltcg") or 0.0), 2)
+                profile["ltcg_112_other"] = round(float(non_5p.get("ltcg_112_other") or 0.0), 2)
+                profile["other_cg_slab"] = round(float(non_5p.get("other_cg_slab") or 0.0), 2)
                 profile["fno_pnl"] = parsed["fno_pnl"]
                 profile["commodity_pnl"] = parsed["commodity_pnl"]
                 profile["intraday_pnl"] = parsed["intraday_pnl"]
@@ -212,7 +243,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             )
             if ais_file is not None:
                 ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
-                if st.button("Scan & Preview AIS / 26AS", key=f"tax_ais_scan_{tax_owner}_{tax_fy}", width="stretch"):
+                if st.button("Scan & Preview AIS / 26AS", icon=":material/preview:", key=f"tax_ais_scan_{tax_owner}_{tax_fy}", width="stretch"):
                     try:
                         ais = parse_ais_or_26as_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
                         st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
@@ -240,7 +271,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 if scan["matched_rows"]:
                     with st.expander("Preview Matched Rows", expanded=False):
                         st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
-                if st.button("Apply Scanned Div & Int (keeps EPF intact)", key=f"tax_bk_btn_{tax_owner}_{tax_fy}", width="stretch"):
+                if st.button(
+                    "Apply Bank Statement",
+                    icon=":material/upload:",
+                    help="Saves scanned Dividend & Bank Interest while preserving EPF taxable interest.",
+                    key=f"tax_bk_btn_{tax_owner}_{tax_fy}",
+                    width="stretch",
+                ):
                     if scan["dividend_total"] > 0.0:
                         merge_dividend_income(profile, scan["dividend_total"], source="bank")
                     if scan["interest_total"] > 0.0:
@@ -253,6 +290,113 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 st.caption(f"Last: `{profile['last_bank_file']}`")
             else:
                 st.caption(f"Auto-filters dividends & interest to FY {tax_fy}.")
+
+    # 3B. Employer Income Tax Computation Sheet Sanity Check (e.g., Tesco monthly PDF)
+    with st.expander("Employer Salary Tax Sheet — Sanity Check & Safe Sync (PDF)", expanded=False):
+        st.caption(
+            "Cumulative by design: every monthly sheet is full-year annualized. "
+            "Upload any month (e.g., Nov → Feb → Mar) to compare Current DB vs. Payroll PDF before syncing."
+        )
+        sal_col1, sal_col2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+        with sal_col1:
+            sal_file = st.file_uploader(
+                "Upload Employer Tax Computation Sheet (.pdf)",
+                type=["pdf"],
+                key=f"tax_sal_sheet_up_{tax_owner}_{tax_fy}",
+            )
+        with sal_col2:
+            scan_sal_clicked = st.button(
+                "Scan Salary Sheet",
+                icon=":material/fact_check:",
+                key=f"tax_sal_scan_btn_{tax_owner}_{tax_fy}",
+                disabled=sal_file is None,
+                width="stretch",
+            )
+        if scan_sal_clicked and sal_file is not None:
+            try:
+                sal_parsed = parse_salary_tax_sheet_pdf(sal_file.getvalue())
+                st.session_state[f"_sal_preview_{tax_owner}_{tax_fy}"] = sal_parsed
+            except Exception as exc:
+                st.error(f"Could not parse employer tax sheet: {exc}")
+
+        if profile.get("last_salary_sheet_date"):
+            st.caption(
+                f"Last synced salary sheet: `{profile['last_salary_sheet_date']}`"
+                + (
+                    f" · Payroll YTD TDS: {format_inr(float(profile.get('last_salary_sheet_tds') or 0.0))}"
+                    if float(profile.get("last_salary_sheet_tds") or 0.0) > 0
+                    else ""
+                )
+            )
+
+        sal_prev = st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}")
+        if isinstance(sal_prev, dict):
+            det_fy = sal_prev.get("detected_fy") or ""
+            if det_fy and det_fy != tax_fy:
+                st.warning(f"Sheet appears to be for FY `{det_fy}`, while `{tax_fy}` is selected — verify before applying.")
+            cur_gs = float(profile.get("gross_salary") or 0.0)
+            pdf_gs = float(sal_prev.get("gross_salary") or 0.0)
+            gs_diff = pdf_gs - cur_gs
+            gs_pct = (abs(gs_diff) / cur_gs * 100.0) if cur_gs > 0 else (100.0 if pdf_gs > 0 else 0.0)
+            if gs_pct < 5.0:
+                st.success(f"Sanity check passed — Gross Salary within **{gs_pct:.2f}%** ({format_inr(gs_diff, signed=True)} delta).")
+            else:
+                st.warning(
+                    f"Large delta detected (**{gs_pct:.1f}%**, {format_inr(gs_diff, signed=True)}) — "
+                    "possible new ESOP vest, bonus, or salary revision. Review carefully before applying."
+                )
+
+            diff_rows = [
+                {
+                    "Field": "Gross Annual Salary",
+                    "Current DB": format_inr(cur_gs),
+                    "Payroll PDF": format_inr(pdf_gs),
+                    "Delta": format_inr(gs_diff, signed=True),
+                },
+                {
+                    "Field": "Standard Deduction",
+                    "Current DB": format_inr(float(profile.get("standard_deduction") or 0.0)),
+                    "Payroll PDF": format_inr(float(sal_prev.get("standard_deduction") or 0.0)),
+                    "Delta": format_inr(float(sal_prev.get("standard_deduction") or 0.0) - float(profile.get("standard_deduction") or 0.0), signed=True),
+                },
+                {
+                    "Field": "Employer NPS (80CCD(2))",
+                    "Current DB": format_inr(float(profile.get("employer_nps") or 0.0)),
+                    "Payroll PDF": format_inr(float(sal_prev.get("employer_nps") or 0.0)),
+                    "Delta": format_inr(float(sal_prev.get("employer_nps") or 0.0) - float(profile.get("employer_nps") or 0.0), signed=True),
+                },
+                {
+                    "Field": "Standalone Salary Tax (FY proj.)",
+                    "Current DB": format_inr(float(calc["salary_tax_standalone"])),
+                    "Payroll PDF": format_inr(float(sal_prev.get("total_tax_projected") or 0.0)),
+                    "Delta": format_inr(float(sal_prev.get("total_tax_projected") or 0.0) - float(calc["salary_tax_standalone"]), signed=True),
+                },
+            ]
+            st.dataframe(diff_rows, width="stretch", hide_index=True)
+            st.caption(
+                f"Payroll YTD TDS: **{format_inr(float(sal_prev.get('tds_ytd_total') or 0.0))}** "
+                f"(Regular {format_inr(float(sal_prev.get('tds_deducted_till_date') or 0.0))} + "
+                f"ESOP {format_inr(float(sal_prev.get('esop_tax_deduction') or 0.0))}) · "
+                f"Remaining: {format_inr(float(sal_prev.get('net_tax_remaining') or 0.0))}"
+            )
+            sa1, sa2 = st.columns([1.2, 1.0], vertical_alignment="center")
+            with sa1:
+                if st.button("Apply Payroll Salary Numbers", type="primary", icon=":material/check_circle:", key=f"tax_sal_apply_{tax_owner}_{tax_fy}", width="stretch"):
+                    profile["gross_salary"] = pdf_gs
+                    if float(sal_prev.get("standard_deduction") or 0.0) > 0:
+                        profile["standard_deduction"] = float(sal_prev["standard_deduction"])
+                    if float(sal_prev.get("employer_nps") or 0.0) >= 0:
+                        profile["employer_nps"] = float(sal_prev["employer_nps"])
+                    profile["last_salary_sheet_date"] = sal_prev.get("sheet_date") or date.today().isoformat()
+                    profile["last_salary_sheet_tds"] = float(sal_prev.get("tds_ytd_total") or 0.0)
+                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                    st.session_state.pop(f"_sal_preview_{tax_owner}_{tax_fy}", None)
+                    st.success(f"Synced salary figures from {profile['last_salary_sheet_date']} sheet.")
+                    st.rerun()
+            with sa2:
+                if st.button("Dismiss Preview", icon=":material/close:", key=f"tax_sal_dismiss_{tax_owner}_{tax_fy}", width="stretch"):
+                    st.session_state.pop(f"_sal_preview_{tax_owner}_{tax_fy}", None)
+                    st.rerun()
 
     # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
     ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
@@ -280,7 +424,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 f"Safe-merge: priority is **AIS > 5paisa / 26AS > Bank**{src_note}; "
                 "non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`."
             )
-            if st.button("Confirm & Safe-Apply PDF", type="primary", key=f"tax_ais_btn_{tax_owner}_{tax_fy}"):
+            if st.button("Confirm & Safe-Apply PDF", type="primary", icon=":material/check_circle:", key=f"tax_ais_btn_{tax_owner}_{tax_fy}", width="stretch"):
                 pdf_src = "26as" if "26as" in str(ais_prev.get("doc_type") or "").lower() else "ais"
                 if float(ais_prev.get("dividend_income") or 0.0) > 0.0:
                     merge_dividend_income(profile, float(ais_prev["dividend_income"]), source=pdf_src)
@@ -288,8 +432,9 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     val = float(ais_prev.get(key) or 0.0)
                     if val > float(profile.get(key) or 0.0):
                         profile[key] = val
+                prev_adv_paid = float(profile.get("advance_tax_paid") or 0.0)
                 ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
-                if ais_adv > float(profile.get("advance_tax_paid") or 0.0):
+                if ais_adv > prev_adv_paid:
                     profile["advance_tax_paid"] = ais_adv
                 existing_ch = list(profile.get("advance_tax_challans") or [])
                 has_lump_prior = any("PRIOR" in str(c.get("ref") or "").upper() for c in existing_ch)
@@ -304,7 +449,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                             seen_ch.add(sig)
                 if existing_ch:
                     profile["advance_tax_challans"] = existing_ch
-                    profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in existing_ch)
+                    ch_sum = sum(float(c.get("amount") or 0.0) for c in existing_ch)
+                    profile["advance_tax_paid"] = max(prev_adv_paid, ch_sum)
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                 st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
                 st.success(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} values to DB.")
@@ -353,7 +499,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         ]
         dc1, dc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
         del_choice = dc1.selectbox("Remove an invoice", options=inv_labels, key=f"meru_del_{tax_owner}_{tax_fy}")
-        if dc2.button("Delete Selected Invoice", key=f"meru_del_btn_{tax_owner}_{tax_fy}"):
+        if dc2.button("Delete Invoice", icon=":material/delete:", key=f"meru_del_btn_{tax_owner}_{tax_fy}", width="stretch"):
             invoices.pop(inv_labels.index(del_choice))
             profile["meru_invoices"] = invoices
             upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
@@ -361,12 +507,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     with st.expander("Add Actual Meru Capital Invoice (overrides tentative estimate automatically)", expanded=False):
         ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4], vertical_alignment="bottom")
-        inv_date = ic1.text_input("Invoice Date", value="2026-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
-        inv_period = ic2.text_input("Period", value="Oct-Dec 2026", key=f"inv_pd_{tax_owner}_{tax_fy}")
+        inv_date = ic1.text_input("Invoice Date", value=f"{fy_y0}-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
+        inv_period = ic2.text_input("Period", value=f"Oct-Dec {fy_y0}", key=f"inv_pd_{tax_owner}_{tax_fy}")
         inv_profit = ic3.number_input("Profit Covered (₹)", min_value=0.0, value=0.0, step=10000.0, help="Leave 0 to infer automatically from fee %.", key=f"inv_pf_{tax_owner}_{tax_fy}")
         inv_fee = ic4.number_input("Invoice Fee Paid (₹)", min_value=0.0, value=0.0, step=5000.0, key=f"inv_fe_{tax_owner}_{tax_fy}")
         inv_notes = ic5.text_input("Notes / Ref", value="", key=f"inv_nt_{tax_owner}_{tax_fy}")
-        if st.button("Add Meru Invoice", key=f"inv_add_{tax_owner}_{tax_fy}") and inv_fee > 0:
+        if st.button("Add Meru Invoice", type="primary", icon=":material/add:", key=f"inv_add_{tax_owner}_{tax_fy}", disabled=inv_fee <= 0, width="stretch") and inv_fee > 0:
             inv_sig = (inv_date.strip(), inv_period.strip(), round(float(inv_fee)))
             if any((str(x.get("date", "")), str(x.get("period", "")), round(float(x.get("fee_amount") or 0.0))) == inv_sig for x in invoices):
                 st.warning("This Meru invoice is already logged.")
@@ -412,7 +558,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         ]
         cc1, cc2 = st.columns([3.5, 1.5], vertical_alignment="bottom")
         del_ch = cc1.selectbox("Remove a challan", options=ch_labels, key=f"ch_del_{tax_owner}_{tax_fy}")
-        if cc2.button("Delete Selected Challan", key=f"ch_del_btn_{tax_owner}_{tax_fy}"):
+        if cc2.button("Delete Challan", icon=":material/delete:", key=f"ch_del_btn_{tax_owner}_{tax_fy}", width="stretch"):
             challans.pop(ch_labels.index(del_ch))
             profile["advance_tax_challans"] = challans
             profile["advance_tax_paid"] = sum(float(c.get("amount") or 0.0) for c in challans)
@@ -423,12 +569,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     with st.expander("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)", expanded=False):
         ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3], vertical_alignment="bottom")
-        ch_date = ac1.text_input("Date", value="2026-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
+        ch_date = ac1.text_input("Date", value=f"{fy_y0}-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
         ch_ref = ac2.text_input("Bank Ref / CIN", value="", key=f"ch_rf_{tax_owner}_{tax_fy}")
         ch_type = ac3.text_input("Type", value="Advance Tax(100)", key=f"ch_tp_{tax_owner}_{tax_fy}")
         ch_amt = ac4.number_input("Amount (₹)", min_value=0.0, value=0.0, step=10000.0, key=f"ch_am_{tax_owner}_{tax_fy}")
         ch_notes = ac5.text_input("Notes", value="", key=f"ch_nt_{tax_owner}_{tax_fy}")
-        if st.button("Add Challan", key=f"ch_add_{tax_owner}_{tax_fy}") and ch_amt > 0:
+        if st.button("Add Challan", type="primary", icon=":material/add:", key=f"ch_add_{tax_owner}_{tax_fy}", disabled=ch_amt <= 0, width="stretch") and ch_amt > 0:
             ch_sig = (ch_date.strip(), ch_ref.strip(), round(float(ch_amt)))
             if any((str(x.get("date", "")), str(x.get("ref", "")), round(float(x.get("amount") or 0.0))) == ch_sig for x in challans):
                 st.warning("This challan is already logged.")
@@ -510,7 +656,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 meru_fee_pct = st.number_input("Meru Fee %", min_value=0.0, max_value=100.0, value=float(profile["meru_fee_pct"]), step=1.0)
                 meru_include_gst = st.checkbox("Add 18% GST on top of Meru fee (off = 30% is GST-inclusive)", value=bool(profile["meru_include_gst"]))
 
-        submitted = st.form_submit_button("Save Tax Profile & Recalculate", type="primary")
+        submitted = st.form_submit_button("Save Tax Profile & Recalculate", type="primary", icon=":material/save:", width="stretch")
         if submitted:
             div_changed = abs(float(dividend_income) - float(profile.get("dividend_income") or 0.0)) > 0.01
             profile.update(
@@ -563,9 +709,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             {"Component": "Taxable Salary (after Std Ded & NPS)", "Amount (₹)": calc["taxable_salary"]},
             {"Component": "Net F&O & Commodity (after Charges & Meru)", "Amount (₹)": calc["taxable_fno_comm"]},
             {"Component": "Intraday Speculative", "Amount (₹)": calc["taxable_intraday"]},
-            {"Component": "Dividend + Bank/FD Interest (post loss set-off)", "Amount (₹)": calc["taxable_div"] + calc["taxable_bank_other"]},
+            {"Component": "Dividend + Bank/FD/EPF Interest (post loss set-off)", "Amount (₹)": calc["taxable_div"] + calc["taxable_bank_other"]},
+            {"Component": "Other / Debt MF Slab CG (Sec 50AA)", "Amount (₹)": calc.get("taxable_other_cg_slab", 0.0)},
             {"Component": "Net STCG (20%)", "Amount (₹)": calc["net_stcg"]},
-            {"Component": "Net LTCG (12.5% above ₹1.25L)", "Amount (₹)": calc["net_ltcg"]},
+            {"Component": "Net LTCG Sec 112 (Foreign/Unlisted @ 12.5%)", "Amount (₹)": calc["net_ltcg_other"]},
+            {"Component": "Net LTCG Sec 112A (12.5% above ₹1.25L)", "Amount (₹)": calc["net_ltcg"]},
             {"Component": "Basic Tax (Slab + STCG + LTCG)", "Amount (₹)": calc["total_basic_tax"]},
             {"Component": f"Surcharge ({calc['uncapped_surcharge_pct']:.0f}% slab / {calc['cg_div_surcharge_pct']:.0f}% CG & Div cap)", "Amount (₹)": calc["surcharge"]},
             {"Component": "Health & Education Cess (4%)", "Amount (₹)": calc["cess"]},
@@ -590,7 +738,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             "SGB lots are flagged separately as RBI maturity redemption gains are tax-exempt for individuals."
         )
         harvest_plan: dict[str, Any] | None = None
-        if st.button("Scan Open FIFO Lots Using Live Prices", key=f"scan_harvest_{tax_owner}_{tax_fy}"):
+        if st.button("Scan Open FIFO Lots Using Live Prices", icon=":material/search:", key=f"scan_harvest_{tax_owner}_{tax_fy}", width="stretch"):
             from ui.data_service import get_enriched_snapshot
 
             snap = get_enriched_snapshot(owner=tax_owner, account_id=None, db_path=db_path)
@@ -612,12 +760,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             harvest_plan = st.session_state.get(f"_harvest_plan_{tax_owner}_{tax_fy}")
 
         if harvest_plan:
-            h1, h2, h3 = st.columns(3)
-            h1.metric("Remaining ₹1.25L LTCG Exemption", format_inr(harvest_plan["remaining_ltcg_exemption"]))
-            h2.metric("Harvestable LTCG (Open Lots)", format_inr(harvest_plan["total_harvestable_ltcg"]))
-            h3.metric(
-                "Unrealized Losses (STCL / LTCL)",
-                format_inr(harvest_plan["total_unrealized_stcl"] + harvest_plan["total_unrealized_ltcl"]),
+            render_kpi_grid(
+                [
+                    {"label": "Remaining ₹1.25L Exemption", "value": format_inr(harvest_plan["remaining_ltcg_exemption"]), "tone": "pos" if harvest_plan["remaining_ltcg_exemption"] > 0 else "neu"},
+                    {"label": "Harvestable LTCG (Open)", "value": format_inr(harvest_plan["total_harvestable_ltcg"]), "tone": "neu"},
+                    {"label": "Unrealized Losses (STCL/LTCL)", "value": format_inr(harvest_plan["total_unrealized_stcl"] + harvest_plan["total_unrealized_ltcl"]), "tone": "warn" if (harvest_plan["total_unrealized_stcl"] + harvest_plan["total_unrealized_ltcl"]) > 0 else "neu"},
+                ],
+                cols=3,
             )
             if harvest_plan["recommended_ltcg_harvest"]:
                 st.markdown("**LTCG Tax-Free Harvesting Candidates**")
@@ -637,10 +786,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             non_5p_cg=non_5p,
             harvest_plan=harvest_plan,
         )
+        st.divider()
         d1, d2 = st.columns(2)
         with d1:
             st.download_button(
                 "Download Full Tax Pack (JSON)",
+                icon=":material/download:",
                 data=json.dumps(tax_pack, indent=2, default=str).encode("utf-8"),
                 file_name=f"tax_pack_{tax_owner.lower()}_{tax_fy}.json",
                 mime="application/json",
@@ -651,6 +802,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             s112a_csv = pd.DataFrame(tax_pack["schedule_112a"]).to_csv(index=False).encode("utf-8")
             st.download_button(
                 "Download Schedule 112A Summary (CSV)",
+                icon=":material/download:",
                 data=s112a_csv,
                 file_name=f"schedule_112a_{tax_owner.lower()}_{tax_fy}.csv",
                 mime="text/csv",

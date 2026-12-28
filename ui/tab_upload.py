@@ -616,8 +616,8 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
             key="smart_auto_uploader",
         )
 
-        # Row 3: Balanced options + action buttons on one horizontal baseline
-        c_eq, c_mf, c_prev, c_imp = st.columns([1.15, 1.15, 0.95, 1.2], vertical_alignment="center")
+        # Row 3: Balanced options + equal-width action buttons on one horizontal baseline
+        c_eq, c_mf, c_prev, c_imp = st.columns([1.1, 1.1, 1.1, 1.1], vertical_alignment="center")
         with c_eq:
             replace_holdings = st.checkbox(
                 "Replace equity holdings",
@@ -635,15 +635,17 @@ def _render_smart_upload_section(selection: SidebarSelection) -> None:
         has_files = bool(up_files)
         with c_prev:
             prev_clicked = st.button(
-                "Analyze / Preview",
+                "Preview Batch",
+                icon=":material/preview:",
                 width="stretch",
                 key="smart_preview_btn",
                 disabled=not has_files,
             )
         with c_imp:
             imp_clicked = st.button(
-                "Import Recognized Files",
+                "Import Batch",
                 type="primary",
+                icon=":material/upload:",
                 width="stretch",
                 key="smart_import_btn",
                 disabled=not has_files,

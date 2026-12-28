@@ -172,3 +172,115 @@ def test_fivepaisa_tax_pnl_detected_fy_and_pretax_label() -> None:
     assert parsed["ltcg_equity"] == 250_000.0
     assert parsed["fno_pnl"] == 800_000.0
     assert parsed["fno_comm_charges"] == 50_000.0
+
+
+def test_basic_exemption_shift_87a_marginal_relief_and_loss_setoff() -> None:
+    # 1. Resident individual with ₹0 slab income + ₹10L STCG gets ₹4L basic exemption shifted
+    p1 = default_tax_profile("Spouse", "2026-27")
+    p1["stcg_equity"] = 1_000_000.0
+    r1 = compute_tax_summary(p1)
+    assert r1["basic_exemp_shifted_to_cg"] == 400_000.0
+    assert r1["basic_stcg_tax"] == 120_000.0  # (10L - 4L) * 20%
+
+    # 2. Marginal relief at ₹50L with ₹12L slab income (Sec 87A zeroes slab tax!)
+    p2 = default_tax_profile("Test", "2026-27")
+    p2["gross_salary"] = 1_275_000.0  # taxable salary = ₹12L -> slab tax ₹0 after 87A
+    p2["stcg_equity"] = 3_850_000.0   # total = ₹50.5L -> excess over ₹50L = ₹50k
+    r2 = compute_tax_summary(p2)
+    # At ₹50L (excess ₹50k removed from slab first -> ₹11.5L slab [₹0 after 87A] + ₹38.5L STCG [₹7.70L]):
+    # max total tax = ₹7.70L + ₹0.50L = ₹8.20L -> surcharge capped at ₹50,000 (vs raw ₹77,000)!
+    assert abs(r2["surcharge"] - 50_000.0) < 1.0
+
+    # 3. Negative ltcg_112_other offsets net_ltcg (Sec 70(3))
+    p3 = default_tax_profile("Test", "2026-27")
+    p3["ltcg_equity"] = 500_000.0
+    p3["ltcg_112_other"] = -200_000.0
+    r3 = compute_tax_summary(p3)
+    assert r3["net_ltcg"] == 300_000.0
+    assert r3["net_ltcg_other"] == 0.0
+
+    # 4. STCL offsets positive other_cg_slab (Sec 50AA) before carry-forward
+    p4 = default_tax_profile("Test", "2026-27")
+    p4["stcg_equity"] = -100_000.0
+    p4["other_cg_slab"] = 150_000.0
+    r4 = compute_tax_summary(p4)
+    assert r4["taxable_other_cg_slab"] == 50_000.0
+    assert r4["cf_out"]["stcl"] == 0.0
+
+
+def test_sec_234c_234b_interest_estimate() -> None:
+    p = default_tax_profile("Abhishek", "2026-27")
+    p["fno_pnl"] = 5_000_000.0
+    p["advance_tax_challans"] = [
+        {"date": "2026-12-15", "ref": "C1", "type": "Advance Tax(100)", "amount": 100_000.0, "notes": ""}
+    ]
+    res = compute_tax_summary(p)
+    assert res["sec_234c_est"] > 0.0
+    assert res["sec_234b_monthly_est"] > 0.0
+
+
+def test_parse_salary_tax_sheet_pdf_no_pii(monkeypatch) -> None:
+    import pdfplumber
+    from ingestion.tax_statements import parse_salary_tax_sheet_pdf
+
+    sample_text = (
+        "Income Tax Computation Sheet 30-Nov-2026\n"
+        "Employee No. 22916547 Name Test User\n"
+        "PAN ABCDE1234F\n"
+        "Tax Regime New\n"
+        "ANNUAL NPS 99558\n"
+        "ESOP 1762819\n"
+        "GROSS INCOME 18838910\n"
+        "STANDARD DEDUCTION 75000\n"
+        "TAXABLE SALARY 18763910\n"
+        "SEC80CCD_2 99558\n"
+        "TAXABLE INCOME 18664352\n"
+        "TOTAL TAX 6194450\n"
+        "TAX DEDUCTED TILL DATE 3772816\n"
+        "ESOP TAX DEDUCTION 632499\n"
+        "NET TAX PAYABLE 1789135\n"
+        "CURRENT MONTH TAX 357827\n"
+    )
+
+    class FakePage:
+        def extract_text(self):
+            return sample_text
+
+    class FakePDF:
+        pages = [FakePage()]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(pdfplumber, "open", lambda *a, **kw: FakePDF())
+    parsed = parse_salary_tax_sheet_pdf(b"%PDF-fake")
+    assert parsed["sheet_date"] == "2026-11-30"
+    assert parsed["detected_fy"] == "2026-27"
+    assert parsed["gross_salary"] == 18_838_910.0
+    assert parsed["standard_deduction"] == 75_000.0
+    assert parsed["employer_nps"] == 99_558.0
+    assert parsed["total_tax_projected"] == 6_194_450.0
+    assert parsed["tds_ytd_total"] == 4_405_315.0
+    assert "ABCDE1234F" not in str(parsed)
+    assert "22916547" not in str(parsed)
+
+
+def test_mf_nav_cache_key_alignment_and_crypto_perms(tmp_path) -> None:
+    import os
+    from core.market_data import _mf_nav_key, get_cached_prices_only, _CACHE
+    from core.backup_crypto import encrypt_file, decrypt_file
+
+    key = _mf_nav_key("153738", "Capitalmind Flexi Cap Fund")
+    assert key == ("mf_nav", "153738")
+    _CACHE.set(key, {"nav": 10.71, "last_updated": "24-12-2026"})
+    _, mf_out, _, _ = get_cached_prices_only([], [("153738", "Any Variant Name")])
+    assert mf_out[("153738", "Any Variant Name")]["nav"] == 10.71
+
+    src = tmp_path / "plain.db"
+    enc = tmp_path / "plain.db.enc"
+    dec = tmp_path / "dec.db"
+    src.write_bytes(b"SQLite test payload")
+    encrypt_file(src, enc, "test-passphrase")
+    decrypt_file(enc, dec, "test-passphrase")
+    assert (os.stat(enc).st_mode & 0o777) == 0o600
+    assert (os.stat(dec).st_mode & 0o777) == 0o600
+    assert dec.read_bytes() == b"SQLite test payload"

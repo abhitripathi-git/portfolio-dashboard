@@ -105,6 +105,7 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
 
     stcg_eq = 0.0
     ltcg_eq = 0.0
+    mf_stcg_val = 0.0
     fno_pnl = 0.0
     commodity_pnl = 0.0
     intraday_pnl = 0.0
@@ -216,7 +217,7 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
                 fno_pnl += tot_pnl
                 fno_comm_charges += abs(tot_chg)
             elif any(k in sl for k in ("mutual", "mf")):
-                stcg_eq += tot_pnl
+                mf_stcg_val += tot_pnl
             else:
                 stcg_eq += tot_pnl
             notes.append(f"Parsed tabular P&L from '{sname}'")
@@ -224,7 +225,7 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
     return {
         "stcg_equity": round(stcg_eq, 2),
         "ltcg_equity": round(ltcg_eq, 2),
-        "mf_stcg": 0.0,
+        "mf_stcg": round(mf_stcg_val, 2),
         "mf_ltcg": 0.0,
         "fno_pnl": round(fno_pnl, 2),
         "commodity_pnl": round(commodity_pnl, 2),
@@ -381,7 +382,7 @@ def parse_ais_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") ->
                     continue
 
                 if section == "b1":
-                    if "dividend received" in low or "units of mutual funds" in low or "tds-194k" in low:
+                    if "dividend received" in low or "units of mutual funds" in low or "tds-194k" in low or ("dividend" in low and ("tds-393" in low or "tds-194" in low)):
                         b1_kind = "dividend"
                         b1_is_epf = False
                         continue
@@ -526,7 +527,7 @@ def parse_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -
                             if cur_sec_code.startswith(("192", "392")):
                                 sal_ytd += amt
                                 sal_tds_ytd += tax_ded
-                            elif cur_sec_code in ("194", "194K"):
+                            elif cur_sec_code in ("194", "194K") or (cur_sec_code.startswith("393") and ("dividend" in low or "mutual fund" in low or "idcw" in low)):
                                 div_total += amt
                                 div_tds += tax_ded
                             elif cur_sec_code.startswith(("194A", "393")):
@@ -593,3 +594,89 @@ def parse_ais_or_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026
     if "form 26as" in first_text or "annual tax statement" in first_text or "traces" in first_text:
         return parse_26as_pdf(file_bytes, password=password, fy=fy)
     return parse_ais_pdf(file_bytes, password=password, fy=fy)
+
+
+def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[str, Any]:
+    """Parse an employer Income Tax Computation Sheet PDF (e.g., Tesco Bengaluru monthly projection).
+
+    Intentionally excludes PII (PAN, Employee No., Name) from the returned dictionary.
+    """
+    import pdfplumber
+
+    full_text_parts: list[str] = []
+    with pdfplumber.open(io.BytesIO(file_bytes), password=password or None) as pdf:
+        for page in pdf.pages:
+            txt = page.extract_text() or ""
+            if txt:
+                full_text_parts.append(txt)
+    full_text = "\n".join(full_text_parts)
+    if not full_text.strip():
+        raise ValueError("No readable text found in PDF.")
+
+    # Detect sheet date (e.g., "Income Tax Computation Sheet 30-Nov-2026")
+    sheet_date_iso = ""
+    detected_fy = ""
+    dm = re.search(r"(\d{1,2}[\-\s][A-Za-z]{3,9}[\-\s]\d{4})", full_text)
+    if dm:
+        parsed_dt = pd.to_datetime(dm.group(1), errors="coerce")
+        if pd.notna(parsed_dt):
+            d = parsed_dt.date()
+            sheet_date_iso = d.isoformat()
+            start_yr = d.year if d.month >= 4 else d.year - 1
+            detected_fy = f"{start_yr}-{str(start_yr + 1)[-2:]}"
+
+    def _extract_last_amount(patterns: tuple[str, ...]) -> float | None:
+        for line in full_text.splitlines():
+            clean = line.strip()
+            low = clean.lower()
+            for pat in patterns:
+                if re.search(pat, low):
+                    nums = re.findall(r"-?\d[\d,]*(?:\.\d+)?", clean)
+                    # Ignore colons like "0:0:0"
+                    if "0:0:0" in clean and not nums:
+                        return 0.0
+                    # Strip pattern label digits (e.g., "80CCD_2", "US 80", "SEC. 16", "DEDUCTION 10", "PERQUISITE 1")
+                    tail = re.sub(pat, "", low, count=1)
+                    tail = tail.replace(":", " ")
+                    t_nums = re.findall(r"-?\d[\d,]*(?:\.\d+)?", tail)
+                    if t_nums:
+                        return round(_to_float(t_nums[-1]), 2)
+        return None
+
+    regime_m = re.search(r"tax\s*regime\s*[:\-]?\s*(new|old)", full_text, flags=re.IGNORECASE)
+    regime = regime_m.group(1).title() if regime_m else ""
+
+    gross_salary = _extract_last_amount((r"\bgross\s+income\b", r"\bgross\s+salary\b"))
+    std_ded = _extract_last_amount((r"\bstandard\s+deduction\b",))
+    nps_80ccd2 = _extract_last_amount((r"\bsec\s*80\s*ccd[_\s\(\)]*2\b", r"\bannual\s+nps\b"))
+    esop_val = _extract_last_amount((r"^\s*esop\b(?!\s+tax)",))
+    taxable_salary = _extract_last_amount((r"\btaxable\s+salary\b", r"\bsalary\s+after\s+sec\.?\s*16\b"))
+    taxable_income = _extract_last_amount((r"\btaxable\s+income\b",))
+    total_tax = _extract_last_amount((r"^\s*total\s+tax\b",))
+    tds_till_date = _extract_last_amount((r"\btax\s+deducted\s+till\s+date\b",))
+    esop_tax = _extract_last_amount((r"\besop\s+tax\s+deduction\b",))
+    net_tax_rem = _extract_last_amount((r"^\s*net\s+tax\s+payable\b",))
+    cur_month_tax = _extract_last_amount((r"\bcurrent\s+month\s+tax\b",))
+
+    if gross_salary is None and taxable_income is None:
+        raise ValueError("Could not locate 'GROSS INCOME' or 'TAXABLE INCOME' in this PDF.")
+
+    tds_ytd_total = round((tds_till_date or 0.0) + (esop_tax or 0.0), 2)
+    return {
+        "doc_type": "Employer Tax Sheet",
+        "sheet_date": sheet_date_iso,
+        "detected_fy": detected_fy,
+        "regime": regime,
+        "gross_salary": gross_salary or 0.0,
+        "standard_deduction": std_ded if std_ded is not None else 75_000.0,
+        "employer_nps": nps_80ccd2 or 0.0,
+        "esop_value": esop_val or 0.0,
+        "taxable_salary": taxable_salary or 0.0,
+        "taxable_income": taxable_income or 0.0,
+        "total_tax_projected": total_tax or 0.0,
+        "tds_deducted_till_date": tds_till_date or 0.0,
+        "esop_tax_deduction": esop_tax or 0.0,
+        "tds_ytd_total": tds_ytd_total,
+        "net_tax_remaining": net_tax_rem or 0.0,
+        "current_month_tax": cur_month_tax or 0.0,
+    }

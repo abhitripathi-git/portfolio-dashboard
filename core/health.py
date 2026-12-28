@@ -48,10 +48,17 @@ def _find_latest_backup_mtime(backup_dir: Path | None = None) -> tuple[Path | No
             if p.exists():
                 candidates.append(p)
 
-    if not candidates:
+    valid_stats: list[tuple[Path, float]] = []
+    for p in candidates:
+        try:
+            st_res = p.stat()
+            if st_res.st_size > 0:
+                valid_stats.append((p, st_res.st_mtime))
+        except OSError:
+            continue
+    if not valid_stats:
         return None, None
-    newest = max(candidates, key=lambda p: p.stat().st_mtime)
-    return newest, newest.stat().st_mtime
+    return max(valid_stats, key=lambda item: item[1])
 
 
 def run_data_health_checks(
@@ -66,13 +73,14 @@ def run_data_health_checks(
     # 1. SQLite integrity
     try:
         with get_connection(target_db) as conn:
-            res = conn.execute("PRAGMA integrity_check").fetchone()
-            ok = bool(res and str(res[0]).lower() == "ok")
+            res_rows = conn.execute("PRAGMA integrity_check").fetchall()
+            msgs = [str(r[0]) for r in res_rows if r and r[0] is not None]
+            ok = len(msgs) == 1 and msgs[0].lower() == "ok"
         checks.append(
             _check_item(
                 "SQLite Integrity",
                 "ok" if ok else "error",
-                "Database integrity check passed." if ok else f"Integrity check reported: {res[0] if res else 'unknown'}",
+                "Database integrity check passed." if ok else f"Integrity check reported: {'; '.join(msgs[:5]) or 'unknown'}",
             )
         )
     except Exception as exc:
@@ -179,18 +187,30 @@ def run_data_health_checks(
 
     # 5. Baseline vs current holdings consistency
     if baselines:
-        base_keys = {(int(b["account_id"]), str(b["symbol"]).upper()) for b in baselines if float(b.get("quantity") or 0) > 0}
-        hold_keys = {(int(h["account_id"]), str(h["symbol"]).upper()) for h in holdings if float(h.get("quantity") or 0) > 0}
-        # Only warn if a baseline position is missing AND has no subsequent SELL transaction
-        sell_keys = {
-            (int(t["account_id"]), str(t["symbol"]).upper())
-            for t in txs
-            if str(t.get("side") or "").upper() == "SELL"
+        base_dates: dict[tuple[int, str, str], str] = {}
+        for b in baselines:
+            if float(b.get("quantity") or 0) > 0:
+                bk = (int(b["account_id"]), str(b["symbol"]).upper(), str(b.get("asset_type") or "EQUITY").upper())
+                b_dt = str(b.get("as_of_date") or "")[:10]
+                if bk not in base_dates or b_dt > base_dates[bk]:
+                    base_dates[bk] = b_dt
+        hold_keys = {
+            (int(h["account_id"]), str(h["symbol"]).upper(), str(h.get("asset_type") or "EQUITY").upper())
+            for h in holdings
+            if float(h.get("quantity") or 0) > 0
         }
+        # Only count SELL transactions dated on/after the position's baseline snapshot date
+        sell_keys = set()
+        for t in txs:
+            if str(t.get("side") or "").upper() != "SELL":
+                continue
+            tk = (int(t["account_id"]), str(t["symbol"]).upper(), str(t.get("asset_type") or "EQUITY").upper())
+            if tk in base_dates and str(t.get("trade_date") or "")[:10] >= base_dates[tk]:
+                sell_keys.add(tk)
         missing_from_holdings = sorted(
             f"acct {aid}:{sym}"
-            for (aid, sym) in (base_keys - hold_keys)
-            if (aid, sym) not in sell_keys
+            for (aid, sym, _at) in (set(base_dates.keys()) - hold_keys)
+            if (aid, sym, _at) not in sell_keys
         )
         if missing_from_holdings:
             checks.append(
@@ -206,7 +226,7 @@ def run_data_health_checks(
                 _check_item(
                     "Baseline Reconciliation",
                     "ok",
-                    f"All {len(base_keys)} depository baseline positions reconcile with current holdings or logged sells.",
+                    f"All {len(base_dates)} depository baseline positions reconcile with current holdings or logged sells.",
                 )
             )
     else:

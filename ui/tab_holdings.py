@@ -228,10 +228,12 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
         )
         st.download_button(
             "Download Equity Holdings CSV",
+            icon=":material/download:",
             data=eq_df[show_eq_cols].to_csv(index=False).encode("utf-8"),
             file_name=f"equity_holdings_{selection.owner_label.lower()}.csv",
             mime="text/csv",
             key="dl_eq_holdings_csv",
+            width="stretch",
         )
 
     _render_equity_holdings_section()
@@ -381,10 +383,12 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             )
             st.download_button(
                 "Download MF Holdings CSV",
+                icon=":material/download:",
                 data=grp.to_csv(index=False).encode("utf-8"),
                 file_name=f"mf_holdings_grouped_{selection.owner_label.lower()}.csv",
                 mime="text/csv",
                 key="dl_mf_holdings_csv",
+                width="stretch",
             )
         else:
             mf_df, mf_extra_cols = expand_extra_data_columns(
@@ -445,10 +449,12 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             )
             st.download_button(
                 "Download MF Holdings CSV",
+                icon=":material/download:",
                 data=mf_df[show_mf_cols].to_csv(index=False).encode("utf-8"),
                 file_name=f"mf_holdings_{selection.owner_label.lower()}.csv",
                 mime="text/csv",
                 key="dl_mf_holdings_csv",
+                width="stretch",
             )
 
     _render_mf_holdings_section()
@@ -466,10 +472,14 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 "Uses custom `extra_data.ter_pct` when set on an MF holding; otherwise defaults to "
                 "0.70% (Direct) / 1.65% (Regular). Advisory/Meru fees are tracked separately on the Tax tab."
             )
-            f1, f2, f3 = st.columns(3, vertical_alignment="bottom")
-            f1.metric("MF Value Tracked", format_inr_compact(fee_info["mf_total_value"]))
-            f2.metric("Weighted MF TER", f"{fee_info['mf_weighted_ter_pct']:.2f}%")
-            f3.metric("Est. Annual TER Cost", format_inr_compact(fee_info["mf_annual_ter_cost"]))
+            render_kpi_grid(
+                [
+                    {"label": "MF Value Tracked", "value": format_inr_compact(fee_info["mf_total_value"]), "tone": "neu"},
+                    {"label": "Weighted MF TER", "value": f"{fee_info['mf_weighted_ter_pct']:.2f}%", "tone": "neu"},
+                    {"label": "Est. Annual TER Cost", "value": format_inr_compact(fee_info["mf_annual_ter_cost"]), "tone": "warn"},
+                ],
+                cols=3,
+            )
             st.dataframe(pd.DataFrame(fee_info["schemes"]), width="stretch", hide_index=True)
 
     st.divider()

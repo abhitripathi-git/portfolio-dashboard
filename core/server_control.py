@@ -539,7 +539,10 @@ def sync_data_to_github_private_repo(
                 "message": "Private GitHub data repo was updated by another machine — Sync/Pull first.",
             }
 
-    subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    subprocess.run(["git", "branch", "-D", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    co_res = subprocess.run(["git", "checkout", "--orphan", "__latest_db__"], cwd=str(work_dir), env=env, capture_output=True, text=True)
+    if co_res.returncode != 0:
+        return {"ok": False, "message": f"git checkout --orphan failed: {co_res.stderr.strip()}"}
 
     # Atomic SQLite backup copy (+ optional Fernet encryption) & concise README
     from core.backup_crypto import encrypt_file, get_backup_passphrase
@@ -1014,8 +1017,8 @@ def _fetch_remote_db_candidates(
         plain_cand = drive_dir / "portfolio.db"
         if enc_cand.exists() and enc_cand.stat().st_size > 0:
             dec, err = _decrypt_to_tmp(enc_cand, "drive")
-            if err and not candidates:
-                meta_out["error"] = err
+            if err:
+                meta_out["error"] = f"Google Drive decrypt failed: {err}"
             elif dec is not None:
                 candidates.append((drive_epoch or enc_cand.stat().st_mtime, dec, "Google Drive (encrypted)"))
         elif plain_cand.exists() and plain_cand.stat().st_size > 0:

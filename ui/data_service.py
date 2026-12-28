@@ -102,6 +102,7 @@ def invalidate_all_caches(clear_live_market: bool = False) -> None:
         _BG_INFLIGHT_FUTURES.clear()
         _BG_TASK_ERRORS.clear()
         _BG_TASK_ERR_TS.clear()
+        _CAP_JOBS.clear()
     st.session_state["data_version"] = int(st.session_state.get("data_version", 0)) + 1
     st.cache_data.clear()
 
@@ -136,12 +137,14 @@ def _ensure_bg_future(
                         # Guard against stale pre-invalidation writes finishing after cache clear
                         if _CACHE_EPOCH == captured_epoch:
                             _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+                            _prune_bg_caches_unlocked()
                     return res
                 except Exception as exc:
                     with _BG_LOCK:
                         if _CACHE_EPOCH == captured_epoch:
                             _BG_TASK_ERRORS[bg_key] = str(exc) or type(exc).__name__
                             _BG_TASK_ERR_TS[bg_key] = time.monotonic()
+                            _prune_bg_caches_unlocked()
                     logger.warning("Benchmark task failed for %s: %s", bg_key[:3], exc)
                     raise
                 finally:
@@ -247,6 +250,7 @@ def _store_bg_if_fresh(bg_key: tuple[Any, ...], res: dict[str, Any], expected_ep
         if expected_epoch is not None and _CACHE_EPOCH != expected_epoch:
             return
         _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+        _prune_bg_caches_unlocked()
 
 
 def trigger_background_warmup(owner: str | None, db_path: Path, version: int) -> None:

@@ -22,16 +22,16 @@ from core.db import (
 from core.overlap import analyze_mf_stock_overlap
 from ingestion.manual_delta import add_manual_mf_transactions, add_manual_trades
 
-DB_PATH: Path = Path(os.environ.get("PORTFOLIO_DB_PATH") or DEFAULT_DB_PATH)
-
-# Ensure SQLite schema and default family accounts exist on server startup.
-init_db(db_path=DB_PATH, seed_default_owners=True)
+DB_PATH: Path = Path(os.environ.get("PORTFOLIO_DB_PATH") or DEFAULT_DB_PATH).expanduser()
 
 mcp = FastMCP("personal-portfolio")
 
 
 def _get_db_path() -> Path:
-    return Path(DB_PATH)
+    p = Path(DB_PATH).expanduser()
+    if not p.exists():
+        init_db(db_path=p, seed_default_owners=True)
+    return p
 
 
 def _normalize_owner_label(owner: str | None) -> str:
@@ -506,9 +506,10 @@ def run_readonly_sql(sql: str) -> dict[str, Any]:
     Returns:
         Dictionary with `row_count` and `rows` (list of row dicts).
     """
-    rows = run_readonly_query(sql=sql, db_path=_get_db_path())
-    return _json_safe({"row_count": len(rows), "rows": rows})
+    rows = run_readonly_query(sql=sql, db_path=_get_db_path(), max_rows=500)
+    return _json_safe({"row_count": len(rows), "truncated": len(rows) == 500, "rows": rows})
 
 
 if __name__ == "__main__":
+    init_db(db_path=DB_PATH, seed_default_owners=True)
     mcp.run()

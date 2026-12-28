@@ -112,7 +112,7 @@ def render_sidebar() -> SidebarSelection:
             )
 
         selected_acct_pair = st.selectbox(
-            "Account (optional)",
+            "Account",
             options=acct_options,
             format_func=lambda item: item[1],
             index=0,
@@ -122,7 +122,7 @@ def render_sidebar() -> SidebarSelection:
 
         st.divider()
         st.caption("Sync & Actions")
-        b_refresh, b_restart = st.columns(2)
+        b_refresh, b_restart = st.columns(2, gap="small")
         with b_refresh:
             if st.button("Refresh", icon=":material/sync:", width="stretch", type="primary", key="sidebar_refresh_btn", help="Clear live price & NAV cache and fetch fresh quotes"):
                 invalidate_all_caches(clear_live_market=True)
@@ -169,13 +169,13 @@ def render_sidebar() -> SidebarSelection:
         last_sync = get_last_smart_sync_result(active_db) or {}
         if last_sync.get("status") == "conflict":
             st.warning(str(last_sync.get("message", "Sync conflict detected.")))
-            c_keep, c_cloud = st.columns(2)
+            c_keep, c_cloud = st.columns(2, gap="small")
             with c_keep:
-                if st.button("Keep Local", key="sidebar_sync_keep_local", width="stretch"):
+                if st.button("Keep Local", icon=":material/upload:", key="sidebar_sync_keep_local", width="stretch"):
                     with st.spinner("Pushing local DB to cloud..."):
                         _handle_sync_result(smart_sync(active_db, force_direction="push"))
             with c_cloud:
-                if st.button("Use Cloud", key="sidebar_sync_use_cloud", width="stretch"):
+                if st.button("Use Cloud", icon=":material/download:", key="sidebar_sync_use_cloud", width="stretch"):
                     with st.spinner("Restoring cloud DB (local backed up)..."):
                         _handle_sync_result(smart_sync(active_db, force_direction="pull"))
         else:

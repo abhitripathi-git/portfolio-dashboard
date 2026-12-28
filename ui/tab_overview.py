@@ -430,7 +430,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                                 "other_pct": st.column_config.NumberColumn("Cash/Other %", min_value=0.0, max_value=100.0, format="%.1f%%"),
                             },
                         )
-                        if st.button("Save Cap Weight Overrides", key=f"save_cap_override_{cap_segment}"):
+                        if st.button("Save Cap Weight Overrides", type="primary", icon=":material/save:", width="stretch", key=f"save_cap_override_{cap_segment}"):
                             save_rows: list[dict[str, Any]] = []
                             def _safe_pct(val: Any) -> float:
                                 return 0.0 if (val is None or pd.isna(val)) else max(0.0, float(val))
@@ -493,7 +493,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             '<div class="tech-tile-sub">In-memory TTL (15m)</div></div>'
             f'<div class="tech-tile"><div class="tech-tile-label">Last Import</div>'
             f'<div class="tech-tile-val">{html.escape(last_import_str)}</div>'
-            '<div class="tech-tile-sub">Use Sync Online / Pull Latest in sidebar</div></div>'
+            '<div class="tech-tile-sub">Use Sync in sidebar</div></div>'
             '</div>',
             unsafe_allow_html=True,
         )

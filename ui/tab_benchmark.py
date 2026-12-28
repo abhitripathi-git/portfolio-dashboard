@@ -340,7 +340,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
     for adv in advisors_present:
         scope_options.append((f"ADV:{adv}", f"Advisory: {adv}", None, adv, False))
 
-    c1, c2, c3, c4, c5 = st.columns([1.4, 0.85, 1.5, 0.9, 0.95], vertical_alignment="bottom")
+    c1, c2, c3, c4, c5 = st.columns([1.35, 0.85, 1.45, 0.9, 1.1], vertical_alignment="bottom")
     with c1:
         bench_key = st.selectbox(
             "Benchmark",
@@ -525,14 +525,14 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             with c_mode:
                 mf_mode_label = st.segmented_control(
                     "Replay Mode",
-                    options=["Actual Deployment (incl. sold)", "Current Holdings Backcast"],
-                    default="Actual Deployment (incl. sold)",
+                    options=["Actual (incl. sold)", "Backcast Holdings"],
+                    default="Actual (incl. sold)",
                     key="bench_mf_mode",
                     help=(
-                        "Actual Deployment replays BUY/SELL transactions (keeping redeemed funds like WhiteOak "
-                        "during the period you held them). Current Holdings Backcast replays today's units backward."
+                        "Actual replays BUY/SELL transactions (keeping redeemed funds like WhiteOak "
+                        "during the period you held them). Backcast Holdings replays today's units backward."
                     ),
-                ) or "Actual Deployment (incl. sold)"
+                ) or "Actual (incl. sold)"
             mf_mode = "transactions" if "Actual" in mf_mode_label else "holdings"
             mf_key, mf_label = mf_choice
             if mf_key == "NONE":

@@ -45,19 +45,6 @@ html, body, [class*="css"] {
 a.header-anchor {
     display: none !important;
 }
-[data-testid="stHorizontalBlock"] {
-    align-items: stretch;
-}
-[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
-    display: flex;
-    flex-direction: column;
-}
-[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] > [data-testid="stVerticalBlock"],
-[data-testid="stHorizontalBlock"] > [data-testid="stColumn"] > div > [data-testid="stVerticalBlock"] {
-    flex: 1 1 auto;
-    display: flex;
-    flex-direction: column;
-}
 [data-testid="stVerticalBlockBorderWrapper"] {
     height: 100%;
     display: flex;
@@ -77,28 +64,28 @@ a.header-anchor {
     line-height: 1.3;
 }
 hr {
-    margin: 1.1rem 0 !important;
+    margin: 0.65rem 0 !important;
 }
 [data-testid="stMetric"] {
     height: 100%;
-    min-height: 108px;
+    min-height: 112px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     background: linear-gradient(180deg, rgba(148, 163, 184, 0.08) 0%, rgba(148, 163, 184, 0.03) 100%);
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    border-radius: 14px;
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    border-radius: 12px;
     padding: 0.9rem 1.05rem;
     box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
     transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 [data-testid="stMetric"]:hover {
-    transform: translateY(-1px);
+    transform: translateY(-2px);
     border-color: rgba(37, 99, 235, 0.38);
     box-shadow: 0 6px 18px rgba(37, 99, 235, 0.08);
 }
 [data-testid="stMetricLabel"] {
-    font-size: 0.76rem;
+    font-size: 0.72rem;
     font-weight: 650;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -438,32 +425,38 @@ hr {
     color: #3B6FD8;
     box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
 }
-/* Segmented Pill Top Navigation Bar — full width & Sapphire Blue active state */
-[data-testid="stSegmentedControl"] {
+/* Segmented Pill Controls — full-width styling scoped strictly to top nav bar */
+.st-key-main_nav_control [data-testid="stSegmentedControl"] {
     width: 100%;
-    margin-bottom: 0.88rem;
+    margin-bottom: 0.85rem;
+}
+.st-key-main_nav_control [data-testid="stSegmentedControl"] > div,
+.st-key-main_nav_control [data-testid="stSegmentedControl"] [role="radiogroup"] {
+    width: 100% !important;
+}
+.st-key-main_nav_control [data-testid="stSegmentedControl"] button {
+    flex: 1 1 0 !important;
+    padding: 0.46rem 0.68rem !important;
 }
 [data-testid="stSegmentedControl"] > div,
 [data-testid="stSegmentedControl"] [role="radiogroup"] {
-    width: 100% !important;
     display: flex !important;
     flex-wrap: nowrap !important;
     overflow-x: auto;
-    gap: 0.28rem;
-    padding: 0.28rem;
+    gap: 0.25rem;
+    padding: 0.22rem;
     background: rgba(148, 163, 184, 0.065);
     border: 1px solid rgba(148, 163, 184, 0.18);
-    border-radius: 12px;
+    border-radius: 10px;
 }
 [data-testid="stSegmentedControl"] button {
-    flex: 1 1 0 !important;
     min-width: max-content;
     justify-content: center;
     border-radius: 8px !important;
     border-color: transparent !important;
     font-weight: 600 !important;
-    font-size: 0.83rem !important;
-    padding: 0.46rem 0.68rem !important;
+    font-size: 0.82rem !important;
+    padding: 0.36rem 0.65rem !important;
     white-space: nowrap !important;
     transition: all 0.15s ease;
 }
@@ -479,7 +472,7 @@ hr {
 [data-testid="stSegmentedControl"] button:hover:not([aria-checked="true"]):not([aria-pressed="true"]) {
     background-color: rgba(148, 163, 184, 0.11) !important;
 }
-/* Rounded DataFrames, Expanders, Inputs, Buttons, ChatInput & Sidebar */
+/* Rounded DataFrames, Expanders, Inputs, Buttons, Popovers & Form Submits — unified height */
 [data-testid="stDataFrame"] {
     border: 1px solid rgba(148, 163, 184, 0.16);
     border-radius: 12px;
@@ -493,8 +486,14 @@ hr {
 [data-baseweb="select"] > div, [data-baseweb="input"] > div {
     border-radius: 10px !important;
     border-color: rgba(148, 163, 184, 0.22) !important;
+    min-height: 2.5rem;
 }
-.stButton > button, .stDownloadButton > button {
+.stButton > button,
+.stDownloadButton > button,
+[data-testid="stPopover"] > div > button,
+button[kind="primaryFormSubmit"],
+button[kind="secondaryFormSubmit"] {
+    min-height: 2.5rem;
     border-radius: 10px;
     font-weight: 550;
     border-color: rgba(148, 163, 184, 0.24);
@@ -562,10 +561,7 @@ def inject_privacy_mask_css(enabled: bool) -> None:
 .kpi-pill,
 .seg-leg-val,
 .bd-val,
-.nw-value,
-.hero-sub,
-.tech-tile-val,
-.tech-tile-sub {
+.nw-value {
     filter: blur(8px);
     user-select: none;
     transition: filter 0.18s ease;
@@ -578,8 +574,7 @@ def inject_privacy_mask_css(enabled: bool) -> None:
 .kpi-pill:hover,
 .seg-leg-val:hover,
 .bd-val:hover,
-.nw-value:hover,
-.tech-tile-val:hover {
+.nw-value:hover {
     filter: blur(0px);
 }
 </style>""",

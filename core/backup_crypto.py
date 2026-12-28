@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import os
+import tempfile
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -89,25 +90,29 @@ def decrypt_bytes(payload: bytes, passphrase: str) -> bytes:
         raise ValueError("Incorrect BACKUP_PASSPHRASE or corrupted backup file.") from exc
 
 
-def encrypt_file(src: Path | str, dst: Path | str, passphrase: str) -> Path:
-    """Encrypt `src` file to `dst` atomically."""
-    src_p = Path(src)
-    dst_p = Path(dst)
+def _atomic_write_private(dst_p: Path, payload: bytes) -> Path:
     dst_p.parent.mkdir(parents=True, exist_ok=True)
-    encrypted = encrypt_bytes(src_p.read_bytes(), passphrase)
-    tmp_p = dst_p.with_suffix(dst_p.suffix + ".tmp")
-    tmp_p.write_bytes(encrypted)
-    tmp_p.replace(dst_p)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst_p.parent), suffix=".tmp")
+    tmp_p = Path(tmp_name)
+    try:
+        os.chmod(tmp_p, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp_p, dst_p)
+        os.chmod(dst_p, 0o600)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
     return dst_p
+
+
+def encrypt_file(src: Path | str, dst: Path | str, passphrase: str) -> Path:
+    """Encrypt `src` file to `dst` atomically with 0600 permissions."""
+    encrypted = encrypt_bytes(Path(src).read_bytes(), passphrase)
+    return _atomic_write_private(Path(dst), encrypted)
 
 
 def decrypt_file(src: Path | str, dst: Path | str, passphrase: str) -> Path:
-    """Decrypt `src` file to `dst` atomically."""
-    src_p = Path(src)
-    dst_p = Path(dst)
-    dst_p.parent.mkdir(parents=True, exist_ok=True)
-    decrypted = decrypt_bytes(src_p.read_bytes(), passphrase)
-    tmp_p = dst_p.with_suffix(dst_p.suffix + ".tmp")
-    tmp_p.write_bytes(decrypted)
-    tmp_p.replace(dst_p)
-    return dst_p
+    """Decrypt `src` file to `dst` atomically with 0600 permissions."""
+    decrypted = decrypt_bytes(Path(src).read_bytes(), passphrase)
+    return _atomic_write_private(Path(dst), decrypted)
