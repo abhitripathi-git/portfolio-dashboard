@@ -590,3 +590,86 @@ def test_full_sweep_regression_guards(tmp_path: Path) -> None:
     assert format_xirr("bad") == "N/A"  # type: ignore[arg-type]
 
 
+def test_visual_layout_and_adversarial_regression_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pandas as pd
+    import plotly.graph_objects as go
+    from core import analytics as A
+    from ui.components import build_segmented_bar_html
+    from ui.formatters import short_scheme_name, style_plotly_fig
+
+    # 1. style_plotly_fig puts legend BELOW chart (prevents title-vs-legend overlap)
+    fig = style_plotly_fig(go.Figure(), title="Underwater Drawdown (%)", height=370)
+    assert fig.layout.legend.y is not None and float(fig.layout.legend.y) < 0
+    assert fig.layout.legend.yanchor == "top"
+    assert fig.layout.margin.b is not None and int(fig.layout.margin.b) >= 58
+
+    # 2. short_scheme_name cleans verbose AMFI names
+    assert "Direct" not in short_scheme_name("Capitalmind Flexi Cap Fund - Direct Plan - Growth", 30)
+    assert len(short_scheme_name("Motilal Oswal Nifty Midcap 150 Momentum 50 Index Fund - Direct Plan - Growth", 30)) <= 30
+
+    # 3. Segmented bar hover tooltip must NOT double-escape "&"
+    html_out = build_segmented_bar_html("Mix", [{"label": "Retirement & PPF", "value": 100.0, "color": "#3B6FD8"}])
+    assert "&amp;amp;" not in html_out
+    assert "Retirement &amp; PPF" in html_out
+
+    # 4. _simulate_holdings_vs_benchmark must NOT multiply matched benchmark by b0/100 (~240x bug)
+    dates = pd.date_range("2026-01-01", periods=5, freq="D")
+    px_df = pd.DataFrame({"TCS": [100.0, 102.0, 104.0, 106.0, 110.0]}, index=dates)
+    bm_ser = pd.Series([24000.0, 24240.0, 24480.0, 24720.0, 25200.0], index=dates)
+    sim = A._simulate_holdings_vs_benchmark(
+        qty_map={"TCS": 100.0},
+        fallback_price_map={"TCS": 100.0},
+        price_df=px_df,
+        bench_series=bm_ser,
+        owner_label="Test",
+        benchmark_key="NIFTY_50",
+        benchmark_label="Nifty 50",
+        start_iso="2026-01-01",
+        end_iso="2026-01-05",
+        included_symbols=["TCS"],
+        excluded_list=[],
+        warnings=[],
+    )
+    assert sim["summary"]["benchmark_matched_value"] == pytest.approx(10500.0, abs=1.0)
+    assert sim["summary"]["portfolio_end_value"] == pytest.approx(11000.0, abs=1.0)
+
+    # 5. XIRR must suppress bogus >300% / uncovered-sell returns instead of showing +1256%
+    db_inc = tmp_path / "inc_xirr.db"
+    init_db(db_inc, seed_default_owners=False)
+    acc = get_or_create_account("Abhishek", "5paisa", db_path=db_inc)
+    insert_transactions(
+        acc["id"],
+        [
+            {"trade_date": "2025-04-01", "symbol": "TCS", "side": "BUY", "quantity": 1, "price": 1000.0, "amount": 1000.0},
+            {"trade_date": "2025-04-05", "symbol": "TCS", "side": "SELL", "quantity": 100, "price": 1000.0, "amount": 100000.0},
+        ],
+        source="test",
+        db_path=db_inc,
+    )
+    from datetime import date
+    ov_x, eq_x, x_warns = A._compute_portfolio_xirr_from_transactions(
+        "Abhishek", set(), True, 50000.0, 0.0, date(2026, 1, 1), db_inc, include_equity=True
+    )
+    assert ov_x is None and eq_x is None
+    assert any("pre-window" in w for w in x_warns)
+
+    # 6. compute_non_5paisa_realized_cg skips cost_currency="USD"
+    from core.tax import compute_non_5paisa_realized_cg
+    db_usd = tmp_path / "usd_cg.db"
+    init_db(db_usd, seed_default_owners=False)
+    acc_u = get_or_create_account("Abhishek", "PPFAS GIFT", db_path=db_usd)
+    insert_transactions(
+        acc_u["id"],
+        [
+            {"trade_date": "2026-06-01", "symbol": "GIFT_FOF", "asset_type": "MF", "side": "BUY", "quantity": 10, "price": 10.0, "amount": 100.0, "extra_data": {"cost_currency": "USD"}},
+            {"trade_date": "2026-10-01", "symbol": "GIFT_FOF", "asset_type": "MF", "side": "SELL", "quantity": 10, "price": 15.0, "amount": 150.0, "extra_data": {"cost_currency": "USD"}},
+        ],
+        source="test",
+        db_path=db_usd,
+    )
+    res_u = compute_non_5paisa_realized_cg("Abhishek", "2026-27", db_path=db_usd)
+    assert res_u["stcg"] == 0.0 and "GIFT_FOF" not in res_u["symbols"]
+    assert any("GIFT_FOF" in w for w in res_u["warnings"])
+
+
+

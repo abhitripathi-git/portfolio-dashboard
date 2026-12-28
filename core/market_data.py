@@ -663,8 +663,10 @@ def fetch_latest_prices(
             for sym, fut in futs.items():
                 try:
                     sym_to_yahoo[sym] = fut.result(timeout=max(0.1, deadline - _time.monotonic()))
-                except Exception:
+                except TimeoutError:
                     timed_out = True
+                    sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
+                except Exception:
                     sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
         finally:
             pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
@@ -772,8 +774,10 @@ def fetch_historical_prices(
                 for sym, fut in rfuts.items():
                     try:
                         sym_to_yahoo[sym] = fut.result(timeout=10)
-                    except Exception:
+                    except TimeoutError:
                         r_timed_out = True
+                        sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
+                    except Exception:
                         sym_to_yahoo[sym] = sym if ("." in sym or sym.startswith("^") or " " in sym) else f"{sym}.NS"
             finally:
                 rpool.shutdown(wait=not r_timed_out, cancel_futures=r_timed_out)

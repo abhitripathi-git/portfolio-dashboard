@@ -9,7 +9,8 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core.db import save_other_assets
+from config import DEFAULT_OWNERS
+from core.db import list_accounts, save_other_assets
 from ui.components import (
     build_breakdown_card_html,
     build_segmented_bar_html,
@@ -114,7 +115,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
         )
 
     # Clean symmetrical 50/50 Net Worth Composition Bar + Category Breakdown Card
-    if alt_current > 0 and total_net_worth > 0:
+    if alt_current > 0 and selection.account_id is None and total_net_worth > 0:
         nw_html = build_segmented_bar_html(
             title="Total Net Worth Composition",
             subtitle=f"{format_inr_compact(total_net_worth)} combined",
@@ -161,6 +162,9 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
             value=False,
             key=f"alt_show_meta_{selection.owner or 'all'}",
         )
+        db_owners = [str(a.get("owner") or "").strip() for a in list_accounts(db_path=db_path)]
+        row_owners = [str(r.get("owner") or "").strip() for r in other_rows]
+        owner_opts = sorted({*DEFAULT_OWNERS, "Joint", *(o for o in db_owners + row_owners if o)})
         all_editor_cols = ["owner", "name", "category", "invested_value", "current_value", "as_of_date", "notes"]
         visible_cols = (
             all_editor_cols
@@ -178,7 +182,7 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
             column_config={
                 "owner": st.column_config.SelectboxColumn(
                     "Owner",
-                    options=["Abhishek", "Tanu", "Joint"],
+                    options=owner_opts,
                     required=True,
                     default=selection.owner or "Abhishek",
                 ),
@@ -214,13 +218,13 @@ def render_alt_assets_tab(snapshot: dict[str, Any], selection: SidebarSelection)
                     for r in other_rows
                 }
                 payload: list[dict[str, Any]] = []
-                for row in edited_alt_df.to_dict(orient="records"):
+                for idx, row in enumerate(edited_alt_df.to_dict(orient="records")):
                     nm = "" if pd.isna(row.get("name")) else str(row.get("name")).strip()
                     if not nm:
                         continue
                     ow = "" if pd.isna(row.get("owner")) else str(row.get("owner")).strip()
                     eff_ow = ow or selection.owner or "Abhishek"
-                    prev = existing_meta.get((eff_ow.lower(), nm.lower()), {})
+                    prev = existing_meta.get((eff_ow.lower(), nm.lower())) or (other_rows[idx] if idx < len(other_rows) and not alt_show_meta else {})
                     cat = "" if pd.isna(row.get("category")) else str(row.get("category")).strip()
                     inv_v = 0.0 if pd.isna(row.get("invested_value")) else float(row.get("invested_value"))
                     cur_v = 0.0 if pd.isna(row.get("current_value")) else float(row.get("current_value"))

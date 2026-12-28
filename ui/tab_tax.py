@@ -640,12 +640,13 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
         st.divider()
         st.caption("Manual entry (optional)")
-        ic1, ic2, ic3, ic4, ic5 = st.columns([1.0, 0.9, 1.1, 1.1, 1.4], vertical_alignment="bottom")
+        ic1, ic2, ic3 = st.columns(3, vertical_alignment="bottom")
         inv_date = ic1.text_input("Invoice Date", value=f"{fy_y0}-12-31", key=f"inv_dt_{tax_owner}_{tax_fy}")
         inv_period = ic2.text_input("Period", value=f"Oct-Dec {fy_y0}", key=f"inv_pd_{tax_owner}_{tax_fy}")
-        inv_profit = ic3.number_input("Profit Covered (₹)", min_value=0.0, value=0.0, step=10000.0, help="Leave 0 to infer automatically from fee %.", key=f"inv_pf_{tax_owner}_{tax_fy}")
-        inv_fee = ic4.number_input("Invoice Fee Paid (₹)", min_value=0.0, value=0.0, step=5000.0, key=f"inv_fe_{tax_owner}_{tax_fy}")
-        inv_notes = ic5.text_input("Notes / Ref", value="", key=f"inv_nt_{tax_owner}_{tax_fy}")
+        inv_notes = ic3.text_input("Notes / Ref", value="", key=f"inv_nt_{tax_owner}_{tax_fy}")
+        ic4, ic5 = st.columns(2, vertical_alignment="bottom")
+        inv_profit = ic4.number_input("Profit Covered (₹)", min_value=0.0, value=0.0, step=10000.0, help="Leave 0 to infer automatically from fee %.", key=f"inv_pf_{tax_owner}_{tax_fy}")
+        inv_fee = ic5.number_input("Invoice Fee Paid (₹)", min_value=0.0, value=0.0, step=5000.0, key=f"inv_fe_{tax_owner}_{tax_fy}")
         if st.button("Add Meru Invoice", type="primary", icon=":material/add:", key=f"inv_add_{tax_owner}_{tax_fy}", disabled=inv_fee <= 0, width="stretch") and inv_fee > 0:
             inv_sig = (inv_date.strip(), inv_period.strip(), round(float(inv_fee)))
             if any((str(x.get("date", "")), str(x.get("period", "")), round(float(x.get("fee_amount") or 0.0))) == inv_sig for x in invoices):
@@ -693,10 +694,11 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             )
             st.divider()
         st.caption("Add e-Pay Tax Challan (auto-updates Advance Tax Paid)")
-        ac1, ac2, ac3, ac4, ac5 = st.columns([1.0, 1.1, 1.0, 1.0, 1.3], vertical_alignment="bottom")
+        ac1, ac2, ac3 = st.columns(3, vertical_alignment="bottom")
         ch_date = ac1.text_input("Date", value=f"{fy_y0}-12-15", key=f"ch_dt_{tax_owner}_{tax_fy}")
         ch_ref = ac2.text_input("Bank Ref / CIN", value="", key=f"ch_rf_{tax_owner}_{tax_fy}")
         ch_type = ac3.text_input("Type", value="Advance Tax(100)", key=f"ch_tp_{tax_owner}_{tax_fy}")
+        ac4, ac5 = st.columns(2, vertical_alignment="bottom")
         ch_amt = ac4.number_input("Amount (₹)", min_value=0.0, value=0.0, step=10000.0, key=f"ch_am_{tax_owner}_{tax_fy}")
         ch_notes = ac5.text_input("Notes", value="", key=f"ch_nt_{tax_owner}_{tax_fy}")
         if st.button("Add Challan", type="primary", icon=":material/add:", key=f"ch_add_{tax_owner}_{tax_fy}", disabled=ch_amt <= 0, width="stretch") and ch_amt > 0:

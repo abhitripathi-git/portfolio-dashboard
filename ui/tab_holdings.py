@@ -16,6 +16,7 @@ from ui.formatters import (
     LOSS_COLOR,
     expand_extra_data_columns,
     format_inr_compact,
+    short_scheme_name,
     style_plotly_fig,
 )
 from ui.sidebar import SidebarSelection
@@ -122,9 +123,15 @@ def _render_movers_chart(holdings: list[dict[str, Any]]) -> None:
     style_plotly_fig(
         fig,
         title=f"Movers by {metric_choice}",
-        height=max(320, 28 * len(combined) + 90),
+        height=max(340, 28 * len(combined) + 110),
+        hovermode="closest",
     )
-    fig.update_layout(hovermode="closest", xaxis_title=metric_choice, yaxis_title="")
+    if vals:
+        lo = min(0.0, min(vals))
+        hi = max(0.0, max(vals))
+        span = max(hi - lo, 1.0)
+        fig.update_xaxes(range=[lo - (span * 0.22 if lo < 0 else span * 0.04), hi + span * 0.26])
+    fig.update_layout(xaxis_title=metric_choice, yaxis_title="")
     st.plotly_chart(fig, width="stretch")
 
 
@@ -275,7 +282,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             db_path_str=str(selection.db_path),
             version=get_data_version(selection.db_path),
         )
-        alt_total = sum(float(r.get("current_value") or 0.0) for r in meta["other_rows"])
+        alt_total = sum(float(r.get("current_value") or 0.0) for r in meta["other_rows"]) if selection.account_id is None else 0.0
         net_worth_total = fin_total + alt_total
         india_eq_total = sum(
             float(h.get("current_value") or 0.0)
@@ -322,7 +329,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                 fill_value=0.0,
             )
             chart_schemes = grp["scheme_name"].tolist()[::-1]
-            raw_labels = [s.split(" - ")[0].replace(" Fund", "").replace(" Direct Plan-Growth", "").replace(" Direct Growth", "")[:34] for s in chart_schemes]
+            raw_labels = [short_scheme_name(s, max_len=32) for s in chart_schemes]
             seen_lbl: dict[str, int] = {}
             short_labels: list[str] = []
             for base_lbl in raw_labels:
@@ -356,6 +363,7 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
                     mode="text",
                     text=[f"  {format_inr_compact(v)} ({p:.1f}%)" for v, p in zip(tot_vals, tot_pcts)],
                     textposition="middle right",
+                    cliponaxis=False,
                     showlegend=False,
                     hoverinfo="skip",
                     textfont=dict(size=11),
@@ -365,10 +373,11 @@ def render_holdings_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
             fig = style_plotly_fig(
                 fig,
                 title=f"Fund Exposure as % of {weight_base} (Stacked by Owner)",
-                height=max(260, len(chart_schemes) * 34 + 90),
+                height=max(300, len(chart_schemes) * 34 + 110),
+                hovermode="closest",
             )
             max_pct = max(tot_pcts) if tot_pcts else 10.0
-            fig.update_xaxes(title_text=f"% of {weight_base}", range=[0, max_pct * 1.32])
+            fig.update_xaxes(title_text=f"% of {weight_base}", range=[0, max(max_pct, 1.0) * 1.40])
             st.plotly_chart(fig, width="stretch")
 
             st.dataframe(

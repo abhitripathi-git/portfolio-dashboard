@@ -365,19 +365,26 @@ def fetch_mf_deep_disclosures(
         )
         try:
             universe = uni_fut.result(timeout=10) or {}
-        except Exception as exc:
+        except TimeoutError as exc:
             timed_out = True
+            logger.debug("Bulk NSE universe fetch timed out: %s", exc)
+        except Exception as exc:
             logger.debug("Bulk NSE universe fetch failed: %s", exc)
         for sname, fut in scheme_futs.items():
             try:
                 payloads[sname] = fut.result(timeout=12) or ({}, "")
-            except Exception:
+            except TimeoutError:
                 timed_out = True
+                payloads[sname] = ({}, "")
+            except Exception:
                 payloads[sname] = ({}, "")
         try:
             market_regime_hits = regime_fut.result(timeout=10) if regime_fut else []
-        except Exception as exc:
+        except TimeoutError as exc:
             timed_out = True
+            logger.debug("Market regime RSS fetch timed out: %s", exc)
+            market_regime_hits = []
+        except Exception as exc:
             logger.debug("Market regime RSS fetch failed: %s", exc)
             market_regime_hits = []
     finally:
@@ -401,8 +408,10 @@ def fetch_mf_deep_disclosures(
             for sname, fut in intel_futs.items():
                 try:
                     web_intel_map[sname] = fut.result(timeout=12) or {}
-                except Exception:
+                except TimeoutError:
                     w_timed_out = True
+                    web_intel_map[sname] = {}
+                except Exception:
                     web_intel_map[sname] = {}
         finally:
             wpool.shutdown(wait=not w_timed_out, cancel_futures=w_timed_out)

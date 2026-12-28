@@ -58,11 +58,12 @@ def build_segmented_bar_html(
     for idx, seg in enumerate(positive):
         val = float(seg["value"])
         pct = (val / total) * 100.0
-        color = str(seg.get("color") or COLOR_PALETTE[idx % len(COLOR_PALETTE)])
-        lbl = html.escape(str(seg.get("label", "")))
-        title_attr = f"{lbl}: {pct:.1f}% ({format_inr_compact(val)})"
+        color = html.escape(str(seg.get("color") or COLOR_PALETTE[idx % len(COLOR_PALETTE)]), quote=True)
+        raw_lbl = str(seg.get("label", ""))
+        lbl = html.escape(raw_lbl)
+        title_attr = f"{raw_lbl}: {pct:.1f}% ({format_inr_compact(val)})"
         bar_parts.append(
-            f'<div class="seg-fill" style="width:{max(pct, 0.8):.2f}%;background:{color};" title="{html.escape(title_attr)}"></div>'
+            f'<div class="seg-fill" style="width:{max(pct, 0.8):.2f}%;background:{color};" title="{html.escape(title_attr, quote=True)}"></div>'
         )
         leg_parts.append(
             '<div class="seg-leg-item">'

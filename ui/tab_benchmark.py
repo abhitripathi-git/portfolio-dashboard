@@ -31,6 +31,7 @@ from ui.formatters import (
     format_inr,
     format_pct,
     format_xirr,
+    short_scheme_name,
     style_plotly_fig,
 )
 from ui.sidebar import SidebarSelection
@@ -191,9 +192,9 @@ def _render_section1_results(
                     y=df["secondary_benchmark_index"],
                     mode="lines",
                     name=sec_lbl,
-                    line=dict(color="#475569", width=1.9, dash="dash"),
+                    line=dict(color="#94A3B8", width=1.9, dash="dash"),
                     customdata=df["secondary_benchmark_return_pct"],
-                    hovertemplate=f"{sec_lbl}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                    hovertemplate="%{fullData.name}: %{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                 )
             )
         fig.add_hline(y=100.0, line_dash="dash", line_color="rgba(148,163,184,0.45)")
@@ -543,6 +544,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             mf_key, mf_label = mf_choice
             if mf_key == "NONE":
                 return False
+            mf_short = short_scheme_name(mf_label, max_len=30) if mf_key != "ALL" else mf_label
 
             mf_bg_key = ("mf", selection.owner, bench_key, start_iso, end_iso, mf_key, mf_mode, str(db_path), version)
             mf_res, mf_err, mf_running = request_or_peek_bg_task(
@@ -622,10 +624,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                             x=mf_df["date"],
                             y=mf_df["portfolio_index"],
                             mode="lines",
-                            name=mf_label,
+                            name=mf_short,
                             line=dict(color=COLOR_PALETTE[3], width=2.8),
                             customdata=mf_df["portfolio_return_pct"],
-                            hovertemplate=f"{mf_label}: " + "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                            hovertemplate="%{fullData.name}: %{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                         )
                     )
                     if mf_df["benchmark_index"].notna().any():
@@ -637,15 +639,14 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                                 name=mf_sum.get("benchmark_label", bench_key),
                                 line=dict(color=COLOR_PALETTE[2], width=2.2, dash="dot"),
                                 customdata=mf_df["benchmark_return_pct"],
-                                hovertemplate=f"{mf_sum.get('benchmark_label', bench_key)}: "
-                                "%{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
+                                hovertemplate="%{fullData.name}: %{y:.2f} (%{customdata:+.2f}%)<extra></extra>",
                             )
                         )
                     fig_mf.add_hline(y=100.0, line_dash="dash", line_color="rgba(148,163,184,0.45)")
                     style_plotly_fig(
                         fig_mf,
                         title=f"Mutual Fund Performance (Base 100) · {mf_sum.get('start_date')} to {mf_sum.get('end_date')}",
-                        height=380,
+                        height=400,
                     )
                     fig_mf.update_yaxes(title_text="Index (Base = 100)")
                 else:
@@ -654,9 +655,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                             x=mf_df["date"],
                             y=mf_df["portfolio_value"],
                             mode="lines",
-                            name=f"{mf_label} (₹)",
+                            name=f"{mf_short} (₹)",
                             line=dict(color=COLOR_PALETTE[3], width=2.8),
-                            hovertemplate=f"{mf_label}: ₹" + "%{y:,.0f}<extra></extra>",
+                            hovertemplate="%{fullData.name}: ₹%{y:,.0f}<extra></extra>",
                         )
                     )
                     if mf_df["benchmark_value"].notna().any():
@@ -687,7 +688,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         def _sec3_body() -> bool:
             st.subheader("All Mutual Funds vs. Category Median & Nifty Indices")
-            c_win, c_mode, _ = st.columns([0.9, 1.15, 2.0], vertical_alignment="center")
+            c_win, c_mode, _ = st.columns([0.9, 1.65, 1.45], vertical_alignment="center")
             with c_win:
                 peer_win = st.segmented_control(
                     "MF Comparison Window",
@@ -785,7 +786,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                                 y=med_y,
                                 mode="markers",
                                 name="Category Median",
-                                marker=dict(symbol="diamond", size=10, color="#F59E0B", line=dict(width=1.2, color="#78350F")),
+                                marker=dict(symbol="line-ns", size=14, color="#D97706", line=dict(width=3, color="#D97706")),
                                 hovertemplate="%{y} Cat. Median: %{x:+.2f}%<extra></extra>",
                             )
                         )
@@ -815,18 +816,15 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     x_max = max(0.0, max(all_x)) * 1.22 + 3.0
                     style_plotly_fig(
                         fig_bar,
-                        title="",
-                        height=max(320, len(y_names) * 44 + 90),
-                    )
-                    fig_bar.update_layout(
-                        margin=dict(t=46, b=40, l=16, r=24),
-                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                        title=f"{peer_win} Peer Returns vs. Benchmarks",
+                        height=max(360, len(y_names) * 44 + 120),
+                        hovermode="closest",
                     )
                     fig_bar.update_xaxes(
                         title_text=f"{peer_win} {'CAGR' if peer_win == '3Y' else 'Return'} (%)",
                         range=[x_min, x_max],
                         zeroline=True,
-                        zerolinecolor="#CBD5E1",
+                        zerolinecolor="rgba(148, 163, 184, 0.65)",
                     )
                     st.plotly_chart(fig_bar, width="stretch")
 
@@ -964,6 +962,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         use_code = custom_amfi if custom_amfi else picked[0]
         use_name = f"AMFI {custom_amfi}" if custom_amfi else picked[1].rsplit(" (", 1)[0]
+        use_short = short_scheme_name(use_name, max_len=28)
         is_cagr_win = win_lbl == "3Y"
 
         if not use_code.isdigit():
@@ -1049,9 +1048,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         x=pd.to_datetime(roll["dates"]),
                         y=roll["values"],
                         mode="lines",
-                        name=use_name,
+                        name=use_short,
                         line=dict(color=COLOR_PALETTE[0], width=2.4),
-                        hovertemplate="%{x|%d %b %Y}: %{y:+.2f}%<extra></extra>",
+                        hovertemplate="%{fullData.name} · %{x|%d %b %Y}: %{y:+.2f}%<extra></extra>",
                     )
                 )
                 b_roll = b_res.get("rolling")
@@ -1062,18 +1061,20 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                             y=b_roll["values"],
                             mode="lines",
                             name=b_label,
-                            line=dict(color="#64748B", width=1.8, dash="dash"),
-                            hovertemplate=f"{b_label}: " + "%{y:+.2f}%<extra></extra>",
+                            line=dict(color="#94A3B8", width=1.8, dash="dash"),
+                            hovertemplate="%{fullData.name}: %{y:+.2f}%<extra></extra>",
                         )
                     )
                 fig_r.add_hline(y=0.0, line_dash="dot", line_color="rgba(148,163,184,0.55)")
                 style_plotly_fig(
                     fig_r,
                     title=f"Rolling {win_lbl} {'CAGR' if is_cagr_win else 'Return'} (%)",
-                    height=340,
+                    height=370,
                 )
+                fig_r.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_r.update_yaxes(title_text="%")
                 st.plotly_chart(fig_r, width="stretch")
+                st.caption(f"Fund: **{use_name}** · Median {roll['median_pct']:+.2f}% vs. {b_label}")
             else:
                 st.caption(f"Switch window to **6M** / **1Y** or pick a fund with ≥{win_lbl} history to view rolling curves.")
 
@@ -1087,9 +1088,9 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         mode="lines",
                         fill="tozeroy",
                         fillcolor="rgba(220, 38, 38, 0.14)",
-                        name=use_name,
+                        name=use_short,
                         line=dict(color=LOSS_COLOR, width=2.0),
-                        hovertemplate="%{x|%d %b %Y}: %{y:.2f}%<extra></extra>",
+                        hovertemplate="%{fullData.name} · %{x|%d %b %Y}: %{y:.2f}%<extra></extra>",
                     )
                 )
                 b_dd = b_res.get("drawdown")
@@ -1100,17 +1101,19 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                             y=b_dd["values"],
                             mode="lines",
                             name=b_label,
-                            line=dict(color="#64748B", width=1.5, dash="dash"),
-                            hovertemplate=f"{b_label}: " + "%{y:.2f}%<extra></extra>",
+                            line=dict(color="#94A3B8", width=1.5, dash="dash"),
+                            hovertemplate="%{fullData.name}: %{y:.2f}%<extra></extra>",
                         )
                     )
                 style_plotly_fig(
                     fig_dd,
-                    title=f"Underwater Drawdown (Peak {dd['peak_date']} → Trough {dd['trough_date']})",
-                    height=340,
+                    title="Underwater Drawdown (%)",
+                    height=370,
                 )
+                fig_dd.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_dd.update_yaxes(title_text="Drawdown %")
                 st.plotly_chart(fig_dd, width="stretch")
+                st.caption(f"Worst fall: **{dd['max_dd_pct']:.2f}%** (Peak {dd['peak_date']} → Trough {dd['trough_date']})")
         return False
 
     _run_section_with_live_poll("_poll_rolling_lab", _sec4_rolling_lab)

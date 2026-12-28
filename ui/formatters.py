@@ -224,7 +224,7 @@ hr {
 }
 .ui-card-sub {
     font-size: 0.75rem;
-    opacity: 0.66;
+    opacity: 0.76;
 }
 .seg-track {
     display: flex;
@@ -250,10 +250,10 @@ hr {
 .bd-row:last-child { margin-bottom: 0.05rem; }
 .bd-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.28rem; flex-wrap: nowrap; }
 .bd-name { font-size: 0.83rem; font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.bd-cnt { opacity: 0.55; font-size: 0.75rem; font-weight: 500; }
+.bd-cnt { opacity: 0.72; font-size: 0.75rem; font-weight: 500; }
 .bd-nums { display: flex; align-items: center; gap: 0.48rem; font-variant-numeric: tabular-nums; flex-shrink: 0; }
-.bd-wt { font-size: 0.75rem; opacity: 0.68; min-width: 38px; text-align: right; }
-.bd-val { font-size: 0.83rem; font-weight: 680; min-width: 68px; text-align: right; }
+.bd-wt { font-size: 0.75rem; opacity: 0.76; min-width: 40px; text-align: right; }
+.bd-val { font-size: 0.83rem; font-weight: 680; min-width: 78px; text-align: right; white-space: nowrap; }
 .bd-nums .kpi-pill { min-width: 62px; justify-content: center; }
 .bd-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); overflow: hidden; }
 .bd-fill { height: 100%; border-radius: 999px; }
@@ -312,7 +312,7 @@ hr {
     font-weight: 650;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    opacity: 0.68;
+    opacity: 0.76;
     margin-bottom: 0.4rem;
     white-space: nowrap;
     overflow: hidden;
@@ -468,8 +468,7 @@ hr {
     border: 1px solid rgba(148, 163, 184, 0.18);
     border-radius: 10px;
 }
-[data-testid="stButtonGroup"] button[data-variant="segmented_control"],
-[data-testid="stSegmentedControl"] button {
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"] {
     min-width: max-content;
     justify-content: center;
     border-radius: 8px !important;
@@ -480,42 +479,37 @@ hr {
     white-space: nowrap !important;
     transition: all 0.15s ease;
 }
-[data-testid="stButtonGroup"] button[data-variant="segmented_control"][data-selected]:not([data-disabled]),
-[data-testid="stSegmentedControl"] button[aria-checked="true"],
-[data-testid="stSegmentedControl"] button[aria-pressed="true"],
-[data-testid="stSegmentedControl"] button[kind="segmented_controlActive"],
-[data-testid="stSegmentedControl"] button[data-testid="stBaseButton-segmented_controlActive"] {
-    background-color: rgba(59, 111, 216, 0.12) !important;
-    border-color: rgba(59, 111, 216, 0.45) !important;
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"][data-selected]:not([data-disabled]) {
+    background-color: rgba(59, 111, 216, 0.14) !important;
+    border-color: rgba(59, 111, 216, 0.48) !important;
     color: #3B6FD8 !important;
     box-shadow: 0 1px 3px rgba(59, 111, 216, 0.10);
 }
-[data-testid="stButtonGroup"] button[data-variant="segmented_control"]:hover:not([data-selected]),
-[data-testid="stSegmentedControl"] button:hover:not([aria-checked="true"]):not([aria-pressed="true"]) {
-    background-color: rgba(148, 163, 184, 0.11) !important;
+[data-testid="stButtonGroup"] button[data-variant="segmented_control"]:hover:not([data-selected]) {
+    background-color: rgba(148, 163, 184, 0.12) !important;
 }
-/* Rounded DataFrames, Expanders, Inputs, Buttons, Popovers & Form Submits — unified height */
+/* Rounded DataFrames, Expanders, Inputs, Buttons, Popovers & Form Submits — unified Streamlit 1.67+ height */
 [data-testid="stDataFrame"] {
-    border: 1px solid rgba(148, 163, 184, 0.16);
+    border: 1px solid rgba(148, 163, 184, 0.18);
     border-radius: 12px;
     overflow: hidden;
 }
 [data-testid="stExpander"] {
-    border: 1px solid rgba(148, 163, 184, 0.16) !important;
+    border: 1px solid rgba(148, 163, 184, 0.18) !important;
     border-radius: 12px !important;
     background: rgba(148, 163, 184, 0.025);
 }
-[data-baseweb="select"] > div, [data-baseweb="input"] > div {
+[data-testid="stSelectbox"] div[role="combobox"],
+[data-testid="stTextInput"] input,
+[data-testid="stNumberInput"] input {
     border-radius: 10px !important;
-    border-color: rgba(148, 163, 184, 0.22) !important;
-    min-height: 2.5rem;
 }
 .stButton > button,
 .stDownloadButton > button,
-[data-testid="stPopover"] > div > button,
+[data-testid="stPopoverButton"],
 button[kind="primaryFormSubmit"],
 button[kind="secondaryFormSubmit"] {
-    min-height: 2.5rem;
+    min-height: 2.45rem;
     border-radius: 10px;
     font-weight: 550;
     border-color: rgba(148, 163, 184, 0.24);
@@ -530,40 +524,6 @@ button[kind="secondaryFormSubmit"] {
 .stButton > button[kind="primary"]:hover {
     background-color: #315EC0 !important;
     border-color: #315EC0 !important;
-}
-[data-testid="stChatInput"] > div {
-    border-radius: 14px;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    padding: 0.35rem 0.5rem;
-}
-[data-testid="stChatInput"] textarea {
-    min-height: 74px !important;
-    font-size: 0.98rem !important;
-    line-height: 1.45 !important;
-    padding-top: 0.55rem !important;
-}
-.status-badge {
-    display: inline-block;
-    padding: 0.16rem 0.55rem;
-    border-radius: 999px;
-    font-size: 0.72rem;
-    font-weight: 650;
-    line-height: 1.4;
-}
-.badge-high {
-    background: rgba(22, 128, 92, 0.12);
-    color: #16805C;
-    border: 1px solid rgba(22, 128, 92, 0.28);
-}
-.badge-medium {
-    background: rgba(196, 132, 61, 0.12);
-    color: #B0722C;
-    border: 1px solid rgba(196, 132, 61, 0.28);
-}
-.badge-none {
-    background: rgba(194, 65, 75, 0.11);
-    color: #C2414B;
-    border: 1px solid rgba(194, 65, 75, 0.28);
 }
 </style>"""
     st.markdown(css, unsafe_allow_html=True)
@@ -755,19 +715,72 @@ def expand_extra_data_columns(
     return df, [extra_col_names[k] for k in extra_keys_ordered]
 
 
-def style_plotly_fig(fig: go.Figure, title: str = "", height: int = 380) -> go.Figure:
-    """Apply consistent modern styling to Plotly figures."""
+def short_scheme_name(name: str, max_len: int = 32) -> str:
+    """Shorten verbose AMFI scheme names cleanly for legends, dropdowns, and cards."""
+    import re
+
+    txt = str(name or "").strip()
+    if not txt:
+        return ""
+    txt = re.sub(r"\s*[-–]\s*(?:Direct|Regular)\s*(?:Plan)?\s*[-–]?\s*(?:Growth|IDCW|Dividend)?(?:\s*Option)?\s*$", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s+(?:Direct|Regular)\s+(?:Plan\s+)?(?:Growth|IDCW|Dividend)(?:\s+Option)?\s*$", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\bMutual\s+Fund\b", "MF", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\bFund\s*$", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s+", " ", txt).strip(" -–")
+    if len(txt) <= max_len:
+        return txt
+    cut = txt[: max_len - 1].rsplit(" ", 1)[0]
+    return (cut if len(cut) >= max_len // 2 else txt[: max_len - 1]).rstrip() + "…"
+
+
+def style_plotly_fig(
+    fig: go.Figure,
+    title: str = "",
+    height: int = 380,
+    hovermode: str = "x unified",
+) -> go.Figure:
+    """Apply consistent modern styling with legend BELOW plot so titles never collide with legends."""
     fig.update_layout(
-        title=dict(text=title, font=dict(size=15, family="Inter, system-ui, sans-serif"), x=0.0, xanchor="left") if title else None,
+        title=(
+            dict(
+                text=title,
+                font=dict(size=14, family="Inter, system-ui, sans-serif"),
+                x=0.0,
+                xanchor="left",
+                y=0.97,
+                yanchor="top",
+                pad=dict(b=8),
+            )
+            if title
+            else None
+        ),
         font=dict(family="Inter, system-ui, sans-serif", size=12),
         height=height,
-        margin=dict(l=16, r=16, t=46 if title else 20, b=16),
+        margin=dict(l=16, r=24, t=48 if title else 24, b=82),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
-        hovermode="x unified",
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.26,
+            xanchor="left",
+            x=0.0,
+            font=dict(size=11),
+            entrywidthmode="pixels",
+            tracegroupgap=8,
+        ),
+        hovermode=hovermode,
         hoverlabel=dict(font_size=12, font_family="Inter, system-ui, sans-serif"),
     )
-    fig.update_xaxes(showgrid=True, gridcolor="rgba(148, 163, 184, 0.10)", zeroline=False)
-    fig.update_yaxes(showgrid=True, gridcolor="rgba(148, 163, 184, 0.10)", zeroline=False)
+    x_cfg: dict[str, Any] = dict(
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.14)",
+        zeroline=False,
+        automargin=True,
+        tickangle=0,
+    )
+    if hovermode == "x unified":
+        x_cfg["nticks"] = 5
+    fig.update_xaxes(**x_cfg)
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(148, 163, 184, 0.14)", zeroline=False, automargin=True)
     return fig

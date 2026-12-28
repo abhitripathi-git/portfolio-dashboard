@@ -203,7 +203,9 @@ def _compute_portfolio_xirr_from_transactions(
     # Load baselines first so tx_net_qty_before tracks only transactions on/before each position's as_of_date
     try:
         baselines = query_holding_baselines(owner=owner, db_path=db_path) if include_equity else []
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to load holding_baselines for XIRR: %s", exc)
+        warnings.append("Holding baselines unavailable; XIRR may exclude opening cost basis.")
         baselines = []
     base_cutoff: dict[tuple[int, str], date] = {}
     for b in baselines:
@@ -302,14 +304,29 @@ def _compute_portfolio_xirr_from_transactions(
             if missing_val > 0:
                 eq_cfs.append((b_dt, -missing_val))
 
+    # Detect uncovered pre-history sells (ledger starts after historical buys, making XIRR mathematically invalid)
+    eq_pre_terminal_net = sum(cf for _, cf in eq_cfs)
+    mf_pre_terminal_net = sum(cf for _, cf in mf_cfs)
+    has_uncovered_eq_sells = eq_pre_terminal_net > 0 and equity_current_value > 0
+    has_uncovered_mf_sells = mf_pre_terminal_net > 0 and mf_current_value > 0
+
     equity_xirr: float | None = None
     if include_equity and eq_cfs and equity_current_value >= 0:
-        equity_xirr = compute_xirr(eq_cfs + [(as_of, equity_current_value)])
+        raw_eq = compute_xirr(eq_cfs + [(as_of, equity_current_value)])
+        if has_uncovered_eq_sells or (raw_eq is not None and abs(raw_eq) > 3.0):
+            warnings.append("Equity XIRR hidden: transaction history omits earlier pre-window buys (use TWR in Benchmarks).")
+        else:
+            equity_xirr = raw_eq
 
     overall_xirr = equity_xirr
     if include_mf and mf_cfs:
         combined_cfs = eq_cfs + mf_cfs + [(as_of, (equity_current_value if include_equity else 0.0) + mf_current_value)]
-        overall_xirr = compute_xirr(combined_cfs)
+        raw_ov = compute_xirr(combined_cfs)
+        if has_uncovered_eq_sells or has_uncovered_mf_sells or (raw_ov is not None and abs(raw_ov) > 3.0):
+            warnings.append("Portfolio XIRR hidden: transaction history omits earlier pre-window buys (use TWR in Benchmarks).")
+            overall_xirr = None
+        else:
+            overall_xirr = raw_ov
     elif include_mf and mf_current_value > 0 and not mf_cfs and eq_cfs:
         warnings.append("MF transaction history unavailable; XIRR reflects equity cashflows only.")
 
@@ -1097,6 +1114,7 @@ def _simulate_transactions_vs_benchmark(
             qmap[sym] = float(bq) * factor
 
     tx_idx = 0
+    rollback_by_aid: dict[int | None, list[dict[str, Any]]] = {}
     for tx in norm_txs:
         aid = tx.get("account_id")
         if account_baselines and aid in account_baselines:
@@ -1106,22 +1124,27 @@ def _simulate_transactions_vs_benchmark(
                     if tx["adj_price"] > 0:
                         last_known_price[tx["symbol"]] = tx["adj_price"]
                 elif tx["date"] <= b_date:
-                    qmap = acct_qty_map.setdefault(aid, {})
-                    sym = tx["symbol"]
-                    if tx["adj_price"] > 0:
-                        last_known_price[sym] = tx["adj_price"]
-                    if tx["side"] == "SPLIT" and tx.get("split_ratio") and float(tx["split_ratio"]) > 0:
-                        qmap[sym] = qmap.get(sym, 0.0) / float(tx["split_ratio"])
-                    elif tx["side"] in ("BUY", "BONUS", "SPLIT"):
-                        qmap[sym] = qmap.get(sym, 0.0) - tx["adj_qty"]
-                    elif tx["side"] == "SELL":
-                        qmap[sym] = qmap.get(sym, 0.0) + tx["adj_qty"]
+                    rollback_by_aid.setdefault(aid, []).append(tx)
             else:
                 if b_date < tx["date"] < first_day:
                     apply_tx(tx)
         else:
             if tx["date"] < first_day:
                 apply_tx(tx)
+
+    # Invert baseline-window transactions in REVERSE chronological order so SPLIT division undoes multiplication accurately
+    for aid, r_txs in rollback_by_aid.items():
+        qmap = acct_qty_map.setdefault(aid, {})
+        for tx in reversed(r_txs):
+            sym = tx["symbol"]
+            if tx["adj_price"] > 0:
+                last_known_price[sym] = tx["adj_price"]
+            if tx["side"] == "SPLIT" and tx.get("split_ratio") and float(tx["split_ratio"]) > 0:
+                qmap[sym] = qmap.get(sym, 0.0) / float(tx["split_ratio"])
+            elif tx["side"] in ("BUY", "BONUS", "SPLIT"):
+                qmap[sym] = qmap.get(sym, 0.0) - tx["adj_qty"]
+            elif tx["side"] == "SELL":
+                qmap[sym] = qmap.get(sym, 0.0) + tx["adj_qty"]
 
     for qmap in acct_qty_map.values():
         for sym in list(qmap.keys()):
@@ -1344,7 +1367,7 @@ def _simulate_holdings_vs_benchmark(
 
     v0 = val_on(calendar[0])
     b0 = float(aligned_bench.iloc[0]) if aligned_bench is not None and float(aligned_bench.iloc[0]) > 0 else None
-    bench_units = (v0 / 100.0) if (b0 and v0 > 0) else 0.0
+    bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
 
     timeseries: list[dict[str, Any]] = []
     for ts in calendar:
@@ -1949,7 +1972,7 @@ def compare_mf_vs_benchmark(
     v0 = sum(prev_vals.values())
     net_inv = v0
     b0 = float(aligned_bench.iloc[0]) if (aligned_bench is not None and not aligned_bench.dropna().empty and float(aligned_bench.iloc[0]) > 0) else None
-    bench_units = (v0 / 100.0) if (b0 and v0 > 0) else 0.0
+    bench_units = (v0 / b0) if (b0 and v0 > 0) else 0.0
     twr_index = 100.0
     xirr_p_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if v0 > 0 else []
     xirr_b_cfs: list[tuple[date, float]] = [(calendar[0].date(), -v0)] if (v0 > 0 and b0) else []

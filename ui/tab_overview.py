@@ -32,6 +32,7 @@ from ui.formatters import (
     format_inr,
     format_inr_compact,
     format_pct,
+    short_scheme_name,
 )
 from ui.sidebar import SidebarSelection
 
@@ -297,7 +298,7 @@ def render_overview_tab(snapshot: dict[str, Any], selection: SidebarSelection) -
     else:
         top_rows = [
             {
-                "label": str(h.get("symbol")) if h.get("asset_class") == "EQUITY" else str(h.get("scheme_name", ""))[:30],
+                "label": str(h.get("symbol")) if h.get("asset_class") == "EQUITY" else short_scheme_name(str(h.get("scheme_name", "")), max_len=28),
                 "current": float(h.get("current_value", 0.0)),
                 "invested": float(h.get("invested_value", 0.0)),
                 "weight_pct": float(h.get("weight_pct", 0.0)),

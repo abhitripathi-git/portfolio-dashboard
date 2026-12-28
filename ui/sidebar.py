@@ -46,7 +46,7 @@ def _trigger_ui_restart(message: str = "Restarting dashboard server…") -> None
         "font-family:system-ui,-apple-system,sans-serif;gap:0.5rem;backdrop-filter:blur(6px);}"
         "</style>"
         "<div id='__agy_restart_ov'>"
-        f"<div style='font-size:1.15rem;font-weight:600;'>{message}</div>"
+        f"<div style='font-size:1.15rem;font-weight:600;'>{html.escape(message)}</div>"
         "<div style='font-size:0.88rem;opacity:0.75;'>Waiting for fresh server process &amp; reloading automatically</div>"
         "</div>"
         "<script>(function(){"

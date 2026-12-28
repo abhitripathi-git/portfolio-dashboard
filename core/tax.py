@@ -832,7 +832,7 @@ def compute_non_5paisa_realized_cg(
         except Exception:
             ex = {}
         # Never mix raw USD transactions into INR capital gains without trade-date FX
-        if str(ex.get("currency") or "").upper() == "USD":
+        if str(ex.get("cost_currency") or ex.get("currency") or "").strip().upper() == "USD":
             skipped_usd.add(key[1])
             continue
 

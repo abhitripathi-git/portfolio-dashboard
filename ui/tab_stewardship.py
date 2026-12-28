@@ -14,6 +14,7 @@ from core.mf_stewardship import (
     build_mf_intelligence_prompt_packet,
 )
 from ui.data_service import get_data_version
+from ui.formatters import short_scheme_name
 from ui.sidebar import SidebarSelection
 
 
@@ -64,7 +65,7 @@ def render_stewardship_tab(
             chosen_single = st.selectbox(
                 "Focus Fund",
                 options=active_names,
-                format_func=lambda s: s.split(" - ")[0].replace(" Fund", "").strip(),
+                format_func=lambda s: short_scheme_name(s, max_len=34),
                 key="steward_single_fund",
             )
             focus_schemes = [chosen_single] if chosen_single else None
@@ -215,7 +216,12 @@ def _render_minimal_summary_and_prompt(
             st.rerun()
 
         if active_funds:
-            sel_scheme = st.selectbox("Fund", options=[f["scheme_name"] for f in active_funds], key="thesis_edit_scheme")
+            sel_scheme = st.selectbox(
+                "Fund",
+                options=[f["scheme_name"] for f in active_funds],
+                format_func=lambda s: short_scheme_name(s, max_len=40),
+                key="thesis_edit_scheme",
+            )
             existing = theses.get(sel_scheme.upper()) or {}
             with st.form(f"thesis_baseline_form_{sel_scheme}", clear_on_submit=False):
                 role = st.text_input("Role", value=str(existing.get("role") or ""), key=f"thesis_role_{sel_scheme}")
