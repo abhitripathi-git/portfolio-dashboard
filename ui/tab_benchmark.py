@@ -912,7 +912,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         )
         lab_mf_opts: list[tuple[str, str]] = []
         seen_codes: set[str] = set()
-        for m in mf_rows:
+        for m in mf_holdings:
             code = str(m.get("amfi_code") or "").strip()
             sname = str(m.get("scheme_name") or "").strip()
             if code.isdigit() and code not in seen_codes:
