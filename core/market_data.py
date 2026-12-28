@@ -939,8 +939,9 @@ def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | N
 
     target_tokens = set(target_norm.split())
     core_target = target_tokens - _SCHEME_STOPWORDS
-    wants_direct = "direct" in target_tokens
     wants_regular = "regular" in target_tokens
+    # Default to Direct Plan unless the caller explicitly specifies Regular
+    wants_direct = ("direct" in target_tokens) or not wants_regular
     wants_idcw = bool(target_tokens & {"idcw", "dividend", "div"})
 
     best_code: str | None = None
@@ -973,6 +974,8 @@ def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | N
             score += 0.15
         if not wants_idcw and (cand_tokens & {"idcw", "dividend"}):
             score -= 0.15
+        elif not wants_idcw and "growth" in cand_tokens:
+            score += 0.08
         elif wants_idcw and (cand_tokens & {"idcw", "dividend"}):
             score += 0.10
 

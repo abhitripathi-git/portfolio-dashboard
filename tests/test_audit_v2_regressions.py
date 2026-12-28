@@ -998,6 +998,17 @@ def test_tri_benchmark_capture_ratios_and_calendar_years(monkeypatch: pytest.Mon
     assert cy[1]["label"] == "2023" and cy[1]["is_partial"] is False
     assert cy[1]["excess_pct"] == pytest.approx(cy[1]["fund_ret_pct"] - cy[1]["bm_ret_pct"], abs=0.02)
 
+    # 4. _best_scheme_match defaults to Direct Plan - Growth when plan/option omitted
+    from core.market_data import _best_scheme_match
+    choices = {
+        "100001": "Sample Flexi Cap Fund - Regular Plan - Growth",
+        "100002": "Sample Flexi Cap Fund - Direct Plan - IDCW",
+        "100003": "Sample Flexi Cap Fund - Direct Plan - Growth",
+    }
+    assert _best_scheme_match("Sample Flexi Cap Fund", choices) == "100003"
+    assert _best_scheme_match("Sample Flexi Cap Fund Regular Plan Growth", choices) == "100001"
+
+
 
 
 
