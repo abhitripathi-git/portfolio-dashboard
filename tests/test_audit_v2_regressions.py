@@ -467,7 +467,7 @@ def test_all_seven_tabs_render_cleanly_apptest(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr("app.trigger_startup_smart_sync", lambda *_a, **_kw: None)
     monkeypatch.setattr(analytics, "fetch_mf_historical_nav", lambda *_a, **_kw: ser)
     monkeypatch.setattr(analytics, "fetch_benchmark_series", lambda *_a, **_kw: ser)
-    monkeypatch.setattr(tb, "request_or_peek_bg_task", lambda k, fn, **_kw: (fn(), None, False) if k[0] == "roll_lab" else (None, None, False))
+    monkeypatch.setattr(tb, "request_or_peek_bg_task", lambda k, fn, **_kw: (fn(), None, False) if k[0] in ("roll_lab", "roll_lab_combined_mf") else (None, None, False))
 
     app_file = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(app_file, default_timeout=25).run()
@@ -918,6 +918,40 @@ def test_no_undefined_names_across_codebase() -> None:
         if errs:
             found[str(p.relative_to(root))] = errs
     assert not found, f"Undefined names detected: {found}"
+
+
+def test_combined_mf_rolling_index_no_launch_jump(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pandas as pd
+    from core import analytics as A
+
+    # Fund A runs flat 100 -> 100 across 10 days (with datetime64[s]); Fund B launches on day 5 at NAV 500 with huge units
+    d_all = pd.date_range("2025-01-01", periods=10, freq="D")
+    s_a = pd.Series([100.0] * 10, index=d_all.as_unit("s"))
+    s_b = pd.Series([500.0, 550.0, 550.0, 550.0, 550.0], index=d_all[5:].as_unit("us"))
+
+    # If Fund B caused a launch jump on day 5, index would leap above 100 immediately on day 5
+    idx = A._build_combined_mf_index_series({"111": s_a, "222": s_b}, {"111": 1.0, "222": 100.0})
+    assert float(idx.iloc[5]) == pytest.approx(100.0, abs=1e-6)
+    # On day 6, Fund B rises +10% at ~99.8% weight -> combined rises ~+9.98%
+    assert float(idx.iloc[6]) > 109.5
+
+    # Full builder skips non-AMFI funds cleanly and returns valid stats
+    monkeypatch.setattr(A, "fetch_mf_historical_nav", lambda code, *a, **kw: s_a if code == "111" else s_b)
+    monkeypatch.setattr(A, "fetch_benchmark_series", lambda *a, **kw: s_a)
+    res = A.build_combined_mf_rolling_drawdown_lab(
+        mf_holdings=[
+            {"amfi_code": "111", "scheme_name": "Fund A", "units": 1.0},
+            {"amfi_code": "222", "scheme_name": "Fund B", "units": 100.0},
+            {"amfi_code": "PPFAS_GIFT", "scheme_name": "PPFAS GIFT City", "units": 10.0},
+        ],
+        benchmark_key="NIFTY_500",
+        window_label="1Y",
+    )
+    assert res["included_count"] == 2
+    assert res["total_amfi_count"] == 2
+    assert res["skipped_non_amfi"] == ["PPFAS GIFT City"]
+    assert res["fund"]["has_data"] is True
+
 
 
 

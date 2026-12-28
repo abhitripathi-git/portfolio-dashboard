@@ -2973,3 +2973,144 @@ def build_rolling_drawdown_lab(
         "fund": fund_res,
         "benchmark": bm_res,
     }
+
+
+def _build_combined_mf_index_series(
+    nav_map: dict[str, pd.Series],
+    units_map: dict[str, float],
+) -> pd.Series:
+    """Build a vectorized, launch-jump-free Base-100 MF portfolio index weighted by prior-day value.
+
+    Funds with later launch dates contribute 0 return/weight on their launch day so adding a newer
+    fund never creates an artificial jump in rolling returns or drawdowns.
+    """
+    import numpy as np
+
+    clean_navs: dict[str, pd.Series] = {}
+    for code, ser in nav_map.items():
+        u = float(units_map.get(code) or 0.0)
+        if u <= 0 or ser is None or ser.empty:
+            continue
+        s = pd.to_numeric(ser, errors="coerce")
+        vals = s.to_numpy(dtype=float)
+        s = s[np.isfinite(vals) & (vals > 0)]
+        if s.empty:
+            continue
+        idx = pd.to_datetime(s.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        s = pd.Series(s.to_numpy(dtype=float), index=idx.normalize().astype("datetime64[ns]")).sort_index()
+        s = s[~s.index.duplicated(keep="last")]
+        clean_navs[code] = s
+
+    if not clean_navs:
+        return pd.Series(dtype=float)
+
+    # Align on union of AMFI dates; ffill only forward (leaves pre-launch as NaN!)
+    nav_df = pd.DataFrame(clean_navs).sort_index().ffill()
+    if nav_df.empty:
+        return pd.Series(dtype=float)
+
+    units_ser = pd.Series({c: float(units_map[c]) for c in nav_df.columns})
+    val_df = nav_df.mul(units_ser, axis=1)
+    prev_val = val_df.shift(1)
+    ret_df = nav_df.pct_change(fill_method=None)
+
+    valid = ret_df.notna() & prev_val.notna() & (prev_val > 0)
+    w_num = (prev_val.where(valid, 0.0) * ret_df.where(valid, 0.0)).sum(axis=1)
+    w_den = prev_val.where(valid, 0.0).sum(axis=1)
+    port_ret = np.where(w_den.to_numpy(dtype=float) > 0.0, w_num.to_numpy(dtype=float) / np.where(w_den.to_numpy(dtype=float) > 0.0, w_den.to_numpy(dtype=float), 1.0), 0.0)
+    port_ret = np.where(np.isfinite(port_ret) & (port_ret > -0.99), port_ret, 0.0)
+    idx_vals = 100.0 * np.cumprod(1.0 + port_ret)
+    return pd.Series(idx_vals, index=nav_df.index, dtype=float, name="COMBINED_MF")
+
+
+def build_combined_mf_rolling_drawdown_lab(
+    mf_holdings: list[dict[str, Any]],
+    benchmark_key: str = "NIFTY_500",
+    window_years: int = 1,
+    window_label: str | None = None,
+) -> dict[str, Any]:
+    """Fetch all held AMFI MF NAV histories in parallel and compute Combined MF rolling + drawdown stats."""
+    units_by_code: dict[str, float] = {}
+    name_by_code: dict[str, str] = {}
+    skipped_non_amfi: list[str] = []
+    for m in mf_holdings or []:
+        code = str(m.get("amfi_code") or "").strip()
+        sname = str(m.get("scheme_name") or "").strip()
+        units = float(m.get("units") if m.get("units") is not None else (m.get("quantity") or 0.0))
+        if units <= 0:
+            continue
+        if not code.isdigit():
+            if sname:
+                skipped_non_amfi.append(sname)
+            continue
+        units_by_code[code] = units_by_code.get(code, 0.0) + units
+        name_by_code.setdefault(code, sname or f"AMFI {code}")
+
+    if not units_by_code:
+        raise ValueError("No numeric AMFI-coded mutual funds found in current scope.")
+
+    win_map = {"6M": 182, "1Y": 365, "3Y": 1095}
+    eff_label = window_label if window_label in win_map else ("3Y" if int(window_years) >= 3 else "1Y")
+    win_days = win_map[eff_label]
+    end_iso = date.today().isoformat()
+
+    nav_map: dict[str, pd.Series] = {}
+    bm_ser = pd.Series(dtype=float)
+    pool = ThreadPoolExecutor(max_workers=min(8, len(units_by_code) + 1))
+    timed_out = False
+    try:
+        f_mfs = {
+            code: pool.submit(fetch_mf_historical_nav, code, name_by_code[code], "2013-01-01", end_iso)
+            for code in units_by_code
+        }
+        f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
+        for code, fut in f_mfs.items():
+            try:
+                ser = fut.result(timeout=20)
+                if ser is not None and not ser.empty:
+                    nav_map[code] = ser
+            except TimeoutError:
+                timed_out = True
+                logger.warning("AMFI NAV fetch timed out in Combined MF Rolling Lab (%s)", code)
+            except Exception as exc:
+                logger.warning("AMFI NAV fetch failed in Combined MF Rolling Lab (%s): %s", code, exc)
+        try:
+            bm_ser = f_bm.result(timeout=20)
+        except TimeoutError as exc:
+            timed_out = True
+            logger.warning("Benchmark fetch timed out in Combined MF Rolling Lab (%s): %s", benchmark_key, exc)
+        except Exception as exc:
+            logger.warning("Benchmark fetch failed in Combined MF Rolling Lab (%s): %s", benchmark_key, exc)
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
+    comb_ser = _build_combined_mf_index_series(nav_map, units_by_code)
+    if comb_ser.empty:
+        raise ValueError("No historical AMFI NAV data returned for held mutual funds.")
+
+    fund_res = compute_rolling_and_drawdown(comb_ser, window_days=win_days, window_label=eff_label)
+    bm_res = {"has_data": False, "rolling": None, "drawdown": None}
+    if bm_ser is not None and not bm_ser.empty and fund_res.get("start_date"):
+        bm_idx = pd.to_datetime(bm_ser.index)
+        if getattr(bm_idx, "tz", None) is not None:
+            bm_idx = bm_idx.tz_localize(None)
+        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx.astype("datetime64[ns]")).sort_index()
+        bm_aligned = bm_aligned.loc[pd.Timestamp(fund_res["start_date"]):]
+        if not bm_aligned.empty:
+            bm_res = compute_rolling_and_drawdown(bm_aligned, window_days=win_days, window_label=eff_label)
+
+    return {
+        "amfi_code": "__COMBINED_MF__",
+        "scheme_name": f"Combined MF Portfolio ({len(nav_map)}/{len(units_by_code)} AMFI funds)",
+        "included_count": len(nav_map),
+        "total_amfi_count": len(units_by_code),
+        "skipped_non_amfi": sorted(set(skipped_non_amfi)),
+        "benchmark_key": benchmark_key,
+        "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
+        "window_label": eff_label,
+        "window_days": win_days,
+        "fund": fund_res,
+        "benchmark": bm_res,
+    }

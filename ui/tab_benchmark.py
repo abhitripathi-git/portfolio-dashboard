@@ -12,6 +12,7 @@ import streamlit as st
 
 from config import BENCHMARKS
 from core.analytics import (
+    build_combined_mf_rolling_drawdown_lab,
     build_mf_peer_comparison,
     build_rolling_drawdown_lab,
     compare_combined_portfolio_vs_benchmark,
@@ -925,6 +926,8 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             if code.isdigit() and code not in seen_codes:
                 seen_codes.add(code)
                 lab_mf_opts.append((code, f"{sname} ({code})"))
+        if lab_mf_opts:
+            lab_mf_opts.insert(0, ("__COMBINED_MF__", f"Combined MF Portfolio ({len(lab_mf_opts)} AMFI funds)"))
 
         l1, l2, l3, l4 = st.columns([2.1, 0.95, 1.25, 1.0], vertical_alignment="bottom")
         with l1:
@@ -960,26 +963,43 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 key="roll_lab_win",
             ) or "1Y"
 
+        is_combined_mf = (not custom_amfi) and picked[0] == "__COMBINED_MF__"
         use_code = custom_amfi if custom_amfi else picked[0]
-        use_name = f"AMFI {custom_amfi}" if custom_amfi else picked[1].rsplit(" (", 1)[0]
-        use_short = short_scheme_name(use_name, max_len=28)
+        use_name = (
+            picked[1]
+            if is_combined_mf
+            else (f"AMFI {custom_amfi}" if custom_amfi else picked[1].rsplit(" (", 1)[0])
+        )
+        use_short = "Combined MF" if is_combined_mf else short_scheme_name(use_name, max_len=28)
         is_cagr_win = win_lbl == "3Y"
 
-        if not use_code.isdigit():
+        if not is_combined_mf and not use_code.isdigit():
             st.warning("Enter a valid numeric AMFI scheme code (e.g., `151753`).")
             return False
 
-        lab_bg_key = ("roll_lab", use_code, lab_bm, win_lbl, version)
-        lab_res, lab_err, lab_running = request_or_peek_bg_task(
-            lab_bg_key,
-            lambda: build_rolling_drawdown_lab(
-                amfi_code=use_code,
-                scheme_name=use_name,
-                benchmark_key=lab_bm,
-                window_label=win_lbl,
-            ),
-            quick_wait=0.35,
-        )
+        if is_combined_mf:
+            lab_bg_key = ("roll_lab_combined_mf", selection.owner, selection.account_id, lab_bm, win_lbl, version)
+            lab_res, lab_err, lab_running = request_or_peek_bg_task(
+                lab_bg_key,
+                lambda: build_combined_mf_rolling_drawdown_lab(
+                    mf_holdings=mf_holdings,
+                    benchmark_key=lab_bm,
+                    window_label=win_lbl,
+                ),
+                quick_wait=0.35,
+            )
+        else:
+            lab_bg_key = ("roll_lab", use_code, lab_bm, win_lbl, version)
+            lab_res, lab_err, lab_running = request_or_peek_bg_task(
+                lab_bg_key,
+                lambda: build_rolling_drawdown_lab(
+                    amfi_code=use_code,
+                    scheme_name=use_name,
+                    benchmark_key=lab_bm,
+                    window_label=win_lbl,
+                ),
+                quick_wait=0.35,
+            )
         if lab_running:
             st.info("Computing rolling returns & drawdown curves in background...")
             return True
@@ -1078,7 +1098,14 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_r.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_r.update_yaxes(title_text="%")
                 st.plotly_chart(fig_r, width="stretch")
-                st.caption(f"Fund: **{use_name}** · Median {roll['median_pct']:+.2f}% vs. {b_label}")
+                comb_note = (
+                    " · Backcast uses current holdings (active funds only prior to launch; ignores sold funds)"
+                    if is_combined_mf
+                    else ""
+                )
+                if is_combined_mf and lab_res.get("skipped_non_amfi"):
+                    comb_note += f" · Excludes non-AMFI: {', '.join(lab_res['skipped_non_amfi'][:3])}"
+                st.caption(f"Fund: **{use_name}** · Median {roll['median_pct']:+.2f}% vs. {b_label}{comb_note}")
             else:
                 st.caption(f"Switch window to **6M** / **1Y** or pick a fund with ≥{win_lbl} history to view rolling curves.")
 
