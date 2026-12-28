@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import html
 import math
 from typing import Any
 
@@ -1009,8 +1010,11 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         f_res = lab_res["fund"]
         b_res = lab_res["benchmark"]
+        cmp_stats = lab_res.get("comparison")
         roll = f_res.get("rolling")
+        b_roll = b_res.get("rolling")
         dd = f_res.get("drawdown")
+        b_dd = b_res.get("drawdown")
         b_label = lab_res["benchmark_label"]
 
         if dd:
@@ -1063,6 +1067,26 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 "Showing underwater drawdown below."
             )
 
+        # Crisp 1-line verdict strip (instant answer: how often did the fund beat the benchmark?)
+        verdict_pills: list[str] = []
+        if cmp_stats:
+            bp = float(cmp_stats["beat_pct"])
+            bp_tone = "ok" if bp >= 55.0 else ("warn" if bp >= 45.0 else "info")
+            verdict_pills.append(
+                f'<span class="attn-pill {bp_tone}">Beat {html.escape(b_label)} in <b>{bp:.1f}%</b> of {win_lbl} windows ({cmp_stats["overlap_count"]}d)</span>'
+            )
+            em = float(cmp_stats["excess_median_pct"])
+            em_tone = "ok" if em > 0 else "warn"
+            verdict_pills.append(
+                f'<span class="attn-pill {em_tone}">Median Edge: <b>{em:+.2f}%</b></span>'
+            )
+        if dd and b_dd:
+            verdict_pills.append(
+                f'<span class="attn-pill info">Current DD: {dd.get("current_dd_pct", 0):.1f}% vs {html.escape(b_label)} {b_dd.get("current_dd_pct", 0):.1f}%</span>'
+            )
+        if verdict_pills:
+            st.markdown(f'<div class="attn-strip">{"".join(verdict_pills)}</div>', unsafe_allow_html=True)
+
         c_left, c_right = st.columns(2, gap="medium")
         with c_left:
             if roll:
@@ -1098,14 +1122,6 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_r.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_r.update_yaxes(title_text="%")
                 st.plotly_chart(fig_r, width="stretch")
-                comb_note = (
-                    " · Backcast uses current holdings (active funds only prior to launch; ignores sold funds)"
-                    if is_combined_mf
-                    else ""
-                )
-                if is_combined_mf and lab_res.get("skipped_non_amfi"):
-                    comb_note += f" · Excludes non-AMFI: {', '.join(lab_res['skipped_non_amfi'][:3])}"
-                st.caption(f"Fund: **{use_name}** · Median {roll['median_pct']:+.2f}% vs. {b_label}{comb_note}")
             else:
                 st.caption(f"Switch window to **6M** / **1Y** or pick a fund with ≥{win_lbl} history to view rolling curves.")
 
@@ -1144,10 +1160,70 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_dd.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_dd.update_yaxes(title_text="Drawdown %")
                 st.plotly_chart(fig_dd, width="stretch")
-                st.caption(
-                    f"Worst fall: **{dd['max_dd_pct']:.2f}%** (Peak {dd['peak_date']} → Trough {dd['trough_date']}, "
-                    f"Ulcer {dd.get('ulcer_index', 0):.2f}) · Yahoo index benchmarks are **PRI (ex-dividends)**."
-                )
+
+        # Ultra-clean side-by-side Fund vs Benchmark scorecard (exact numbers, zero clutter)
+        def _fmt_edge(val: float | None, suffix: str = "%", higher_is_better: bool = True) -> str:
+            if val is None:
+                return "—"
+            good = val > 0.005 if higher_is_better else val < -0.005
+            bad = val < -0.005 if higher_is_better else val > 0.005
+            cls = "cmp-pos" if good else ("cmp-neg" if bad else "")
+            return f'<span class="{cls}">{val:+.2f}{suffix}</span>' if suffix == "%" else (
+                f'<span class="{cls}">{val:+.1f}{suffix}</span>' if "pts" in suffix else f'<span class="{cls}">{val:+.2f}</span>'
+            )
+
+        if dd:
+            f_med = f"{roll['median_pct']:+.2f}%" if roll else "—"
+            b_med = f"{b_roll['median_pct']:+.2f}%" if b_roll else "—"
+            f_min = f"{roll['min_pct']:+.1f}%" if roll else "—"
+            b_min = f"{b_roll['min_pct']:+.1f}%" if b_roll else "—"
+            f_max = f"{roll['max_pct']:+.1f}%" if roll else "—"
+            b_max = f"{b_roll['max_pct']:+.1f}%" if b_roll else "—"
+            f_neg = f"{roll['neg_pct']:.1f}%" if roll else "—"
+            b_neg = f"{b_roll['neg_pct']:.1f}%" if b_roll else "—"
+            f_mdd = f"{dd['max_dd_pct']:.2f}%"
+            b_mdd = f"{b_dd['max_dd_pct']:.2f}%" if b_dd else "—"
+            f_ulc = f"{dd.get('ulcer_index', 0.0):.2f}"
+            b_ulc = f"{b_dd.get('ulcer_index', 0.0):.2f}" if b_dd else "—"
+
+            e_med = _fmt_edge(cmp_stats["excess_median_pct"]) if cmp_stats else (_fmt_edge(roll["median_pct"] - b_roll["median_pct"]) if (roll and b_roll) else "—")
+            e_min = _fmt_edge(roll["min_pct"] - b_roll["min_pct"], "%") if (roll and b_roll) else "—"
+            e_max = _fmt_edge(roll["max_pct"] - b_roll["max_pct"], "%") if (roll and b_roll) else "—"
+            e_neg = _fmt_edge(roll["neg_pct"] - b_roll["neg_pct"], " pts", higher_is_better=False) if (roll and b_roll) else "—"
+            e_mdd = _fmt_edge(dd["max_dd_pct"] - b_dd["max_dd_pct"], "%", higher_is_better=True) if b_dd else "—"
+            e_ulc = _fmt_edge(float(dd.get("ulcer_index", 0.0)) - float(b_dd.get("ulcer_index", 0.0)), "", higher_is_better=False) if b_dd else "—"
+
+            bm_row_html = (
+                f"<tr><td>{html.escape(b_label)}</td><td>{b_med}</td><td>{b_min}</td><td>{b_max}</td><td>{b_neg}</td><td>{b_mdd}</td><td>{b_ulc}</td></tr>"
+                f'<tr class="cmp-edge"><td>Edge (Fund − BM)</td><td>{e_med}</td><td>{e_min}</td><td>{e_max}</td><td>{e_neg}</td><td>{e_mdd}</td><td>{e_ulc}</td></tr>'
+                if b_dd
+                else ""
+            )
+            st.markdown(
+                f'<div class="ui-card" style="padding:0.85rem 1.05rem;margin-top:0.25rem;">'
+                f'<div class="ui-card-head" style="margin-bottom:0.2rem;">'
+                f'<span class="ui-card-title">{html.escape(win_lbl)} Head-to-Head Scorecard</span>'
+                f'<span class="ui-card-sub">Green = better · Yahoo BM is PRI (ex-dividends)</span>'
+                f'</div>'
+                f'<div class="cmp-wrap"><table class="cmp-table">'
+                f'<thead><tr><th>Series</th><th>Median</th><th>Worst</th><th>Best</th><th>% Negative</th><th>Max Drop</th><th>Pain (Ulcer)</th></tr></thead>'
+                f'<tbody>'
+                f'<tr><td><b>{html.escape(use_short)}</b></td><td><b>{f_med}</b></td><td>{f_min}</td><td>{f_max}</td><td>{f_neg}</td><td>{f_mdd}</td><td>{f_ulc}</td></tr>'
+                f'{bm_row_html}'
+                f'</tbody></table></div></div>',
+                unsafe_allow_html=True,
+            )
+
+            foot_parts = [f"Worst fall: {dd['peak_date']} → {dd['trough_date']}"]
+            if b_dd and b_dd.get("peak_date"):
+                foot_parts.append(f"{b_label}: {b_dd['peak_date']} → {b_dd['trough_date']}")
+            if is_combined_mf:
+                foot_parts.append("Backcast uses current holdings (excludes sold funds; active funds only prior to launch)")
+                if lab_res.get("skipped_non_amfi"):
+                    foot_parts.append(f"Excludes non-AMFI: {', '.join(lab_res['skipped_non_amfi'][:3])}")
+            else:
+                foot_parts.append(f"Fund: {use_name}")
+            st.caption(" · ".join(foot_parts))
         return False
 
     _run_section_with_live_poll("_poll_rolling_lab", _sec4_rolling_lab)

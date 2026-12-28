@@ -275,6 +275,42 @@ hr {
 .attn-pill.warn { background: rgba(196, 132, 61, 0.14); color: #B0722C; border: 1px solid rgba(196, 132, 61, 0.30); }
 .attn-pill.info { background: rgba(59, 111, 216, 0.11); color: #3B6FD8; border: 1px solid rgba(59, 111, 216, 0.25); }
 .attn-pill.ok { background: rgba(22, 128, 92, 0.11); color: #16805C; border: 1px solid rgba(22, 128, 92, 0.25); }
+.cmp-wrap { overflow-x: auto; margin-top: 0.35rem; }
+.cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.83rem;
+    font-variant-numeric: tabular-nums;
+}
+.cmp-table th {
+    font-size: 0.71rem;
+    font-weight: 680;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.72;
+    padding: 0.45rem 0.65rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    text-align: right;
+    white-space: nowrap;
+}
+.cmp-table th:first-child, .cmp-table td:first-child { text-align: left; }
+.cmp-table td {
+    padding: 0.56rem 0.65rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    text-align: right;
+    white-space: nowrap;
+}
+.cmp-table tr:last-child td { border-bottom: none; }
+.cmp-table tr.cmp-edge td {
+    background: rgba(148, 163, 184, 0.06);
+    font-weight: 680;
+}
+.cmp-pos { color: #16805C; }
+.cmp-neg { color: #C2414B; }
+@media (prefers-color-scheme: dark) {
+    .cmp-pos { color: #34D399; }
+    .cmp-neg { color: #F87171; }
+}
 .nw-strip {
     display: flex;
     flex-wrap: wrap;

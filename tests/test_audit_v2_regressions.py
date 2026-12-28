@@ -952,6 +952,16 @@ def test_combined_mf_rolling_index_no_launch_jump(monkeypatch: pytest.MonkeyPatc
     assert res["skipped_non_amfi"] == ["PPFAS GIFT City"]
     assert res["fund"]["has_data"] is True
 
+    # Rolling comparison computes exact overlapping beat % and median edge
+    cmp_out = A._compute_rolling_comparison(
+        {"rolling": {"dates": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"], "values": [12.0, 8.0, 15.0, 10.0]}},
+        {"rolling": {"dates": ["2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"], "values": [10.0, 10.0, 6.0, 99.0]}},
+    )
+    assert cmp_out is not None
+    assert cmp_out["overlap_count"] == 3
+    assert cmp_out["beat_pct"] == pytest.approx(66.7, abs=0.1)
+    assert cmp_out["excess_median_pct"] == pytest.approx(4.0, abs=0.01)
+
 
 
 

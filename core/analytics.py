@@ -2908,6 +2908,36 @@ def compute_rolling_and_drawdown(
     }
 
 
+def _compute_rolling_comparison(
+    fund_res: dict[str, Any],
+    bm_res: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Compute apples-to-apples rolling outperformance stats on exact overlapping dates."""
+    f_roll = fund_res.get("rolling") if isinstance(fund_res, dict) else None
+    b_roll = bm_res.get("rolling") if isinstance(bm_res, dict) else None
+    if not f_roll or not b_roll:
+        return None
+    f_df = pd.DataFrame({
+        "dt": pd.to_datetime(f_roll["dates"]).normalize().astype("datetime64[ns]"),
+        "f_val": pd.to_numeric(f_roll["values"], errors="coerce"),
+    }).dropna()
+    b_df = pd.DataFrame({
+        "dt": pd.to_datetime(b_roll["dates"]).normalize().astype("datetime64[ns]"),
+        "b_val": pd.to_numeric(b_roll["values"], errors="coerce"),
+    }).dropna()
+    merged = f_df.merge(b_df, on="dt", how="inner")
+    if merged.empty:
+        return None
+    diff = merged["f_val"] - merged["b_val"]
+    return {
+        "overlap_count": int(len(merged)),
+        "beat_pct": round(float((diff > 0.0).mean() * 100.0), 1),
+        "excess_median_pct": round(float(diff.median()), 2),
+        "fund_median_pct": round(float(merged["f_val"].median()), 2),
+        "bm_median_pct": round(float(merged["b_val"].median()), 2),
+    }
+
+
 def build_rolling_drawdown_lab(
     amfi_code: str,
     scheme_name: str = "",
@@ -2972,6 +3002,7 @@ def build_rolling_drawdown_lab(
         "window_days": win_days,
         "fund": fund_res,
         "benchmark": bm_res,
+        "comparison": _compute_rolling_comparison(fund_res, bm_res),
     }
 
 
@@ -3113,4 +3144,5 @@ def build_combined_mf_rolling_drawdown_lab(
         "window_days": win_days,
         "fund": fund_res,
         "benchmark": bm_res,
+        "comparison": _compute_rolling_comparison(fund_res, bm_res),
     }
