@@ -720,5 +720,206 @@ def test_rolling_and_drawdown_domain_auditor_edge_cases() -> None:
     assert r_gap["rolling"] is None
 
 
+def test_no_undefined_names_across_codebase() -> None:
+    """Permanent static guard catching missing imports / NameErrors even inside unexecuted button callbacks."""
+    import ast
+    import builtins
+
+    bi = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__all__", "__path__", "__annotations__"}
+    root = Path(__file__).resolve().parent.parent
+
+    def _scan_file(p: Path) -> list[tuple[int, str]]:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        errs: list[tuple[int, str]] = []
+
+        class _V(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.scopes: list[set[str]] = [set(bi)]
+
+            def _bind(self, target: ast.AST) -> None:
+                if isinstance(target, ast.Name):
+                    self.scopes[-1].add(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for e in target.elts:
+                        self._bind(e)
+                elif isinstance(target, ast.Starred):
+                    self._bind(target.value)
+
+            def _prebind(self, stmts: list[ast.stmt]) -> None:
+                for n in stmts:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        self.scopes[-1].add(n.name)
+                    elif isinstance(n, ast.Import):
+                        for a in n.names:
+                            self.scopes[-1].add(a.asname or a.name.split(".")[0])
+                    elif isinstance(n, ast.ImportFrom):
+                        for a in n.names:
+                            if a.name != "*":
+                                self.scopes[-1].add(a.asname or a.name)
+                    elif isinstance(n, ast.Try):
+                        self._prebind(n.body)
+                        self._prebind(n.orelse)
+                        self._prebind(n.finalbody)
+                        for h in n.handlers:
+                            self._prebind(h.body)
+                    elif isinstance(n, ast.If):
+                        self._prebind(n.body)
+                        self._prebind(n.orelse)
+
+            def visit_Module(self, node: ast.Module) -> None:
+                self._prebind(node.body)
+                self.generic_visit(node)
+
+            def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                for d in node.decorator_list:
+                    self.visit(d)
+                for d in node.args.defaults:
+                    self.visit(d)
+                for d in node.args.kw_defaults:
+                    if d:
+                        self.visit(d)
+                self.scopes[-1].add(node.name)
+                self.scopes.append(set())
+                args = node.args
+                for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    self.scopes[-1].add(a.arg)
+                if args.vararg:
+                    self.scopes[-1].add(args.vararg.arg)
+                if args.kwarg:
+                    self.scopes[-1].add(args.kwarg.arg)
+
+                def _locals(stmts: list[ast.stmt]) -> None:
+                    for s in stmts:
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            self.scopes[-1].add(s.name)
+                        elif isinstance(s, ast.Import):
+                            for a in s.names:
+                                self.scopes[-1].add(a.asname or a.name.split(".")[0])
+                        elif isinstance(s, ast.ImportFrom):
+                            for a in s.names:
+                                if a.name != "*":
+                                    self.scopes[-1].add(a.asname or a.name)
+                        elif isinstance(s, ast.Assign):
+                            for t in s.targets:
+                                self._bind(t)
+                        elif isinstance(s, ast.AnnAssign) and s.value:
+                            self._bind(s.target)
+                        elif isinstance(s, ast.AugAssign):
+                            self._bind(s.target)
+                        elif isinstance(s, (ast.For, ast.AsyncFor)):
+                            self._bind(s.target)
+                            _locals(s.body)
+                            _locals(s.orelse)
+                        elif isinstance(s, (ast.With, ast.AsyncWith)):
+                            for it in s.items:
+                                if it.optional_vars:
+                                    self._bind(it.optional_vars)
+                            _locals(s.body)
+                        elif isinstance(s, ast.If):
+                            _locals(s.body)
+                            _locals(s.orelse)
+                        elif isinstance(s, ast.While):
+                            _locals(s.body)
+                            _locals(s.orelse)
+                        elif isinstance(s, ast.Try):
+                            _locals(s.body)
+                            _locals(s.orelse)
+                            _locals(s.finalbody)
+                            for h in s.handlers:
+                                if h.name:
+                                    self.scopes[-1].add(h.name)
+                                _locals(h.body)
+                        elif isinstance(s, ast.NamedExpr):
+                            self._bind(s.target)
+
+                _locals(node.body)
+                for s in node.body:
+                    self.visit(s)
+                self.scopes.pop()
+
+            visit_FunctionDef = _visit_func
+            visit_AsyncFunctionDef = _visit_func
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                self.scopes.append(set())
+                args = node.args
+                for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    self.scopes[-1].add(a.arg)
+                if args.vararg:
+                    self.scopes[-1].add(args.vararg.arg)
+                if args.kwarg:
+                    self.scopes[-1].add(args.kwarg.arg)
+                self.visit(node.body)
+                self.scopes.pop()
+
+            def _visit_comp(self, node: Any) -> None:
+                self.scopes.append(set())
+                for g in node.generators:
+                    self.visit(g.iter)
+                    self._bind(g.target)
+                    for cond in g.ifs:
+                        self.visit(cond)
+                if hasattr(node, "key"):
+                    self.visit(node.key)
+                    self.visit(node.value)
+                else:
+                    self.visit(node.elt)
+                self.scopes.pop()
+
+            visit_ListComp = _visit_comp
+            visit_SetComp = _visit_comp
+            visit_GeneratorExp = _visit_comp
+            visit_DictComp = _visit_comp
+
+            def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+                self.visit(node.value)
+                self._bind(node.target)
+
+            def visit_Assign(self, node: ast.Assign) -> None:
+                self.visit(node.value)
+                for t in node.targets:
+                    self._bind(t)
+
+            def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+                if node.value:
+                    self.visit(node.value)
+                self._bind(node.target)
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                for b in node.bases:
+                    self.visit(b)
+                self.scopes[-1].add(node.name)
+                self.scopes.append(set())
+                self._prebind(node.body)
+                for s in node.body:
+                    self.visit(s)
+                self.scopes.pop()
+
+            def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+                if node.type:
+                    self.visit(node.type)
+                if node.name:
+                    self.scopes[-1].add(node.name)
+                for s in node.body:
+                    self.visit(s)
+
+            def visit_Name(self, node: ast.Name) -> None:
+                if isinstance(node.ctx, ast.Load) and not any(node.id in sc for sc in self.scopes):
+                    errs.append((node.lineno, node.id))
+
+        _V().visit(tree)
+        return errs
+
+    found: dict[str, list[tuple[int, str]]] = {}
+    for p in sorted(root.rglob("*.py")):
+        if any(part in {".venv", "data", ".git", "__pycache__"} for part in p.parts):
+            continue
+        errs = _scan_file(p)
+        if errs:
+            found[str(p.relative_to(root))] = errs
+    assert not found, f"Undefined names detected: {found}"
+
+
+
 
 
