@@ -799,6 +799,14 @@ def test_rolling_and_drawdown_lab_vectorized(monkeypatch: pytest.MonkeyPatch):
     assert lab["fund"]["rolling"]["obs_count"] > 400
     assert lab["benchmark"]["rolling"]["obs_count"] > 400
 
+    # Test all datetime resolutions ([s], [ms], [us], [ns]) + 6M window (catches Pandas 3.x merge_asof bug)
+    for unit in ("s", "ms", "us", "ns"):
+        ser_u = pd.Series(vals, index=dates.astype(f"datetime64[{unit}]"))
+        r_6m = analytics.compute_rolling_and_drawdown(ser_u, window_days=182, window_label="6M")
+        assert r_6m["has_data"] is True
+        assert r_6m["window_label"] == "6M"
+        assert r_6m["rolling"]["obs_count"] > 600
+
     with pytest.raises(ValueError, match="numeric AMFI"):
         analytics.build_rolling_drawdown_lab("INVALID")
 

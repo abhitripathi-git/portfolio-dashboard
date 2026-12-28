@@ -919,7 +919,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 seen_codes.add(code)
                 lab_mf_opts.append((code, f"{sname} ({code})"))
 
-        l1, l2, l3, l4 = st.columns([2.2, 1.0, 1.3, 0.9], vertical_alignment="bottom")
+        l1, l2, l3, l4 = st.columns([2.1, 0.95, 1.25, 1.0], vertical_alignment="bottom")
         with l1:
             if lab_mf_opts:
                 picked = st.selectbox(
@@ -948,27 +948,27 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         with l4:
             win_lbl = st.segmented_control(
                 "Window",
-                options=["1Y", "3Y"],
+                options=["6M", "1Y", "3Y"],
                 default="1Y",
                 key="roll_lab_win",
             ) or "1Y"
 
         use_code = custom_amfi if custom_amfi else picked[0]
         use_name = f"AMFI {custom_amfi}" if custom_amfi else picked[1].rsplit(" (", 1)[0]
-        win_years = 3 if win_lbl == "3Y" else 1
+        is_cagr_win = win_lbl == "3Y"
 
         if not use_code.isdigit():
             st.warning("Enter a valid numeric AMFI scheme code (e.g., `151753`).")
             return False
 
-        lab_bg_key = ("roll_lab", use_code, lab_bm, win_years, version)
+        lab_bg_key = ("roll_lab", use_code, lab_bm, win_lbl, version)
         lab_res, lab_err, lab_running = request_or_peek_bg_task(
             lab_bg_key,
             lambda: build_rolling_drawdown_lab(
                 amfi_code=use_code,
                 scheme_name=use_name,
                 benchmark_key=lab_bm,
-                window_years=win_years,
+                window_label=win_lbl,
             ),
             quick_wait=0.35,
         )
@@ -1027,7 +1027,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         else:
             st.info(
                 f"**{use_name}** has **{f_res.get('span_years', 0):.2f} yrs** of history "
-                f"({f_res.get('start_date')} → {f_res.get('end_date')}) — needs ≥{win_years}Y for rolling {win_lbl} returns. "
+                f"({f_res.get('start_date')} → {f_res.get('end_date')}) — needs ≥{win_lbl} for rolling {win_lbl} returns. "
                 "Showing underwater drawdown below."
             )
 
@@ -1060,13 +1060,13 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_r.add_hline(y=0.0, line_dash="dot", line_color="rgba(148,163,184,0.55)")
                 style_plotly_fig(
                     fig_r,
-                    title=f"Rolling {win_lbl} {'CAGR' if win_years > 1 else 'Return'} (%)",
+                    title=f"Rolling {win_lbl} {'CAGR' if is_cagr_win else 'Return'} (%)",
                     height=340,
                 )
                 fig_r.update_yaxes(title_text="%")
                 st.plotly_chart(fig_r, width="stretch")
             else:
-                st.caption(f"Switch window to **1Y** or pick a fund with ≥{win_years}Y history to view rolling curves.")
+                st.caption(f"Switch window to **6M** / **1Y** or pick a fund with ≥{win_lbl} history to view rolling curves.")
 
         with c_right:
             if dd:

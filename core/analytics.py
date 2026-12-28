@@ -2682,11 +2682,13 @@ def compute_fee_drag(
 def compute_rolling_and_drawdown(
     series: pd.Series,
     window_years: int = 1,
+    window_days: int | None = None,
+    window_label: str | None = None,
 ) -> dict[str, Any]:
-    """Compute vectorized rolling returns (simple % for 1Y, CAGR for >1Y) and underwater drawdown.
+    """Compute vectorized rolling returns (simple % for <=1Y, CAGR for >1Y) and underwater drawdown.
 
-    Uses ``pd.merge_asof(..., direction='backward', tolerance=10 days)`` so weekends/holidays
-    resolve cleanly in ``O(n log n)`` without Python loops.
+    Normalizes both merge keys to ``datetime64[ns]`` so mixed ``s``/``ms``/``us``/``ns`` resolutions
+    from AMFI / Yahoo never break ``pd.merge_asof``.
     """
     if series is None or series.empty:
         return {"has_data": False, "rolling": None, "drawdown": None}
@@ -2699,11 +2701,20 @@ def compute_rolling_and_drawdown(
     idx = pd.to_datetime(s.index)
     if getattr(idx, "tz", None) is not None:
         idx = idx.tz_localize(None)
+    # Normalize to exact nanosecond resolution to prevent Pandas 3.x [s] vs [us] merge_asof mismatch
+    idx = idx.astype("datetime64[ns]")
     s = pd.Series(s.to_numpy(dtype=float), index=idx).sort_index()
     s = s[~s.index.duplicated(keep="last")]
 
-    win_y = max(1, int(window_years))
-    win_days = 365 * win_y
+    if window_days is not None:
+        win_days = max(1, int(window_days))
+        eff_years = win_days / 365.0
+    else:
+        win_y = max(1, int(window_years))
+        win_days = 365 * win_y
+        eff_years = float(win_y)
+    is_cagr = win_days > 366
+    eff_label = window_label or (f"{int(round(eff_years))}Y" if win_days >= 365 else f"{int(round(win_days / 30.4))}M")
 
     # 1. Underwater Drawdown (always available with >= 2 points)
     cum_max = s.cummax()
@@ -2727,9 +2738,10 @@ def compute_rolling_and_drawdown(
         "recovery_days": recovery_days,
     }
 
-    # 2. Vectorized Rolling Returns
-    df_cur = pd.DataFrame({"dt": s.index, "val": s.to_numpy(), "target_dt": s.index - pd.Timedelta(days=win_days)})
-    df_base = pd.DataFrame({"base_dt": s.index, "base_val": s.to_numpy()})
+    # 2. Vectorized Rolling Returns (explicit datetime64[ns] on BOTH keys)
+    target_ts = (s.index - pd.Timedelta(days=win_days)).astype("datetime64[ns]")
+    df_cur = pd.DataFrame({"dt": s.index, "val": s.to_numpy(), "target_dt": target_ts})
+    df_base = pd.DataFrame({"base_dt": s.index.astype("datetime64[ns]"), "base_val": s.to_numpy()})
     merged = pd.merge_asof(
         df_cur.sort_values("target_dt"),
         df_base,
@@ -2744,10 +2756,10 @@ def compute_rolling_and_drawdown(
     else:
         merged = merged.sort_values("dt")
         ratio = merged["val"].to_numpy() / merged["base_val"].to_numpy()
-        if win_y == 1:
-            rets = (ratio - 1.0) * 100.0
+        if is_cagr:
+            rets = (ratio ** (1.0 / eff_years) - 1.0) * 100.0
         else:
-            rets = (ratio ** (1.0 / win_y) - 1.0) * 100.0
+            rets = (ratio - 1.0) * 100.0
         ret_ser = pd.Series(rets, index=merged["dt"])
         rolling_payload = {
             "dates": [d.strftime("%Y-%m-%d") for d in ret_ser.index],
@@ -2765,7 +2777,10 @@ def compute_rolling_and_drawdown(
 
     return {
         "has_data": True,
-        "window_years": win_y,
+        "window_label": eff_label,
+        "window_days": win_days,
+        "window_years": round(eff_years, 2),
+        "is_cagr": is_cagr,
         "start_date": s.index[0].strftime("%Y-%m-%d"),
         "end_date": s.index[-1].strftime("%Y-%m-%d"),
         "span_years": round((s.index[-1] - s.index[0]).days / 365.25, 2),
@@ -2779,11 +2794,16 @@ def build_rolling_drawdown_lab(
     scheme_name: str = "",
     benchmark_key: str = "NIFTY_500",
     window_years: int = 1,
+    window_label: str | None = None,
 ) -> dict[str, Any]:
     """Fetch MF NAV & benchmark series in parallel (reusing TTL caches) and compute rolling + drawdown stats."""
     code = str(amfi_code or "").strip()
     if not code or not code.isdigit():
         raise ValueError("Enter a valid numeric AMFI scheme code (e.g., 153738).")
+
+    win_map = {"6M": 182, "1Y": 365, "3Y": 1095}
+    eff_label = window_label if window_label in win_map else ("3Y" if int(window_years) >= 3 else "1Y")
+    win_days = win_map[eff_label]
 
     end_iso = date.today().isoformat()
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -2795,24 +2815,25 @@ def build_rolling_drawdown_lab(
     if mf_ser is None or mf_ser.empty:
         raise ValueError(f"No historical AMFI NAV data returned for scheme code {code}.")
 
-    fund_res = compute_rolling_and_drawdown(mf_ser, window_years=window_years)
+    fund_res = compute_rolling_and_drawdown(mf_ser, window_days=win_days, window_label=eff_label)
     # Align benchmark start to fund's inception so underwater drawdown compares apples-to-apples
     bm_res = {"has_data": False, "rolling": None, "drawdown": None}
     if bm_ser is not None and not bm_ser.empty and fund_res.get("start_date"):
         bm_idx = pd.to_datetime(bm_ser.index)
         if getattr(bm_idx, "tz", None) is not None:
             bm_idx = bm_idx.tz_localize(None)
-        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx).sort_index()
+        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx.astype("datetime64[ns]")).sort_index()
         bm_aligned = bm_aligned.loc[pd.Timestamp(fund_res["start_date"]):]
         if not bm_aligned.empty:
-            bm_res = compute_rolling_and_drawdown(bm_aligned, window_years=window_years)
+            bm_res = compute_rolling_and_drawdown(bm_aligned, window_days=win_days, window_label=eff_label)
 
     return {
         "amfi_code": code,
         "scheme_name": scheme_name or f"AMFI {code}",
         "benchmark_key": benchmark_key,
         "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
-        "window_years": max(1, int(window_years)),
+        "window_label": eff_label,
+        "window_days": win_days,
         "fund": fund_res,
         "benchmark": bm_res,
     }
