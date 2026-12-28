@@ -1011,6 +1011,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         f_res = lab_res["fund"]
         b_res = lab_res["benchmark"]
         cmp_stats = lab_res.get("comparison")
+        cap_stats = lab_res.get("capture_ratios")
+        cy_rows = lab_res.get("calendar_years") or []
+        bm_source = str(lab_res.get("benchmark_source") or "TRI (AMFI Index Fund)")
+        bm_start_dt = lab_res.get("benchmark_start_date")
         roll = f_res.get("rolling")
         b_roll = b_res.get("rolling")
         dd = f_res.get("drawdown")
@@ -1084,6 +1088,16 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             verdict_pills.append(
                 f'<span class="attn-pill info">Current DD: {dd.get("current_dd_pct", 0):.1f}% vs {html.escape(b_label)} {b_dd.get("current_dd_pct", 0):.1f}%</span>'
             )
+        if cap_stats:
+            up_c = cap_stats.get("up_capture_pct")
+            dn_c = cap_stats.get("down_capture_pct")
+            if up_c is not None or dn_c is not None:
+                up_s = f"{up_c:.0f}%" if up_c is not None else "—"
+                dn_s = f"{dn_c:.0f}%" if dn_c is not None else "—"
+                cap_tone = "ok" if (up_c is not None and dn_c is not None and up_c > dn_c) else "info"
+                verdict_pills.append(
+                    f'<span class="attn-pill {cap_tone}">Capture ({cap_stats["months_used"]}m): Up <b>{up_s}</b> · Down <b>{dn_s}</b></span>'
+                )
         if verdict_pills:
             st.markdown(f'<div class="attn-strip">{"".join(verdict_pills)}</div>', unsafe_allow_html=True)
 
@@ -1203,7 +1217,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 f'<div class="ui-card" style="padding:0.85rem 1.05rem;margin-top:0.25rem;">'
                 f'<div class="ui-card-head" style="margin-bottom:0.2rem;">'
                 f'<span class="ui-card-title">{html.escape(win_lbl)} Head-to-Head Scorecard</span>'
-                f'<span class="ui-card-sub">Green = better · Yahoo BM is PRI (ex-dividends)</span>'
+                f'<span class="ui-card-sub">Green = better · BM: {html.escape(bm_source)}</span>'
                 f'</div>'
                 f'<div class="cmp-wrap"><table class="cmp-table">'
                 f'<thead><tr><th>Series</th><th>Median</th><th>Worst</th><th>Best</th><th>% Negative</th><th>Max Drop</th><th>Pain (Ulcer)</th></tr></thead>'
@@ -1214,9 +1228,47 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 unsafe_allow_html=True,
             )
 
+            # Calendar-Year Returns Strip (shows consistency across cycles vs one lucky year)
+            if cy_rows:
+                cy_hdr = "".join(f"<th>{html.escape(str(c['label']))}</th>" for c in cy_rows)
+                cy_f = "".join(
+                    f"<td><b>{c['fund_ret_pct']:+.1f}%</b></td>" for c in cy_rows
+                )
+                has_cy_bm = any(c.get("bm_ret_pct") is not None for c in cy_rows)
+                cy_b = "".join(
+                    f"<td>{c['bm_ret_pct']:+.1f}%</td>" if c.get("bm_ret_pct") is not None else "<td>—</td>"
+                    for c in cy_rows
+                )
+                cy_e = "".join(
+                    f"<td>{_fmt_edge(c['excess_pct'], '%')}</td>" if c.get("excess_pct") is not None else "<td>—</td>"
+                    for c in cy_rows
+                )
+                cy_bm_html = (
+                    f"<tr><td>{html.escape(b_label)}</td>{cy_b}</tr>"
+                    f'<tr class="cmp-edge"><td>Edge (Fund − BM)</td>{cy_e}</tr>'
+                    if has_cy_bm
+                    else ""
+                )
+                st.markdown(
+                    f'<div class="ui-card" style="padding:0.85rem 1.05rem;margin-top:0.55rem;">'
+                    f'<div class="ui-card-head" style="margin-bottom:0.2rem;">'
+                    f'<span class="ui-card-title">Calendar-Year Returns (%)</span>'
+                    f'<span class="ui-card-sub">* = partial launch year · aligns BM to same dates</span>'
+                    f'</div>'
+                    f'<div class="cmp-wrap"><table class="cmp-table">'
+                    f'<thead><tr><th>Series</th>{cy_hdr}</tr></thead>'
+                    f'<tbody>'
+                    f'<tr><td><b>{html.escape(use_short)}</b></td>{cy_f}</tr>'
+                    f'{cy_bm_html}'
+                    f'</tbody></table></div></div>',
+                    unsafe_allow_html=True,
+                )
+
             foot_parts = [f"Worst fall: {dd['peak_date']} → {dd['trough_date']}"]
             if b_dd and b_dd.get("peak_date"):
                 foot_parts.append(f"{b_label}: {b_dd['peak_date']} → {b_dd['trough_date']}")
+            if bm_start_dt and f_res.get("start_date") and bm_start_dt > f_res["start_date"]:
+                foot_parts.append(f"TRI index starts {bm_start_dt}")
             if is_combined_mf:
                 foot_parts.append("Backcast uses current holdings (excludes sold funds; active funds only prior to launch)")
                 if lab_res.get("skipped_non_amfi"):

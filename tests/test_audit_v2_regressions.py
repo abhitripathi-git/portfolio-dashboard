@@ -963,6 +963,43 @@ def test_combined_mf_rolling_index_no_launch_jump(monkeypatch: pytest.MonkeyPatc
     assert cmp_out["excess_median_pct"] == pytest.approx(4.0, abs=0.01)
 
 
+def test_tri_benchmark_capture_ratios_and_calendar_years(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pandas as pd
+    from core import analytics as A
+
+    # 1. _fetch_rolling_benchmark_tri falls back cleanly to Yahoo PRI when AMFI fails
+    dates = pd.date_range("2022-01-01", "2025-12-31", freq="D")
+    bm = pd.Series([100.0 * (1.0005 ** i) for i in range(len(dates))], index=dates)
+    monkeypatch.setattr(A, "fetch_mf_historical_nav", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(A, "fetch_benchmark_series", lambda *a, **kw: bm)
+    got_s, got_src = A._fetch_rolling_benchmark_tri("NIFTY_500", "2022-01-01", "2025-12-31")
+    assert not got_s.empty and "PRI" in got_src
+
+    # 2. Capture ratios: fund rises 1.2x in up months & falls 0.5x in down months -> Up ~120%, Down ~50%
+    m_dates = pd.date_range("2022-01-01", periods=1095, freq="D")
+    b_rets = [0.002 if (d.month % 2 == 1) else -0.001 for d in m_dates]
+    f_rets = [0.0024 if (d.month % 2 == 1) else -0.0005 for d in m_dates]
+    b_vals = [100.0]
+    f_vals = [100.0]
+    for br, fr in zip(b_rets[1:], f_rets[1:]):
+        b_vals.append(b_vals[-1] * (1.0 + br))
+        f_vals.append(f_vals[-1] * (1.0 + fr))
+    b_ser = pd.Series(b_vals, index=m_dates)
+    f_ser = pd.Series(f_vals, index=m_dates)
+    cap = A._compute_capture_ratios(f_ser, b_ser, max_months=36)
+    assert cap is not None
+    assert 115.0 <= cap["up_capture_pct"] <= 125.0
+    assert 45.0 <= cap["down_capture_pct"] <= 55.0
+
+    # 3. Calendar-year returns align partial launch year & compute exact excess
+    cy = A._compute_calendar_year_returns(f_ser, b_ser, max_years=7)
+    assert len(cy) == 3
+    assert cy[0]["label"].endswith("*") and cy[0]["is_partial"] is True
+    assert cy[1]["label"] == "2023" and cy[1]["is_partial"] is False
+    assert cy[1]["excess_pct"] == pytest.approx(cy[1]["fund_ret_pct"] - cy[1]["bm_ret_pct"], abs=0.02)
+
+
+
 
 
 

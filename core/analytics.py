@@ -2938,6 +2938,207 @@ def _compute_rolling_comparison(
     }
 
 
+# Verified live AMFI Direct-Growth index funds used as true TRI benchmark proxies (include dividends, zero PRI bias)
+_ROLLING_TRI_INDEX_AMFI: dict[str, tuple[str, str]] = {
+    "NIFTY_50": ("120716", "UTI Nifty 50 Index (TRI)"),
+    "NIFTY_500": ("147625", "MO Nifty 500 Index (TRI)"),
+    "NIFTY_MIDCAP_150": ("147622", "MO Nifty Midcap 150 Index (TRI)"),
+    "NIFTY_SMALLCAP_250": ("147623", "MO Nifty Smallcap 250 Index (TRI)"),
+}
+
+
+def _fetch_rolling_benchmark_tri(
+    benchmark_key: str,
+    start_iso: str,
+    end_iso: str,
+) -> tuple[pd.Series, str]:
+    """Fetch AMFI Direct-Growth Index Fund NAV as true TRI proxy; fall back to Yahoo PRI if unavailable."""
+    cfg = _ROLLING_TRI_INDEX_AMFI.get(benchmark_key)
+    if cfg is not None:
+        idx_code, idx_name = cfg
+        try:
+            tri_ser = fetch_mf_historical_nav(idx_code, idx_name, start_iso, end_iso)
+            if tri_ser is not None and not tri_ser.empty:
+                return tri_ser, "TRI (AMFI Index Fund)"
+        except Exception as exc:
+            logger.warning("AMFI TRI benchmark fetch failed for %s (%s): %s", benchmark_key, idx_code, exc)
+    pri_ser = fetch_benchmark_series(benchmark_key, start_iso, end_iso)
+    return (pri_ser if pri_ser is not None else pd.Series(dtype=float)), "PRI (Yahoo fallback)"
+
+
+def _normalize_clean_price_series(ser: pd.Series | None) -> pd.Series:
+    import numpy as np
+
+    if ser is None or ser.empty:
+        return pd.Series(dtype=float)
+    s = pd.to_numeric(ser, errors="coerce")
+    vals = s.to_numpy(dtype=float)
+    s = s[np.isfinite(vals) & (vals > 0)]
+    if s.empty:
+        return pd.Series(dtype=float)
+    idx = pd.to_datetime(s.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    out = pd.Series(s.to_numpy(dtype=float), index=idx.normalize().astype("datetime64[ns]")).sort_index()
+    return out[~out.index.duplicated(keep="last")]
+
+
+def _compute_capture_ratios(
+    fund_ser: pd.Series,
+    bm_ser: pd.Series,
+    max_months: int = 36,
+) -> dict[str, Any] | None:
+    """Compute Morningstar geometric monthly Upside / Downside Capture Ratios (trailing 3Y or available span)."""
+    import numpy as np
+
+    fs = _normalize_clean_price_series(fund_ser)
+    bs = _normalize_clean_price_series(bm_ser)
+    if len(fs) < 60 or len(bs) < 60:
+        return None
+
+    # Align on exact daily overlap before month-end resampling so partial start/end months match apples-to-apples
+    df = pd.DataFrame({"f": fs, "b": bs}).dropna()
+    if len(df) < 60:
+        return None
+    me = df.resample("ME").last().dropna()
+    rets = me.pct_change().dropna()
+    if len(rets) > max_months:
+        rets = rets.iloc[-max_months:]
+    if len(rets) < 6:
+        return None
+
+    up = rets[rets["b"] > 0]
+    dn = rets[rets["b"] < 0]
+
+    up_cap: float | None = None
+    if len(up) >= 3:
+        n_up = float(len(up))
+        f_g = float(np.prod(1.0 + up["f"].to_numpy(dtype=float)) ** (1.0 / n_up) - 1.0)
+        b_g = float(np.prod(1.0 + up["b"].to_numpy(dtype=float)) ** (1.0 / n_up) - 1.0)
+        if np.isfinite(f_g) and np.isfinite(b_g) and abs(b_g) > 1e-6:
+            up_cap = round(f_g / b_g * 100.0, 1)
+
+    dn_cap: float | None = None
+    if len(dn) >= 3:
+        n_dn = float(len(dn))
+        f_g = float(np.prod(1.0 + dn["f"].to_numpy(dtype=float)) ** (1.0 / n_dn) - 1.0)
+        b_g = float(np.prod(1.0 + dn["b"].to_numpy(dtype=float)) ** (1.0 / n_dn) - 1.0)
+        if np.isfinite(f_g) and np.isfinite(b_g) and abs(b_g) > 1e-6:
+            dn_cap = round(f_g / b_g * 100.0, 1)
+
+    if up_cap is None and dn_cap is None:
+        return None
+    return {
+        "up_capture_pct": up_cap,
+        "down_capture_pct": dn_cap,
+        "months_used": int(len(rets)),
+        "up_months": int(len(up)),
+        "down_months": int(len(dn)),
+    }
+
+
+def _compute_calendar_year_returns(
+    fund_ser: pd.Series,
+    bm_ser: pd.Series,
+    max_years: int = 7,
+) -> list[dict[str, Any]]:
+    """Compute apples-to-apples Calendar-Year returns (Fund vs Benchmark), marking partial/YTD years."""
+    fs = _normalize_clean_price_series(fund_ser)
+    bs = _normalize_clean_price_series(bm_ser)
+    if len(fs) < 2:
+        return []
+
+    last_dt = fs.index[-1]
+    cur_yr = int(last_dt.year)
+    years = sorted({int(y) for y in fs.index.year})[-max_years:]
+    rows: list[dict[str, Any]] = []
+
+    for yr in years:
+        f_yr = fs[fs.index.year == yr]
+        if f_yr.empty:
+            continue
+        f_prev = fs[fs.index.year < yr]
+        is_launch_yr = f_prev.empty
+        is_ytd = yr == cur_yr and (last_dt.month < 12 or last_dt.day < 28)
+
+        f_start_dt = f_prev.index[-1] if not is_launch_yr else f_yr.index[0]
+        f_start_val = float(f_prev.iloc[-1] if not is_launch_yr else f_yr.iloc[0])
+        f_end_dt = f_yr.index[-1]
+        f_end_val = float(f_yr.iloc[-1])
+        if f_start_val <= 0 or f_start_dt >= f_end_dt:
+            continue
+        f_ret = (f_end_val / f_start_val - 1.0) * 100.0
+
+        b_ret: float | None = None
+        if not bs.empty:
+            # Align benchmark strictly to Fund's start/end bounds (prevents partial-year mismatch)
+            b_start_slice = bs.loc[:f_start_dt]
+            b_end_slice = bs.loc[:f_end_dt]
+            if not b_start_slice.empty and not b_end_slice.empty:
+                # Reject stale start if benchmark did not exist yet when the fund started
+                if abs((f_start_dt - b_start_slice.index[-1]).days) <= 10 and abs((f_end_dt - b_end_slice.index[-1]).days) <= 10:
+                    bv0 = float(b_start_slice.iloc[-1])
+                    bv1 = float(b_end_slice.iloc[-1])
+                    if bv0 > 0:
+                        b_ret = (bv1 / bv0 - 1.0) * 100.0
+
+        lbl = f"{yr} YTD" if is_ytd else (f"{yr}*" if is_launch_yr else str(yr))
+        rows.append(
+            {
+                "year": yr,
+                "label": lbl,
+                "fund_ret_pct": round(f_ret, 2),
+                "bm_ret_pct": round(b_ret, 2) if b_ret is not None else None,
+                "excess_pct": round(f_ret - b_ret, 2) if b_ret is not None else None,
+                "is_partial": bool(is_launch_yr or is_ytd),
+            }
+        )
+    return rows
+
+
+def _finalize_rolling_lab_payload(
+    *,
+    amfi_code: str,
+    scheme_name: str,
+    fund_ser: pd.Series,
+    bm_ser: pd.Series,
+    bm_source: str,
+    benchmark_key: str,
+    eff_label: str,
+    win_days: int,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    fund_clean = _normalize_clean_price_series(fund_ser)
+    fund_res = compute_rolling_and_drawdown(fund_clean, window_days=win_days, window_label=eff_label)
+
+    bm_clean = _normalize_clean_price_series(bm_ser)
+    bm_res = {"has_data": False, "rolling": None, "drawdown": None}
+    bm_aligned = pd.Series(dtype=float)
+    if not bm_clean.empty and fund_res.get("start_date"):
+        bm_aligned = bm_clean.loc[pd.Timestamp(fund_res["start_date"]):]
+        if not bm_aligned.empty:
+            bm_res = compute_rolling_and_drawdown(bm_aligned, window_days=win_days, window_label=eff_label)
+
+    out: dict[str, Any] = {
+        "amfi_code": amfi_code,
+        "scheme_name": scheme_name,
+        "benchmark_key": benchmark_key,
+        "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
+        "benchmark_source": bm_source,
+        "benchmark_start_date": bm_aligned.index[0].strftime("%Y-%m-%d") if not bm_aligned.empty else None,
+        "window_label": eff_label,
+        "window_days": win_days,
+        "fund": fund_res,
+        "benchmark": bm_res,
+        "comparison": _compute_rolling_comparison(fund_res, bm_res),
+        "capture_ratios": _compute_capture_ratios(fund_clean, bm_aligned) if not bm_aligned.empty else None,
+        "calendar_years": _compute_calendar_year_returns(fund_clean, bm_aligned),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
 def build_rolling_drawdown_lab(
     amfi_code: str,
     scheme_name: str = "",
@@ -2945,7 +3146,7 @@ def build_rolling_drawdown_lab(
     window_years: int = 1,
     window_label: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch MF NAV & benchmark series in parallel (reusing TTL caches) and compute rolling + drawdown stats."""
+    """Fetch MF NAV & TRI benchmark series in parallel (reusing TTL caches) and compute rolling, drawdown, capture & CY stats."""
     code = str(amfi_code or "").strip()
     if not code or not code.isdigit():
         raise ValueError("Enter a valid numeric AMFI scheme code (e.g., 153738).")
@@ -2958,16 +3159,17 @@ def build_rolling_drawdown_lab(
     pool = ThreadPoolExecutor(max_workers=2)
     timed_out = False
     bm_ser = pd.Series(dtype=float)
+    bm_source = "PRI (Yahoo fallback)"
     try:
         f_mf = pool.submit(fetch_mf_historical_nav, code, scheme_name, "2013-01-01", end_iso)
-        f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
+        f_bm = pool.submit(_fetch_rolling_benchmark_tri, benchmark_key, "2013-01-01", end_iso)
         try:
             mf_ser = f_mf.result(timeout=20)
         except TimeoutError:
             timed_out = True
             raise
         try:
-            bm_ser = f_bm.result(timeout=20)
+            bm_ser, bm_source = f_bm.result(timeout=20)
         except TimeoutError as exc:
             timed_out = True
             logger.warning("Benchmark fetch timed out in Rolling Lab (%s): %s", benchmark_key, exc)
@@ -2981,29 +3183,16 @@ def build_rolling_drawdown_lab(
     if mf_ser is None or mf_ser.empty:
         raise ValueError(f"No historical AMFI NAV data returned for scheme code {code}.")
 
-    fund_res = compute_rolling_and_drawdown(mf_ser, window_days=win_days, window_label=eff_label)
-    # Align benchmark start to fund's inception so underwater drawdown compares apples-to-apples
-    bm_res = {"has_data": False, "rolling": None, "drawdown": None}
-    if bm_ser is not None and not bm_ser.empty and fund_res.get("start_date"):
-        bm_idx = pd.to_datetime(bm_ser.index)
-        if getattr(bm_idx, "tz", None) is not None:
-            bm_idx = bm_idx.tz_localize(None)
-        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx.astype("datetime64[ns]")).sort_index()
-        bm_aligned = bm_aligned.loc[pd.Timestamp(fund_res["start_date"]):]
-        if not bm_aligned.empty:
-            bm_res = compute_rolling_and_drawdown(bm_aligned, window_days=win_days, window_label=eff_label)
-
-    return {
-        "amfi_code": code,
-        "scheme_name": scheme_name or f"AMFI {code}",
-        "benchmark_key": benchmark_key,
-        "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
-        "window_label": eff_label,
-        "window_days": win_days,
-        "fund": fund_res,
-        "benchmark": bm_res,
-        "comparison": _compute_rolling_comparison(fund_res, bm_res),
-    }
+    return _finalize_rolling_lab_payload(
+        amfi_code=code,
+        scheme_name=scheme_name or f"AMFI {code}",
+        fund_ser=mf_ser,
+        bm_ser=bm_ser,
+        bm_source=bm_source,
+        benchmark_key=benchmark_key,
+        eff_label=eff_label,
+        win_days=win_days,
+    )
 
 
 def _build_combined_mf_index_series(
@@ -3022,16 +3211,9 @@ def _build_combined_mf_index_series(
         u = float(units_map.get(code) or 0.0)
         if u <= 0 or ser is None or ser.empty:
             continue
-        s = pd.to_numeric(ser, errors="coerce")
-        vals = s.to_numpy(dtype=float)
-        s = s[np.isfinite(vals) & (vals > 0)]
+        s = _normalize_clean_price_series(ser)
         if s.empty:
             continue
-        idx = pd.to_datetime(s.index)
-        if getattr(idx, "tz", None) is not None:
-            idx = idx.tz_localize(None)
-        s = pd.Series(s.to_numpy(dtype=float), index=idx.normalize().astype("datetime64[ns]")).sort_index()
-        s = s[~s.index.duplicated(keep="last")]
         clean_navs[code] = s
 
     if not clean_navs:
@@ -3050,7 +3232,8 @@ def _build_combined_mf_index_series(
     valid = ret_df.notna() & prev_val.notna() & (prev_val > 0)
     w_num = (prev_val.where(valid, 0.0) * ret_df.where(valid, 0.0)).sum(axis=1)
     w_den = prev_val.where(valid, 0.0).sum(axis=1)
-    port_ret = np.where(w_den.to_numpy(dtype=float) > 0.0, w_num.to_numpy(dtype=float) / np.where(w_den.to_numpy(dtype=float) > 0.0, w_den.to_numpy(dtype=float), 1.0), 0.0)
+    w_den_arr = w_den.to_numpy(dtype=float)
+    port_ret = np.where(w_den_arr > 0.0, w_num.to_numpy(dtype=float) / np.where(w_den_arr > 0.0, w_den_arr, 1.0), 0.0)
     port_ret = np.where(np.isfinite(port_ret) & (port_ret > -0.99), port_ret, 0.0)
     idx_vals = 100.0 * np.cumprod(1.0 + port_ret)
     return pd.Series(idx_vals, index=nav_df.index, dtype=float, name="COMBINED_MF")
@@ -3062,7 +3245,7 @@ def build_combined_mf_rolling_drawdown_lab(
     window_years: int = 1,
     window_label: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch all held AMFI MF NAV histories in parallel and compute Combined MF rolling + drawdown stats."""
+    """Fetch all held AMFI MF NAV histories in parallel and compute Combined MF rolling, drawdown, capture & CY stats."""
     units_by_code: dict[str, float] = {}
     name_by_code: dict[str, str] = {}
     skipped_non_amfi: list[str] = []
@@ -3089,6 +3272,7 @@ def build_combined_mf_rolling_drawdown_lab(
 
     nav_map: dict[str, pd.Series] = {}
     bm_ser = pd.Series(dtype=float)
+    bm_source = "PRI (Yahoo fallback)"
     pool = ThreadPoolExecutor(max_workers=min(8, len(units_by_code) + 1))
     timed_out = False
     try:
@@ -3096,7 +3280,7 @@ def build_combined_mf_rolling_drawdown_lab(
             code: pool.submit(fetch_mf_historical_nav, code, name_by_code[code], "2013-01-01", end_iso)
             for code in units_by_code
         }
-        f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
+        f_bm = pool.submit(_fetch_rolling_benchmark_tri, benchmark_key, "2013-01-01", end_iso)
         for code, fut in f_mfs.items():
             try:
                 ser = fut.result(timeout=20)
@@ -3108,7 +3292,7 @@ def build_combined_mf_rolling_drawdown_lab(
             except Exception as exc:
                 logger.warning("AMFI NAV fetch failed in Combined MF Rolling Lab (%s): %s", code, exc)
         try:
-            bm_ser = f_bm.result(timeout=20)
+            bm_ser, bm_source = f_bm.result(timeout=20)
         except TimeoutError as exc:
             timed_out = True
             logger.warning("Benchmark fetch timed out in Combined MF Rolling Lab (%s): %s", benchmark_key, exc)
@@ -3121,28 +3305,18 @@ def build_combined_mf_rolling_drawdown_lab(
     if comb_ser.empty:
         raise ValueError("No historical AMFI NAV data returned for held mutual funds.")
 
-    fund_res = compute_rolling_and_drawdown(comb_ser, window_days=win_days, window_label=eff_label)
-    bm_res = {"has_data": False, "rolling": None, "drawdown": None}
-    if bm_ser is not None and not bm_ser.empty and fund_res.get("start_date"):
-        bm_idx = pd.to_datetime(bm_ser.index)
-        if getattr(bm_idx, "tz", None) is not None:
-            bm_idx = bm_idx.tz_localize(None)
-        bm_aligned = pd.Series(bm_ser.to_numpy(dtype=float), index=bm_idx.astype("datetime64[ns]")).sort_index()
-        bm_aligned = bm_aligned.loc[pd.Timestamp(fund_res["start_date"]):]
-        if not bm_aligned.empty:
-            bm_res = compute_rolling_and_drawdown(bm_aligned, window_days=win_days, window_label=eff_label)
-
-    return {
-        "amfi_code": "__COMBINED_MF__",
-        "scheme_name": f"Combined MF Portfolio ({len(nav_map)}/{len(units_by_code)} AMFI funds)",
-        "included_count": len(nav_map),
-        "total_amfi_count": len(units_by_code),
-        "skipped_non_amfi": sorted(set(skipped_non_amfi)),
-        "benchmark_key": benchmark_key,
-        "benchmark_label": BENCHMARKS.get(benchmark_key, {}).get("label", benchmark_key),
-        "window_label": eff_label,
-        "window_days": win_days,
-        "fund": fund_res,
-        "benchmark": bm_res,
-        "comparison": _compute_rolling_comparison(fund_res, bm_res),
-    }
+    return _finalize_rolling_lab_payload(
+        amfi_code="__COMBINED_MF__",
+        scheme_name=f"Combined MF Portfolio ({len(nav_map)}/{len(units_by_code)} AMFI funds)",
+        fund_ser=comb_ser,
+        bm_ser=bm_ser,
+        bm_source=bm_source,
+        benchmark_key=benchmark_key,
+        eff_label=eff_label,
+        win_days=win_days,
+        extra={
+            "included_count": len(nav_map),
+            "total_amfi_count": len(units_by_code),
+            "skipped_non_amfi": sorted(set(skipped_non_amfi)),
+        },
+    )
