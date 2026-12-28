@@ -123,9 +123,13 @@ def main() -> None:
         fresh_parts.append(f"{cost_cnt} cost-valued")
     fetched_at = str(snapshot.get("fetched_at") or datetime.now().strftime("%H:%M"))
     is_fallback = bool(snapshot.get("is_fallback"))
-    if is_live_refreshing:
+    poll_timed_out = bool(st.session_state.get("_live_poll_timed_out", False))
+    if is_live_refreshing and not poll_timed_out:
         freshness_str = "cached · updating live…"
         sync_pill = '<span class="owner-pill">Updating live…</span>'
+    elif is_live_refreshing and poll_timed_out:
+        freshness_str = f"cached · refresh timed out · {' · '.join(fresh_parts)}"
+        sync_pill = f'<span class="owner-pill">⚠ Cached · {html.escape(fetched_at)}</span>'
     elif is_fallback:
         freshness_str = f"fallback · {' · '.join(fresh_parts)}"
         sync_pill = f'<span class="owner-pill" title="{html.escape(str(snapshot.get("fallback_reason") or "Live quote fetch failed"))}">⚠ Cached · {html.escape(fetched_at)}</span>'
