@@ -385,6 +385,11 @@ def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
 
     total_meru_fee = actual_invoiced_fee + tentative_fee
     taxable_fno_comm = net_trading_profit - total_meru_fee
+    coverage_pct = (
+        min(100.0, (covered_profit / net_trading_profit * 100.0))
+        if net_trading_profit > 0.0 and covered_profit > 0.0
+        else 0.0
+    )
     return {
         "gross_fno_comm": round(fno + comm, 2),
         "fno_comm_charges": round(charges, 2),
@@ -392,6 +397,7 @@ def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
         "effective_meru_rate_pct": round(eff_rate * 100.0, 2),
         "actual_invoiced_fee": round(actual_invoiced_fee, 2),
         "covered_profit": round(covered_profit, 2),
+        "coverage_pct": round(coverage_pct, 1),
         "uninvoiced_profit": round(uninvoiced_profit, 2),
         "tentative_meru_fee": round(tentative_fee, 2),
         "total_meru_fee": round(total_meru_fee, 2),

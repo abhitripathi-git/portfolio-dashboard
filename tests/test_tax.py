@@ -324,3 +324,71 @@ def test_parse_meru_invoice_pdf_no_pii(monkeypatch) -> None:
     assert parsed["gst_amount"] == 24_749.0
     assert parsed["fee_amount"] == 162_246.0
     assert "50200049537907" not in str(parsed)
+
+
+def test_dropdown_agnostic_owner_and_period_fy_routing(monkeypatch) -> None:
+    import pdfplumber
+    from ingestion.tax_statements import (
+        _detect_owner_from_text,
+        _infer_service_fy_from_period,
+        parse_meru_invoice_pdf,
+        parse_salary_tax_sheet_pdf,
+    )
+
+    owners = ["Abhishek", "Tanu"]
+    assert _detect_owner_from_text("Detail of Receiver\nName : Tanu Shukla\n", owners) == "Tanu"
+    assert _detect_owner_from_text("Employee Name: Abhishek Tripathi", owners) == "Abhishek"
+    assert _detect_owner_from_text("No known name here", owners) == ""
+
+    # Q4 invoice dated 01-Apr-2027 for Jan-Mar 2027 MUST route to FY 2026-27
+    assert _infer_service_fy_from_period("Jan-Mar 2027", "2027-04-01") == "2026-27"
+    assert _infer_service_fy_from_period("Q3 2026-27", "2027-01-02") == "2026-27"
+    assert _infer_service_fy_from_period("Dec 2026", "2027-01-05") == "2026-27"
+
+    q4_text = (
+        "INVOICE\n"
+        "Invoice Serial Number: Meru/2026-27/025\n"
+        "Invoice Date: 01-Apr-27\n"
+        "Name : Tanu Shukla\n"
+        "1 Performance Fee Jan-Mar 2027 200,000.00 200,000.00\n"
+        "Total Before GST ₹ 200,000.00\n"
+        "IGST 18% ₹ 36,000.00\n"
+        "Total After GST ₹ 236,000.00\n"
+    )
+
+    class FakePage:
+        def __init__(self, txt): self._txt = txt
+        def extract_text(self): return self._txt
+
+    class FakePDF:
+        def __init__(self, txt): self.pages = [FakePage(txt)]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(pdfplumber, "open", lambda *a, **kw: FakePDF(q4_text))
+    mp = parse_meru_invoice_pdf(b"%PDF-fake", known_owners=owners)
+    assert mp["detected_owner"] == "Tanu"
+    assert mp["period"] == "Jan-Mar 2027"
+    assert mp["service_fy"] == "2026-27"
+    assert mp["fee_amount"] == 236_000.0
+    assert "Shukla" not in str(mp)
+
+    sal_text = (
+        "Income Tax Computation Sheet 30-Nov-2026\n"
+        "Name Abhishek Tripathi\n"
+        "GROSS INCOME 18838910\n"
+        "STANDARD DEDUCTION 75000\n"
+        "SEC80CCD_2 99558\n"
+        "TOTAL TAX 6194450\n"
+    )
+    monkeypatch.setattr(pdfplumber, "open", lambda *a, **kw: FakePDF(sal_text))
+    sp = parse_salary_tax_sheet_pdf(b"%PDF-fake", known_owners=owners)
+    assert sp["detected_owner"] == "Abhishek"
+    assert "Tripathi" not in str(sp)
+
+    # coverage_pct on compute_meru_deduction
+    prof = default_tax_profile("Abhishek", "2026-27")
+    prof["fno_pnl"] = 1_000_000.0
+    prof["meru_invoices"] = [{"date": "2026-10-01", "period": "Jan-Sep 2026", "profit_covered": 0.0, "fee_amount": 150_000.0, "notes": ""}]
+    m = compute_meru_deduction(prof)
+    assert m["coverage_pct"] == 50.0

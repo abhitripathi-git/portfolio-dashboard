@@ -195,7 +195,14 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     st.divider()
 
-    # 3. Statement Uploads (5paisa Tax P&L, AIS PDF & HDFC Bank Statement) — equal-height cards with zero dead space
+    # 3. Statement Uploads (dropdown-agnostic: auto-routes to the detected owner & FY)
+    all_accounts = list_accounts(db_path=db_path)
+    code_to_owner = {
+        str(a.get("account_code") or "").strip(): str(a.get("owner") or "").strip()
+        for a in all_accounts
+        if str(a.get("account_code") or "").strip() and str(a.get("owner") or "").strip()
+    }
+
     u1, u2, u3 = st.columns(3, gap="medium")
     with u1:
         with st.container(border=True, height="stretch"):
@@ -203,28 +210,31 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             fp_file = st.file_uploader(
                 "Upload Tax Report (.xlsx / .xls / .csv)",
                 type=["xlsx", "xls", "csv"],
-                key=f"tax_5p_up_{tax_owner}_{tax_fy}",
+                key="tax_5p_up_global",
             )
-            if fp_file is not None and st.button("Apply 5paisa Tax P&L", icon=":material/upload:", key=f"tax_5p_btn_{tax_owner}_{tax_fy}", width="stretch"):
-                parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name)
-                det_fy = parsed.get("detected_fy") or ""
-                if det_fy and det_fy != tax_fy:
-                    st.warning(f"Heads up: file looks like FY `{det_fy}` while `{tax_fy}` is selected — verify before relying on numbers.")
-                profile["stcg_equity"] = round(parsed["stcg_equity"] + non_5p["stcg"], 2)
-                profile["ltcg_equity"] = round(parsed["ltcg_equity"] + non_5p["ltcg"], 2)
-                profile["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
-                profile["mf_ltcg"] = round(float(parsed.get("mf_ltcg") or 0.0), 2)
-                profile["ltcg_112_other"] = round(float(non_5p.get("ltcg_112_other") or 0.0), 2)
-                profile["other_cg_slab"] = round(float(non_5p.get("other_cg_slab") or 0.0), 2)
-                profile["fno_pnl"] = parsed["fno_pnl"]
-                profile["commodity_pnl"] = parsed["commodity_pnl"]
-                profile["intraday_pnl"] = parsed["intraday_pnl"]
-                profile["fno_comm_charges"] = parsed["fno_comm_charges"]
+            if fp_file is not None and st.button("Apply 5paisa Tax P&L", icon=":material/upload:", key="tax_5p_btn_global", width="stretch"):
+                parsed = parse_fivepaisa_tax_pnl(fp_file.getvalue(), fp_file.name, known_owners=owner_opts)
+                cc = str(parsed.get("client_code") or "").strip()
+                tgt_owner = code_to_owner.get(cc) or parsed.get("detected_owner") or tax_owner
+                tgt_fy = parsed.get("detected_fy") or tax_fy
+                tgt_prof = _load_or_init(tgt_owner, tgt_fy, db_path)
+                tgt_non5p = compute_non_5paisa_realized_cg(tgt_owner, tgt_fy, db_path=db_path)
+                tgt_prof["stcg_equity"] = round(parsed["stcg_equity"] + tgt_non5p["stcg"], 2)
+                tgt_prof["ltcg_equity"] = round(parsed["ltcg_equity"] + tgt_non5p["ltcg"], 2)
+                tgt_prof["mf_stcg"] = round(float(parsed.get("mf_stcg") or 0.0), 2)
+                tgt_prof["mf_ltcg"] = round(float(parsed.get("mf_ltcg") or 0.0), 2)
+                tgt_prof["ltcg_112_other"] = round(float(tgt_non5p.get("ltcg_112_other") or 0.0), 2)
+                tgt_prof["other_cg_slab"] = round(float(tgt_non5p.get("other_cg_slab") or 0.0), 2)
+                tgt_prof["fno_pnl"] = parsed["fno_pnl"]
+                tgt_prof["commodity_pnl"] = parsed["commodity_pnl"]
+                tgt_prof["intraday_pnl"] = parsed["intraday_pnl"]
+                tgt_prof["fno_comm_charges"] = parsed["fno_comm_charges"]
                 if parsed["dividend_found"] > 0:
-                    merge_dividend_income(profile, parsed["dividend_found"], source="5paisa")
-                profile["last_5paisa_file"] = fp_file.name
-                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                st.success(f"Applied 5paisa Tax P&L ({fp_file.name}): " + "; ".join(parsed["notes"]))
+                    merge_dividend_income(tgt_prof, parsed["dividend_found"], source="5paisa")
+                tgt_prof["last_5paisa_file"] = fp_file.name
+                upsert_tax_profile(tgt_owner, tgt_fy, tgt_prof, db_path=db_path)
+                st.toast(f"Applied 5paisa Tax P&L → {tgt_owner} (FY {tgt_fy})")
+                st.success(f"Saved to **{tgt_owner} (FY {tgt_fy})**: " + "; ".join(parsed["notes"]))
                 st.rerun()
             if non_5p["stcg"] or non_5p["ltcg"]:
                 syms = ", ".join(non_5p["symbols"].keys())
@@ -232,7 +242,7 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             elif profile.get("last_5paisa_file"):
                 st.caption(f"Last: `{profile['last_5paisa_file']}`")
             else:
-                st.caption("Parses Equity, MF, F&O, Commodity & Charges.")
+                st.caption("Auto-routes by client code / name.")
 
     with u2:
         with st.container(border=True, height="stretch"):
@@ -240,20 +250,25 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             ais_file = st.file_uploader(
                 "Upload AIS or Form 26AS (.pdf)",
                 type=["pdf"],
-                key=f"tax_ais_up_{tax_owner}_{tax_fy}",
+                key="tax_ais_up_global",
             )
             if ais_file is not None:
-                ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key=f"tax_ais_pwd_{tax_owner}_{tax_fy}")
-                if st.button("Scan & Preview AIS / 26AS", icon=":material/preview:", key=f"tax_ais_scan_{tax_owner}_{tax_fy}", width="stretch"):
+                ais_pwd = st.text_input("PDF Password (PAN+DOB if locked)", type="password", key="tax_ais_pwd_global")
+                if st.button("Scan & Preview AIS / 26AS", icon=":material/preview:", key="tax_ais_scan_global", width="stretch"):
                     try:
-                        ais = parse_ais_or_26as_pdf(ais_file.getvalue(), password=ais_pwd.strip(), fy=tax_fy)
-                        st.session_state[f"_ais_preview_{tax_owner}_{tax_fy}"] = ais
+                        ais = parse_ais_or_26as_pdf(
+                            ais_file.getvalue(),
+                            password=ais_pwd.strip(),
+                            fy=tax_fy,
+                            known_owners=owner_opts,
+                        )
+                        st.session_state["_ais_preview_global"] = ais
                     except Exception as exc:
                         st.error(f"Could not parse PDF (check password): {exc}")
-                if isinstance(st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}"), dict):
+                if isinstance(st.session_state.get("_ais_preview_global"), dict):
                     st.caption("Preview ready below — review & confirm safe-merge.")
             else:
-                st.caption("Password prompt appears once a PDF is selected.")
+                st.caption("Auto-routes by assessee name & Tax Year.")
 
     with u3:
         with st.container(border=True, height="stretch"):
@@ -261,36 +276,37 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             sal_file = st.file_uploader(
                 "Upload Tax Computation Sheet (.pdf)",
                 type=["pdf"],
-                key=f"tax_sal_sheet_up_{tax_owner}_{tax_fy}",
+                key="tax_sal_sheet_up_global",
             )
             if sal_file is not None:
                 if st.button(
                     "Scan Salary Sheet",
                     icon=":material/fact_check:",
-                    key=f"tax_sal_scan_btn_{tax_owner}_{tax_fy}",
+                    key="tax_sal_scan_btn_global",
                     width="stretch",
                 ):
                     try:
-                        sal_parsed = parse_salary_tax_sheet_pdf(sal_file.getvalue())
-                        st.session_state[f"_sal_preview_{tax_owner}_{tax_fy}"] = sal_parsed
+                        sal_parsed = parse_salary_tax_sheet_pdf(sal_file.getvalue(), known_owners=owner_opts)
+                        st.session_state["_sal_preview_global"] = sal_parsed
                     except Exception as exc:
                         st.error(f"Could not parse employer tax sheet: {exc}")
-                if isinstance(st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}"), dict):
+                if isinstance(st.session_state.get("_sal_preview_global"), dict):
                     st.caption("Preview ready below — review diff & apply.")
             elif profile.get("last_salary_sheet_date"):
                 st.caption(f"Last synced: `{profile['last_salary_sheet_date']}`")
             else:
                 st.caption("Cumulative full-year sanity check (base, ESOP, NPS, TDS).")
 
-    # Full-width Employer Salary Tax Sheet preview panel
-    sal_prev = st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}")
+    # Full-width Employer Salary Tax Sheet preview panel (dropdown-agnostic target)
+    sal_prev = st.session_state.get("_sal_preview_global")
     if isinstance(sal_prev, dict):
+        sal_tgt_owner = sal_prev.get("detected_owner") or tax_owner
+        sal_tgt_fy = sal_prev.get("detected_fy") or tax_fy
+        sal_tgt_prof = _load_or_init(sal_tgt_owner, sal_tgt_fy, db_path)
+        sal_tgt_calc = compute_tax_summary(sal_tgt_prof)
         with st.container(border=True):
-            st.markdown("##### Preview: Employer Salary Tax Sheet Sanity Check")
-            det_fy = sal_prev.get("detected_fy") or ""
-            if det_fy and det_fy != tax_fy:
-                st.warning(f"Sheet appears to be for FY `{det_fy}`, while `{tax_fy}` is selected — verify before applying.")
-            cur_gs = float(profile.get("gross_salary") or 0.0)
+            st.markdown(f"##### Preview: Employer Salary Tax Sheet → Saving to **{sal_tgt_owner} · FY {sal_tgt_fy}**")
+            cur_gs = float(sal_tgt_prof.get("gross_salary") or 0.0)
             pdf_gs = float(sal_prev.get("gross_salary") or 0.0)
             gs_diff = pdf_gs - cur_gs
             gs_pct = (abs(gs_diff) / cur_gs * 100.0) if cur_gs > 0 else (100.0 if pdf_gs > 0 else 0.0)
@@ -311,21 +327,21 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 },
                 {
                     "Field": "Standard Deduction",
-                    "Current DB": format_inr(float(profile.get("standard_deduction") or 0.0)),
+                    "Current DB": format_inr(float(sal_tgt_prof.get("standard_deduction") or 0.0)),
                     "Payroll PDF": format_inr(float(sal_prev.get("standard_deduction") or 0.0)),
-                    "Delta": format_inr(float(sal_prev.get("standard_deduction") or 0.0) - float(profile.get("standard_deduction") or 0.0), signed=True),
+                    "Delta": format_inr(float(sal_prev.get("standard_deduction") or 0.0) - float(sal_tgt_prof.get("standard_deduction") or 0.0), signed=True),
                 },
                 {
                     "Field": "Employer NPS (80CCD(2))",
-                    "Current DB": format_inr(float(profile.get("employer_nps") or 0.0)),
+                    "Current DB": format_inr(float(sal_tgt_prof.get("employer_nps") or 0.0)),
                     "Payroll PDF": format_inr(float(sal_prev.get("employer_nps") or 0.0)),
-                    "Delta": format_inr(float(sal_prev.get("employer_nps") or 0.0) - float(profile.get("employer_nps") or 0.0), signed=True),
+                    "Delta": format_inr(float(sal_prev.get("employer_nps") or 0.0) - float(sal_tgt_prof.get("employer_nps") or 0.0), signed=True),
                 },
                 {
                     "Field": "Standalone Salary Tax (FY proj.)",
-                    "Current DB": format_inr(float(calc["salary_tax_standalone"])),
+                    "Current DB": format_inr(float(sal_tgt_calc["salary_tax_standalone"])),
                     "Payroll PDF": format_inr(float(sal_prev.get("total_tax_projected") or 0.0)),
-                    "Delta": format_inr(float(sal_prev.get("total_tax_projected") or 0.0) - float(calc["salary_tax_standalone"]), signed=True),
+                    "Delta": format_inr(float(sal_prev.get("total_tax_projected") or 0.0) - float(sal_tgt_calc["salary_tax_standalone"]), signed=True),
                 },
             ]
             st.dataframe(diff_rows, width="stretch", hide_index=True)
@@ -337,21 +353,21 @@ def render_tax_tab(selection: SidebarSelection) -> None:
             )
             sa1, sa2 = st.columns([1.2, 1.0], vertical_alignment="center")
             with sa1:
-                if st.button("Apply Payroll Salary Numbers", type="primary", icon=":material/check_circle:", key=f"tax_sal_apply_{tax_owner}_{tax_fy}", width="stretch"):
-                    profile["gross_salary"] = pdf_gs
+                if st.button(f"Apply to {sal_tgt_owner} (FY {sal_tgt_fy})", type="primary", icon=":material/check_circle:", key="tax_sal_apply_global", width="stretch"):
+                    sal_tgt_prof["gross_salary"] = pdf_gs
                     if float(sal_prev.get("standard_deduction") or 0.0) > 0:
-                        profile["standard_deduction"] = float(sal_prev["standard_deduction"])
+                        sal_tgt_prof["standard_deduction"] = float(sal_prev["standard_deduction"])
                     if float(sal_prev.get("employer_nps") or 0.0) >= 0:
-                        profile["employer_nps"] = float(sal_prev["employer_nps"])
-                    profile["last_salary_sheet_date"] = sal_prev.get("sheet_date") or date.today().isoformat()
-                    profile["last_salary_sheet_tds"] = float(sal_prev.get("tds_ytd_total") or 0.0)
-                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                    st.session_state.pop(f"_sal_preview_{tax_owner}_{tax_fy}", None)
-                    st.success(f"Synced salary figures from {profile['last_salary_sheet_date']} sheet.")
+                        sal_tgt_prof["employer_nps"] = float(sal_prev["employer_nps"])
+                    sal_tgt_prof["last_salary_sheet_date"] = sal_prev.get("sheet_date") or date.today().isoformat()
+                    sal_tgt_prof["last_salary_sheet_tds"] = float(sal_prev.get("tds_ytd_total") or 0.0)
+                    upsert_tax_profile(sal_tgt_owner, sal_tgt_fy, sal_tgt_prof, db_path=db_path)
+                    st.session_state.pop("_sal_preview_global", None)
+                    st.toast(f"Synced salary figures → {sal_tgt_owner} (FY {sal_tgt_fy})")
                     st.rerun()
             with sa2:
-                if st.button("Dismiss Preview", icon=":material/close:", key=f"tax_sal_dismiss_{tax_owner}_{tax_fy}", width="stretch"):
-                    st.session_state.pop(f"_sal_preview_{tax_owner}_{tax_fy}", None)
+                if st.button("Dismiss Preview", icon=":material/close:", key="tax_sal_dismiss_global", width="stretch"):
+                    st.session_state.pop("_sal_preview_global", None)
                     st.rerun()
 
     # Optional: HDFC Bank Statement (for interim dividend/interest before AIS/Form 16A updates)
@@ -389,19 +405,22 @@ def render_tax_tab(selection: SidebarSelection) -> None:
         elif profile.get("last_bank_file"):
             st.caption(f"Last: `{profile['last_bank_file']}`")
 
-    # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
-    ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
+    # Full-width AIS / Form 26AS preview panel (dropdown-agnostic target)
+    ais_prev = st.session_state.get("_ais_preview_global")
     if isinstance(ais_prev, dict):
+        ais_tgt_owner = ais_prev.get("detected_owner") or tax_owner
+        ais_tgt_fy = ais_prev.get("detected_fy") or tax_fy
+        ais_tgt_prof = _load_or_init(ais_tgt_owner, ais_tgt_fy, db_path)
         with st.container(border=True):
-            st.markdown(f"##### Preview: {ais_prev.get('doc_type', 'AIS / Form 26AS')} Safe-Merge")
+            st.markdown(f"##### Preview: {ais_prev.get('doc_type', 'AIS / Form 26AS')} → Saving to **{ais_tgt_owner} · FY {ais_tgt_fy}**")
             prev_rows = [
-                {"Field": "Dividend Income", "Current DB (₹)": float(profile.get("dividend_income") or 0.0), "PDF (₹)": float(ais_prev.get("dividend_income") or 0.0)},
-                {"Field": "Bank / FD Interest", "Current DB (₹)": float(profile.get("bank_interest") or 0.0), "PDF (₹)": float(ais_prev.get("bank_interest") or 0.0)},
-                {"Field": "EPF Taxable Interest", "Current DB (₹)": float(profile.get("epf_interest") or 0.0), "PDF (₹)": float(ais_prev.get("epf_interest") or 0.0)},
-                {"Field": "LRS TCS (PPFAS GIFT)", "Current DB (₹)": float(profile.get("tds_lrs_tcs") or 0.0), "PDF (₹)": float(ais_prev.get("tds_lrs_tcs") or 0.0)},
-                {"Field": "Dividend TDS", "Current DB (₹)": float(profile.get("tds_dividend") or 0.0), "PDF (₹)": float(ais_prev.get("tds_dividend") or 0.0)},
-                {"Field": "Interest TDS", "Current DB (₹)": float(profile.get("tds_interest") or 0.0), "PDF (₹)": float(ais_prev.get("tds_interest") or 0.0)},
-                {"Field": "Advance Tax Paid", "Current DB (₹)": float(profile.get("advance_tax_paid") or 0.0), "PDF (₹)": float(ais_prev.get("advance_tax_paid") or 0.0)},
+                {"Field": "Dividend Income", "Current DB (₹)": float(ais_tgt_prof.get("dividend_income") or 0.0), "PDF (₹)": float(ais_prev.get("dividend_income") or 0.0)},
+                {"Field": "Bank / FD Interest", "Current DB (₹)": float(ais_tgt_prof.get("bank_interest") or 0.0), "PDF (₹)": float(ais_prev.get("bank_interest") or 0.0)},
+                {"Field": "EPF Taxable Interest", "Current DB (₹)": float(ais_tgt_prof.get("epf_interest") or 0.0), "PDF (₹)": float(ais_prev.get("epf_interest") or 0.0)},
+                {"Field": "LRS TCS (PPFAS GIFT)", "Current DB (₹)": float(ais_tgt_prof.get("tds_lrs_tcs") or 0.0), "PDF (₹)": float(ais_prev.get("tds_lrs_tcs") or 0.0)},
+                {"Field": "Dividend TDS", "Current DB (₹)": float(ais_tgt_prof.get("tds_dividend") or 0.0), "PDF (₹)": float(ais_prev.get("tds_dividend") or 0.0)},
+                {"Field": "Interest TDS", "Current DB (₹)": float(ais_tgt_prof.get("tds_interest") or 0.0), "PDF (₹)": float(ais_prev.get("tds_interest") or 0.0)},
+                {"Field": "Advance Tax Paid", "Current DB (₹)": float(ais_tgt_prof.get("advance_tax_paid") or 0.0), "PDF (₹)": float(ais_prev.get("advance_tax_paid") or 0.0)},
             ]
             st.dataframe(prev_rows, width="stretch", hide_index=True)
             if float(ais_prev.get("salary_ytd_info") or 0.0) > 0:
@@ -409,43 +428,47 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     f"Salary YTD seen in PDF: {format_inr(ais_prev['salary_ytd_info'])} "
                     f"(TDS: {format_inr(ais_prev['salary_tds_ytd_info'])}) — annual Salary setting preserved."
                 )
-            cur_div_src = str(profile.get("dividend_source") or "").upper()
+            cur_div_src = str(ais_tgt_prof.get("dividend_source") or "").upper()
             src_note = f" (active dividend source: `{cur_div_src}`)" if cur_div_src else ""
             st.caption(
                 f"Safe-merge: priority is **AIS > 5paisa / 26AS > Bank**{src_note}; "
                 "non-zero DB values are never wiped by `0`, and Advance Tax uses `max(DB, PDF)`."
             )
-            if st.button("Confirm & Safe-Apply PDF", type="primary", icon=":material/check_circle:", key=f"tax_ais_btn_{tax_owner}_{tax_fy}", width="stretch"):
-                pdf_src = "26as" if "26as" in str(ais_prev.get("doc_type") or "").lower() else "ais"
-                if float(ais_prev.get("dividend_income") or 0.0) > 0.0:
-                    merge_dividend_income(profile, float(ais_prev["dividend_income"]), source=pdf_src)
-                for key in ("tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
-                    val = float(ais_prev.get(key) or 0.0)
-                    if val > float(profile.get(key) or 0.0):
-                        profile[key] = val
-                prev_adv_paid = float(profile.get("advance_tax_paid") or 0.0)
-                ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
-                if ais_adv > prev_adv_paid:
-                    profile["advance_tax_paid"] = ais_adv
-                existing_ch = list(profile.get("advance_tax_challans") or [])
-                has_lump_prior = any("PRIOR" in str(c.get("ref") or "").upper() for c in existing_ch)
-                if has_lump_prior and ais_prev.get("advance_tax_challans"):
-                    st.warning("Note: profile contains a lump-sum PRIOR challan; review challans below to ensure no double-counting.")
-                seen_ch = {(str(c.get("date", "")), str(c.get("ref", "")), round(float(c.get("amount") or 0.0))) for c in existing_ch}
-                for ch in ais_prev.get("advance_tax_challans") or []:
-                    sig = (str(ch.get("date", "")), str(ch.get("ref", "")), round(float(ch.get("amount") or 0.0)))
-                    if sig not in seen_ch and float(ch.get("amount") or 0.0) > 0:
-                        if not (has_lump_prior and str(ch.get("date", ""))[:10] <= f"{tax_fy.split('-')[0]}-09-30"):
-                            existing_ch.append(ch)
-                            seen_ch.add(sig)
-                if existing_ch:
-                    profile["advance_tax_challans"] = existing_ch
-                    ch_sum = sum(float(c.get("amount") or 0.0) for c in existing_ch)
-                    profile["advance_tax_paid"] = max(prev_adv_paid, ch_sum)
-                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                st.session_state.pop(f"_ais_preview_{tax_owner}_{tax_fy}", None)
-                st.success(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} values to DB.")
-                st.rerun()
+            ab1, ab2 = st.columns([1.2, 1.0], vertical_alignment="center")
+            with ab1:
+                if st.button(f"Safe-Apply to {ais_tgt_owner} (FY {ais_tgt_fy})", type="primary", icon=":material/check_circle:", key="tax_ais_btn_global", width="stretch"):
+                    pdf_src = "26as" if "26as" in str(ais_prev.get("doc_type") or "").lower() else "ais"
+                    if float(ais_prev.get("dividend_income") or 0.0) > 0.0:
+                        merge_dividend_income(ais_tgt_prof, float(ais_prev["dividend_income"]), source=pdf_src)
+                    for key in ("tds_dividend", "bank_interest", "epf_interest", "tds_interest", "tds_lrs_tcs"):
+                        val = float(ais_prev.get(key) or 0.0)
+                        if val > float(ais_tgt_prof.get(key) or 0.0):
+                            ais_tgt_prof[key] = val
+                    prev_adv_paid = float(ais_tgt_prof.get("advance_tax_paid") or 0.0)
+                    ais_adv = float(ais_prev.get("advance_tax_paid") or 0.0)
+                    if ais_adv > prev_adv_paid:
+                        ais_tgt_prof["advance_tax_paid"] = ais_adv
+                    existing_ch = list(ais_tgt_prof.get("advance_tax_challans") or [])
+                    has_lump_prior = any("PRIOR" in str(c.get("ref") or "").upper() for c in existing_ch)
+                    seen_ch = {(str(c.get("date", "")), str(c.get("ref", "")), round(float(c.get("amount") or 0.0))) for c in existing_ch}
+                    for ch in ais_prev.get("advance_tax_challans") or []:
+                        sig = (str(ch.get("date", "")), str(ch.get("ref", "")), round(float(ch.get("amount") or 0.0)))
+                        if sig not in seen_ch and float(ch.get("amount") or 0.0) > 0:
+                            if not (has_lump_prior and str(ch.get("date", ""))[:10] <= f"{ais_tgt_fy.split('-')[0]}-09-30"):
+                                existing_ch.append(ch)
+                                seen_ch.add(sig)
+                    if existing_ch:
+                        ais_tgt_prof["advance_tax_challans"] = existing_ch
+                        ch_sum = sum(float(c.get("amount") or 0.0) for c in existing_ch)
+                        ais_tgt_prof["advance_tax_paid"] = max(prev_adv_paid, ch_sum)
+                    upsert_tax_profile(ais_tgt_owner, ais_tgt_fy, ais_tgt_prof, db_path=db_path)
+                    st.session_state.pop("_ais_preview_global", None)
+                    st.toast(f"Safe-applied {ais_prev.get('doc_type', 'PDF')} → {ais_tgt_owner} (FY {ais_tgt_fy})")
+                    st.rerun()
+            with ab2:
+                if st.button("Dismiss Preview", icon=":material/close:", key="tax_ais_dismiss_global", width="stretch"):
+                    st.session_state.pop("_ais_preview_global", None)
+                    st.rerun()
 
     st.divider()
 
@@ -453,8 +476,8 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     st.markdown("#### Meru Capital 30% Fee Tracker (Tentative vs Actual Invoices)")
     m_status = (
         f"Pre-Fee F&O + Comm Profit: **{format_inr(meru['net_trading_profit_pre_meru'])}** · "
-        f"Actual Invoiced Fee (`{meru['invoice_count']}` invoices): **{format_inr(meru['actual_invoiced_fee'])}** "
-        f"(covers {format_inr(meru['covered_profit'])} profit) · "
+        f"Actual Invoiced (`{meru['invoice_count']}`): **{format_inr(meru['actual_invoiced_fee'])}** "
+        f"(covers {format_inr(meru['covered_profit'])} · **{meru.get('coverage_pct', 0.0):.1f}%** of YTD profit) · "
     )
     if meru["has_tentative"]:
         m_status += (
@@ -470,50 +493,88 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     mc_up1, mc_up2 = st.columns([2.4, 1.1], vertical_alignment="bottom")
     with mc_up1:
         meru_pdf = st.file_uploader(
-            "Upload Meru Capital Invoice PDF (additive — each invoice adds on top of prior periods)",
+            "Upload Meru Capital Invoice PDF (auto-routes to right owner & FY; additive)",
             type=["pdf"],
-            key=f"meru_pdf_up_{tax_owner}_{tax_fy}",
+            key="meru_pdf_up_global",
         )
     with mc_up2:
         if st.button(
-            "Scan & Add Invoice PDF",
-            type="primary",
+            "Scan Invoice PDF",
             icon=":material/receipt_long:",
-            key=f"meru_pdf_add_{tax_owner}_{tax_fy}",
+            key="meru_pdf_scan_global",
             disabled=meru_pdf is None,
             width="stretch",
         ) and meru_pdf is not None:
             try:
-                mp = parse_meru_invoice_pdf(meru_pdf.getvalue())
-                inv_sig = (mp["date"], mp["period"], round(float(mp["fee_amount"])))
-                inv_no = str(mp.get("invoice_no") or "").strip().lower()
-                is_dup = any(
-                    (inv_no and inv_no in str(x.get("notes") or "").lower())
-                    or (str(x.get("date", "")), str(x.get("period", "")), round(float(x.get("fee_amount") or 0.0))) == inv_sig
-                    for x in invoices
-                )
-                if is_dup:
-                    st.warning(f"Invoice **{mp.get('invoice_no') or mp['period']}** ({format_inr(mp['fee_amount'])}) is already logged.")
-                else:
-                    invoices.append(
-                        {
-                            "date": mp["date"] or f"{fy_y0}-12-31",
-                            "period": mp["period"],
-                            "profit_covered": 0.0,
-                            "fee_amount": float(mp["fee_amount"]),
-                            "notes": mp["notes"],
-                        }
-                    )
-                    profile["meru_invoices"] = invoices
-                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                    st.success(
-                        f"Added Meru invoice **{mp.get('invoice_no') or mp['period']}** — "
-                        f"Total After GST: **{format_inr(mp['fee_amount'])}** "
-                        f"(covers {format_inr(mp['fee_amount'] / (max(0.01, float(profile.get('meru_fee_pct') or 30.0) / 100.0)))} profit)."
-                    )
-                    st.rerun()
+                mp = parse_meru_invoice_pdf(meru_pdf.getvalue(), known_owners=owner_opts)
+                st.session_state["_meru_preview_global"] = mp
             except Exception as exc:
                 st.error(f"Could not parse Meru invoice PDF: {exc}")
+
+    meru_prev = st.session_state.get("_meru_preview_global")
+    if isinstance(meru_prev, dict):
+        m_tgt_owner = meru_prev.get("detected_owner") or tax_owner
+        m_tgt_fy = meru_prev.get("service_fy") or tax_fy
+        m_tgt_prof = _load_or_init(m_tgt_owner, m_tgt_fy, db_path)
+        m_tgt_invoices = list(m_tgt_prof.get("meru_invoices") or [])
+        m_tgt_calc = compute_tax_summary(m_tgt_prof)
+        m_eff_rate = max(0.01, float(m_tgt_calc["meru"]["effective_meru_rate_pct"]) / 100.0)
+        implied_cov = float(meru_prev["fee_amount"]) / m_eff_rate
+
+        inv_sig = (meru_prev["date"], meru_prev["period"], round(float(meru_prev["fee_amount"])))
+        inv_no_l = str(meru_prev.get("invoice_no") or "").strip().lower()
+        is_dup = any(
+            (inv_no_l and inv_no_l in str(x.get("notes") or "").lower())
+            or (str(x.get("date", "")), str(x.get("period", "")), round(float(x.get("fee_amount") or 0.0))) == inv_sig
+            for x in m_tgt_invoices
+        )
+        with st.container(border=True):
+            st.markdown(f"##### Preview: Meru Invoice → Routing to **{m_tgt_owner} · FY {m_tgt_fy}**")
+            st.dataframe(
+                [
+                    {
+                        "Invoice No.": meru_prev.get("invoice_no") or "—",
+                        "Date": meru_prev.get("date") or "—",
+                        "Period": meru_prev.get("period") or "—",
+                        "Base": format_inr(float(meru_prev.get("base_amount") or 0.0)),
+                        "GST": format_inr(float(meru_prev.get("gst_amount") or 0.0)),
+                        "Total After GST": format_inr(float(meru_prev["fee_amount"])),
+                        "Implied Profit Covered": format_inr(implied_cov),
+                    }
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+            if is_dup:
+                st.warning(f"Already logged in **{m_tgt_owner} (FY {m_tgt_fy})** — duplicate skipped.")
+            mb1, mb2 = st.columns([1.2, 1.0], vertical_alignment="center")
+            with mb1:
+                if st.button(
+                    f"Confirm & Add to {m_tgt_owner} (FY {m_tgt_fy})",
+                    type="primary",
+                    icon=":material/check_circle:",
+                    key="meru_pdf_confirm_global",
+                    disabled=is_dup,
+                    width="stretch",
+                ):
+                    m_tgt_invoices.append(
+                        {
+                            "date": meru_prev["date"] or f"{m_tgt_fy.split('-')[0]}-12-31",
+                            "period": meru_prev["period"],
+                            "profit_covered": 0.0,
+                            "fee_amount": float(meru_prev["fee_amount"]),
+                            "notes": meru_prev["notes"],
+                        }
+                    )
+                    m_tgt_prof["meru_invoices"] = m_tgt_invoices
+                    upsert_tax_profile(m_tgt_owner, m_tgt_fy, m_tgt_prof, db_path=db_path)
+                    st.session_state.pop("_meru_preview_global", None)
+                    st.toast(f"Added {meru_prev.get('invoice_no') or meru_prev['period']} → {m_tgt_owner} (FY {m_tgt_fy})")
+                    st.rerun()
+            with mb2:
+                if st.button("Dismiss Preview", icon=":material/close:", key="meru_pdf_dismiss_global", width="stretch"):
+                    st.session_state.pop("_meru_preview_global", None)
+                    st.rerun()
 
     if invoices:
         inv_df = pd.DataFrame(invoices).copy()

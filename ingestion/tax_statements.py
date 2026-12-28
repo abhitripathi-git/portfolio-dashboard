@@ -38,6 +38,59 @@ def _to_float(val: Any) -> float:
         return 0.0
 
 
+def _detect_owner_from_text(text: str, known_owners: list[str] | None = None) -> str:
+    """Match a known family owner's name in-memory from document text without returning PII."""
+    if not text or not known_owners:
+        return ""
+    clean_owners = sorted({str(o).strip() for o in known_owners if str(o).strip()}, key=len, reverse=True)
+    if not clean_owners:
+        return ""
+    # Prefer header/name lines first to avoid false matches in body notes/addresses
+    header_lines = "\n".join(
+        line for line in text.splitlines()[:45]
+        if any(k in line.lower() for k in ("name", "assessee", "employee", "receiver", "billed to", "client", "beneficiary"))
+    )
+    search_scopes = [header_lines, "\n".join(text.splitlines()[:45]), text[:4000]]
+    for scope in search_scopes:
+        if not scope:
+            continue
+        hits = [
+            o for o in clean_owners
+            if re.search(rf"\b{re.escape(o)}\b", scope, flags=re.IGNORECASE)
+        ]
+        if len(hits) == 1:
+            return hits[0]
+    return ""
+
+
+def _infer_service_fy_from_period(period: str, fallback_date_iso: str = "") -> str:
+    """Infer Indian Financial Year ('YYYY-YY') from a service period first, then fallback date."""
+    p = str(period or "").strip()
+    if p:
+        # Match explicit FY/quarter format like "Q3 2026-27" or "FY 2026-27"
+        m_fy = re.search(r"\b(20\d{2})\s*[-/]\s*(\d{2,4})\b", p)
+        if m_fy:
+            y1 = int(m_fy.group(1))
+            y2_raw = m_fy.group(2)
+            y2 = int(y2_raw) if len(y2_raw) == 2 else int(y2_raw[-2:])
+            if y2 == (y1 + 1) % 100:
+                return f"{y1}-{y2:02d}"
+        # Match ending month + year like "Jan-Mar 2027" -> 2026-27, "Jan-Sep 2026" -> 2026-27, "Dec 2026" -> 2026-27
+        m_end = re.findall(r"([A-Za-z]{3,9})\s+(20\d{2})", p)
+        if m_end:
+            mon_str, yr_str = m_end[-1]
+            pdt = pd.to_datetime(f"01 {mon_str} {yr_str}", errors="coerce")
+            if pd.notna(pdt):
+                start_yr = pdt.year if pdt.month >= 4 else pdt.year - 1
+                return f"{start_yr}-{str(start_yr + 1)[-2:]}"
+    if fallback_date_iso:
+        pdt = pd.to_datetime(fallback_date_iso, errors="coerce")
+        if pd.notna(pdt):
+            start_yr = pdt.year if pdt.month >= 4 else pdt.year - 1
+            return f"{start_yr}-{str(start_yr + 1)[-2:]}"
+    return ""
+
+
 def _read_all_sheets(file_bytes: bytes, filename: str) -> dict[str, pd.DataFrame]:
     lower = filename.lower()
     buf = io.BytesIO(file_bytes)
@@ -50,7 +103,11 @@ def _read_all_sheets(file_bytes: bytes, filename: str) -> dict[str, pd.DataFrame
     }
 
 
-def _try_parse_fivepaisa_tax_report_xlsx(file_bytes: bytes, filename: str) -> dict[str, Any] | None:
+def _try_parse_fivepaisa_tax_report_xlsx(
+    file_bytes: bytes,
+    filename: str,
+    known_owners: list[str] | None = None,
+) -> dict[str, Any] | None:
     """Delegate multi-sheet 5paisa Tax Report .xlsx workbooks to fivepaisa_suite's exact parser."""
     if not filename.lower().endswith(".xlsx"):
         return None
@@ -58,11 +115,21 @@ def _try_parse_fivepaisa_tax_report_xlsx(file_bytes: bytes, filename: str) -> di
     from ingestion.fivepaisa_suite import _parse_tax_report_summary
 
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    detected_owner = ""
     try:
         snames = {str(s).strip().lower() for s in wb.sheetnames}
         # Match 5paisa TaxReport signature strictly so non-5paisa Excel files fall back cleanly
         if not {"equity", "derivatives", "commodity", "holdings", "charges"}.issubset(snames):
             return None
+        if known_owners and wb.sheetnames:
+            head_chunks: list[str] = []
+            for sname in wb.sheetnames[:2]:
+                ws = wb[sname]
+                for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                    if r_idx >= 12:
+                        break
+                    head_chunks.append(" ".join(str(v) for v in row if v is not None))
+            detected_owner = _detect_owner_from_text("\n".join(head_chunks), known_owners)
         parsed = _parse_tax_report_summary(wb)
     finally:
         wb.close()
@@ -90,14 +157,19 @@ def _try_parse_fivepaisa_tax_report_xlsx(file_bytes: bytes, filename: str) -> di
         "fno_comm_charges": round(float(patch.get("fno_comm_charges") or 0.0), 2),
         "dividend_found": 0.0,
         "detected_fy": fy,
+        "detected_owner": detected_owner,
         "client_code": cc,
         "notes": notes,
     }
 
 
-def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
+def parse_fivepaisa_tax_pnl(
+    file_bytes: bytes,
+    filename: str,
+    known_owners: list[str] | None = None,
+) -> dict[str, Any]:
     """Extract STCG, LTCG, MF STCG/LTCG, F&O, Commodity, Intraday, and F&O/Comm charges from 5paisa Tax P&L."""
-    suite_res = _try_parse_fivepaisa_tax_report_xlsx(file_bytes, filename)
+    suite_res = _try_parse_fivepaisa_tax_report_xlsx(file_bytes, filename, known_owners=known_owners)
     if suite_res is not None:
         return suite_res
 
@@ -112,19 +184,24 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
     fno_comm_charges = 0.0
     dividend_found = 0.0
     detected_fy = ""
+    detected_owner = ""
     notes: list[str] = []
     _fy_re = re.compile(r"\b(20\d{2})\s*[-/]\s*(\d{2,4})\b")
 
     for df in sheets.values():
         head_txt = " ".join(str(c) for c in df.head(15).to_numpy().ravel() if pd.notna(c))
-        m_fy = _fy_re.search(head_txt)
-        if m_fy:
-            y1 = int(m_fy.group(1))
-            y2_raw = m_fy.group(2)
-            y2 = int(y2_raw) if len(y2_raw) == 2 else int(y2_raw[-2:])
-            if y2 == (y1 + 1) % 100:
-                detected_fy = f"{y1}-{y2:02d}"
-                break
+        if not detected_owner and known_owners:
+            detected_owner = _detect_owner_from_text(head_txt, known_owners)
+        if not detected_fy:
+            m_fy = _fy_re.search(head_txt)
+            if m_fy:
+                y1 = int(m_fy.group(1))
+                y2_raw = m_fy.group(2)
+                y2 = int(y2_raw) if len(y2_raw) == 2 else int(y2_raw[-2:])
+                if y2 == (y1 + 1) % 100:
+                    detected_fy = f"{y1}-{y2:02d}"
+        if detected_fy and (detected_owner or not known_owners):
+            break
 
     def _scan_summary_sheet(df: pd.DataFrame, sname: str) -> bool:
         nonlocal stcg_eq, ltcg_eq, fno_pnl, commodity_pnl, intraday_pnl, fno_comm_charges, dividend_found
@@ -233,6 +310,7 @@ def parse_fivepaisa_tax_pnl(file_bytes: bytes, filename: str) -> dict[str, Any]:
         "fno_comm_charges": round(fno_comm_charges, 2),
         "dividend_found": round(dividend_found, 2),
         "detected_fy": detected_fy,
+        "detected_owner": detected_owner,
         "notes": notes or ["No standard P&L headers auto-matched; verify or enter numbers manually."],
     }
 
@@ -583,20 +661,50 @@ def parse_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -
     }
 
 
-def parse_ais_or_26as_pdf(file_bytes: bytes, password: str = "", fy: str = "2026-27") -> dict[str, Any]:
+def parse_ais_or_26as_pdf(
+    file_bytes: bytes,
+    password: str = "",
+    fy: str = "2026-27",
+    known_owners: list[str] | None = None,
+) -> dict[str, Any]:
     """Auto-detect AIS (Form 168) vs TRACES Form 26AS PDF and parse tax credits & income."""
     import pdfplumber
 
     first_text = ""
     with pdfplumber.open(io.BytesIO(file_bytes), password=password or None) as pdf:
         if pdf.pages:
-            first_text = (pdf.pages[0].extract_text() or "").lower()
-    if "form 26as" in first_text or "annual tax statement" in first_text or "traces" in first_text:
-        return parse_26as_pdf(file_bytes, password=password, fy=fy)
-    return parse_ais_pdf(file_bytes, password=password, fy=fy)
+            first_text = pdf.pages[0].extract_text() or ""
+    low = first_text.lower()
+    detected_owner = _detect_owner_from_text(first_text, known_owners)
+    detected_fy = ""
+    # Prefer explicit Financial Year / Tax Year label before Assessment Year
+    m_ty = re.search(r"(?:financial|tax)\s*year\s*[:\-]?\s*(20\d{2})\s*[-/]\s*(\d{2,4})", low)
+    if m_ty:
+        y1 = int(m_ty.group(1))
+        y2 = int(m_ty.group(2)[-2:])
+        if y2 == (y1 + 1) % 100:
+            detected_fy = f"{y1}-{y2:02d}"
+    else:
+        m_ay = re.search(r"assessment\s*year\s*[:\-]?\s*(20\d{2})\s*[-/]\s*(\d{2,4})", low)
+        if m_ay:
+            ay1 = int(m_ay.group(1))
+            detected_fy = f"{ay1 - 1}-{str(ay1)[-2:]}"
+
+    eff_fy = detected_fy or fy
+    if "form 26as" in low or "annual tax statement" in low or "traces" in low:
+        res = parse_26as_pdf(file_bytes, password=password, fy=eff_fy)
+    else:
+        res = parse_ais_pdf(file_bytes, password=password, fy=eff_fy)
+    res["detected_owner"] = detected_owner
+    res["detected_fy"] = detected_fy
+    return res
 
 
-def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[str, Any]:
+def parse_salary_tax_sheet_pdf(
+    file_bytes: bytes,
+    password: str = "",
+    known_owners: list[str] | None = None,
+) -> dict[str, Any]:
     """Parse an employer Income Tax Computation Sheet PDF (e.g., Tesco Bengaluru monthly projection).
 
     Intentionally excludes PII (PAN, Employee No., Name) from the returned dictionary.
@@ -645,6 +753,7 @@ def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[st
 
     regime_m = re.search(r"tax\s*regime\s*[:\-]?\s*(new|old)", full_text, flags=re.IGNORECASE)
     regime = regime_m.group(1).title() if regime_m else ""
+    detected_owner = _detect_owner_from_text(full_text, known_owners)
 
     gross_salary = _extract_last_amount((r"\bgross\s+income\b", r"\bgross\s+salary\b"))
     std_ded = _extract_last_amount((r"\bstandard\s+deduction\b",))
@@ -666,6 +775,7 @@ def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[st
         "doc_type": "Employer Tax Sheet",
         "sheet_date": sheet_date_iso,
         "detected_fy": detected_fy,
+        "detected_owner": detected_owner,
         "regime": regime,
         "gross_salary": gross_salary or 0.0,
         "standard_deduction": std_ded if std_ded is not None else 75_000.0,
@@ -682,10 +792,14 @@ def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[st
     }
 
 
-def parse_meru_invoice_pdf(file_bytes: bytes, password: str = "") -> dict[str, Any]:
+def parse_meru_invoice_pdf(
+    file_bytes: bytes,
+    password: str = "",
+    known_owners: list[str] | None = None,
+) -> dict[str, Any]:
     """Parse a Meru Capitals consulting fee invoice PDF (GST-inclusive total = 30% profit share).
 
-    Intentionally excludes receiver PII (address, PAN, bank account details).
+    Intentionally excludes receiver PII (full name, address, PAN, bank account details).
     """
     import pdfplumber
 
@@ -699,6 +813,8 @@ def parse_meru_invoice_pdf(file_bytes: bytes, password: str = "") -> dict[str, A
     if not full_text.strip():
         raise ValueError("No readable text found in Meru invoice PDF.")
 
+    detected_owner = _detect_owner_from_text(full_text, known_owners)
+
     inv_no_m = re.search(r"(Meru/[0-9\-]+/[0-9A-Za-z]+)", full_text, flags=re.IGNORECASE)
     inv_no = inv_no_m.group(1).strip() if inv_no_m else ""
 
@@ -710,9 +826,20 @@ def parse_meru_invoice_pdf(file_bytes: bytes, password: str = "") -> dict[str, A
             inv_date_iso = pdt.date().isoformat()
 
     period = ""
-    pm = re.search(r"consulting\s*fee\s+([A-Za-z]{3,9}\s*[\-–to]+\s*[A-Za-z]{3,9}\s+\d{4})", full_text, flags=re.IGNORECASE)
-    if pm:
-        period = re.sub(r"\s+", " ", pm.group(1)).strip()
+    _period_patterns = (
+        r"(?:consulting|performance|advisory|management)\s*fee\s+([A-Za-z]{3,9}(?:\s+\d{4})?\s*[\-–to]+\s*[A-Za-z]{3,9}\s+\d{4})",
+        r"profit\s*share\s+([A-Za-z]{3,9}(?:\s+\d{4})?\s*[\-–to]+\s*[A-Za-z]{3,9}\s+\d{4})",
+        r"(?:consulting|performance|advisory|management)\s*fee\s+(Q[1-4]\s*20\d{2}(?:\s*[-/]\s*\d{2,4})?)",
+        r"(?:consulting|performance|advisory|management)\s*fee\s+([A-Za-z]{3,9}\s+20\d{2})",
+        r"profit\s*share\s+(Q[1-4]\s*20\d{2}(?:\s*[-/]\s*\d{2,4})?|[A-Za-z]{3,9}\s+20\d{2})",
+    )
+    for pat in _period_patterns:
+        pm = re.search(pat, full_text, flags=re.IGNORECASE)
+        if pm:
+            period = re.sub(r"\s+", " ", pm.group(1)).strip()
+            break
+
+    service_fy = _infer_service_fy_from_period(period, inv_date_iso)
 
     def _amt_after(pattern: str) -> float | None:
         for line in full_text.splitlines():
@@ -748,6 +875,8 @@ def parse_meru_invoice_pdf(file_bytes: bytes, password: str = "") -> dict[str, A
         "invoice_no": inv_no,
         "date": inv_date_iso,
         "period": period or (inv_date_iso[:7] if inv_date_iso else "Invoice"),
+        "service_fy": service_fy,
+        "detected_owner": detected_owner,
         "base_amount": base_amt,
         "gst_amount": gst_total,
         "fee_amount": total_after_gst,
