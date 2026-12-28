@@ -680,3 +680,77 @@ def parse_salary_tax_sheet_pdf(file_bytes: bytes, password: str = "") -> dict[st
         "net_tax_remaining": net_tax_rem or 0.0,
         "current_month_tax": cur_month_tax or 0.0,
     }
+
+
+def parse_meru_invoice_pdf(file_bytes: bytes, password: str = "") -> dict[str, Any]:
+    """Parse a Meru Capitals consulting fee invoice PDF (GST-inclusive total = 30% profit share).
+
+    Intentionally excludes receiver PII (address, PAN, bank account details).
+    """
+    import pdfplumber
+
+    parts: list[str] = []
+    with pdfplumber.open(io.BytesIO(file_bytes), password=password or None) as pdf:
+        for page in pdf.pages:
+            txt = page.extract_text() or ""
+            if txt:
+                parts.append(txt)
+    full_text = "\n".join(parts)
+    if not full_text.strip():
+        raise ValueError("No readable text found in Meru invoice PDF.")
+
+    inv_no_m = re.search(r"(Meru/[0-9\-]+/[0-9A-Za-z]+)", full_text, flags=re.IGNORECASE)
+    inv_no = inv_no_m.group(1).strip() if inv_no_m else ""
+
+    inv_date_iso = ""
+    dm = re.search(r"invoice\s*date\s*[:\-]?\s*(\d{1,2}[\-\s][A-Za-z]{3,9}[\-\s]\d{2,4})", full_text, flags=re.IGNORECASE)
+    if dm:
+        pdt = pd.to_datetime(dm.group(1), errors="coerce")
+        if pd.notna(pdt):
+            inv_date_iso = pdt.date().isoformat()
+
+    period = ""
+    pm = re.search(r"consulting\s*fee\s+([A-Za-z]{3,9}\s*[\-–to]+\s*[A-Za-z]{3,9}\s+\d{4})", full_text, flags=re.IGNORECASE)
+    if pm:
+        period = re.sub(r"\s+", " ", pm.group(1)).strip()
+
+    def _amt_after(pattern: str) -> float | None:
+        for line in full_text.splitlines():
+            low = line.lower()
+            if re.search(pattern, low):
+                tail = re.sub(pattern, "", low, count=1)
+                nums = re.findall(r"\d[\d,]*(?:\.\d{1,2})?", tail)
+                if nums:
+                    return round(_to_float(nums[-1]), 2)
+        return None
+
+    base_amt = _amt_after(r"total\s+before\s+gst") or 0.0
+    igst_amt = _amt_after(r"\bigst\b(?:\s*\d+%)?") or 0.0
+    cgst_amt = _amt_after(r"\bcgst\b(?:\s*\d+%)?") or 0.0
+    sgst_amt = _amt_after(r"\bsgst\b(?:\s*\d+%)?") or 0.0
+    total_after_gst = _amt_after(r"total\s+after\s+gst") or 0.0
+
+    if total_after_gst <= 0.0 and base_amt > 0.0:
+        total_after_gst = round(base_amt + igst_amt + cgst_amt + sgst_amt, 2)
+    if total_after_gst <= 0.0:
+        raise ValueError("Could not locate 'Total After GST' amount in this PDF.")
+
+    gst_total = round(igst_amt + cgst_amt + sgst_amt, 2)
+    gst_label = "IGST" if igst_amt > 0 else ("CGST+SGST" if (cgst_amt + sgst_amt) > 0 else "GST")
+    note_parts = []
+    if inv_no:
+        note_parts.append(inv_no)
+    if base_amt > 0 and gst_total > 0:
+        note_parts.append(f"({base_amt:,.0f} + {gst_total:,.0f} {gst_label})")
+
+    return {
+        "doc_type": "Meru Invoice",
+        "invoice_no": inv_no,
+        "date": inv_date_iso,
+        "period": period or (inv_date_iso[:7] if inv_date_iso else "Invoice"),
+        "base_amount": base_amt,
+        "gst_amount": gst_total,
+        "fee_amount": total_after_gst,
+        "profit_covered": 0.0,
+        "notes": " ".join(note_parts),
+    }

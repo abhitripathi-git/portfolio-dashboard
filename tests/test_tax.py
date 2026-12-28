@@ -284,3 +284,43 @@ def test_mf_nav_cache_key_alignment_and_crypto_perms(tmp_path) -> None:
     assert (os.stat(enc).st_mode & 0o777) == 0o600
     assert (os.stat(dec).st_mode & 0o777) == 0o600
     assert dec.read_bytes() == b"SQLite test payload"
+
+
+def test_parse_meru_invoice_pdf_no_pii(monkeypatch) -> None:
+    import pdfplumber
+    from ingestion.tax_statements import parse_meru_invoice_pdf
+
+    sample_text = (
+        "INVOICE\n"
+        "Meru Capitals and Investments Private Limited\n"
+        "GSTIN Number: 06AANCM6466A1ZF\n"
+        "Invoice Serial Number: Meru/2026-27/012\n"
+        "Invoice Date: 01-Oct-26\n"
+        "Name : Test Receiver\n"
+        "1 Consulting Fee Jan-Sep 2026 137,497.00 137,497.00\n"
+        "Total Before GST ₹ 137,497.00\n"
+        "CGST 0% ₹ -\n"
+        "SGST 0% ₹ -\n"
+        "IGST 18% ₹ 24,749.00\n"
+        "Total After GST ₹ 162,246.00\n"
+        "Credit Account Number 50200049537907\n"
+    )
+
+    class FakePage:
+        def extract_text(self):
+            return sample_text
+
+    class FakePDF:
+        pages = [FakePage()]
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(pdfplumber, "open", lambda *a, **kw: FakePDF())
+    parsed = parse_meru_invoice_pdf(b"%PDF-fake")
+    assert parsed["invoice_no"] == "Meru/2026-27/012"
+    assert parsed["date"] == "2026-10-01"
+    assert parsed["period"] == "Jan-Sep 2026"
+    assert parsed["base_amount"] == 137_497.0
+    assert parsed["gst_amount"] == 24_749.0
+    assert parsed["fee_amount"] == 162_246.0
+    assert "50200049537907" not in str(parsed)

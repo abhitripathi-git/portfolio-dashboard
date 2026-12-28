@@ -23,6 +23,7 @@ from ingestion.tax_statements import (
     parse_ais_or_26as_pdf,
     parse_bank_statement_income,
     parse_fivepaisa_tax_pnl,
+    parse_meru_invoice_pdf,
     parse_salary_tax_sheet_pdf,
 )
 from ui.components import render_kpi_grid
@@ -256,81 +257,36 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     with u3:
         with st.container(border=True, height="stretch"):
-            st.markdown("##### HDFC Bank Statement")
-            bk_file = st.file_uploader(
-                "Upload Statement (.csv / .xls / .xlsx)",
-                type=["csv", "xls", "xlsx"],
-                key=f"tax_bk_up_{tax_owner}_{tax_fy}",
-            )
-            if bk_file is not None:
-                scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name, fy=tax_fy)
-                st.info(
-                    f"Scanned **{scan['scanned_rows']}** rows → "
-                    f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
-                )
-                if scan["matched_rows"]:
-                    with st.expander("Preview Matched Rows", expanded=False):
-                        st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
-                if st.button(
-                    "Apply Bank Statement",
-                    icon=":material/upload:",
-                    help="Saves scanned Dividend & Bank Interest while preserving EPF taxable interest.",
-                    key=f"tax_bk_btn_{tax_owner}_{tax_fy}",
-                    width="stretch",
-                ):
-                    if scan["dividend_total"] > 0.0:
-                        merge_dividend_income(profile, scan["dividend_total"], source="bank")
-                    if scan["interest_total"] > 0.0:
-                        profile["bank_interest"] = scan["interest_total"]
-                    profile["last_bank_file"] = bk_file.name
-                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
-                    st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
-                    st.rerun()
-            elif profile.get("last_bank_file"):
-                st.caption(f"Last: `{profile['last_bank_file']}`")
-            else:
-                st.caption(f"Auto-filters dividends & interest to FY {tax_fy}.")
-
-    # 3B. Employer Income Tax Computation Sheet Sanity Check (e.g., Tesco monthly PDF)
-    with st.expander("Employer Salary Tax Sheet — Sanity Check & Safe Sync (PDF)", expanded=False):
-        st.caption(
-            "Cumulative by design: every monthly sheet is full-year annualized. "
-            "Upload any month (e.g., Nov → Feb → Mar) to compare Current DB vs. Payroll PDF before syncing."
-        )
-        sal_col1, sal_col2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
-        with sal_col1:
+            st.markdown("##### Employer Salary Tax Sheet")
             sal_file = st.file_uploader(
-                "Upload Employer Tax Computation Sheet (.pdf)",
+                "Upload Tax Computation Sheet (.pdf)",
                 type=["pdf"],
                 key=f"tax_sal_sheet_up_{tax_owner}_{tax_fy}",
             )
-        with sal_col2:
-            scan_sal_clicked = st.button(
-                "Scan Salary Sheet",
-                icon=":material/fact_check:",
-                key=f"tax_sal_scan_btn_{tax_owner}_{tax_fy}",
-                disabled=sal_file is None,
-                width="stretch",
-            )
-        if scan_sal_clicked and sal_file is not None:
-            try:
-                sal_parsed = parse_salary_tax_sheet_pdf(sal_file.getvalue())
-                st.session_state[f"_sal_preview_{tax_owner}_{tax_fy}"] = sal_parsed
-            except Exception as exc:
-                st.error(f"Could not parse employer tax sheet: {exc}")
+            if sal_file is not None:
+                if st.button(
+                    "Scan Salary Sheet",
+                    icon=":material/fact_check:",
+                    key=f"tax_sal_scan_btn_{tax_owner}_{tax_fy}",
+                    width="stretch",
+                ):
+                    try:
+                        sal_parsed = parse_salary_tax_sheet_pdf(sal_file.getvalue())
+                        st.session_state[f"_sal_preview_{tax_owner}_{tax_fy}"] = sal_parsed
+                    except Exception as exc:
+                        st.error(f"Could not parse employer tax sheet: {exc}")
+                if isinstance(st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}"), dict):
+                    st.caption("Preview ready below — review diff & apply.")
+            elif profile.get("last_salary_sheet_date"):
+                st.caption(f"Last synced: `{profile['last_salary_sheet_date']}`")
+            else:
+                st.caption("Cumulative full-year sanity check (base, ESOP, NPS, TDS).")
 
-        if profile.get("last_salary_sheet_date"):
-            st.caption(
-                f"Last synced salary sheet: `{profile['last_salary_sheet_date']}`"
-                + (
-                    f" · Payroll YTD TDS: {format_inr(float(profile.get('last_salary_sheet_tds') or 0.0))}"
-                    if float(profile.get("last_salary_sheet_tds") or 0.0) > 0
-                    else ""
-                )
-            )
-
-        sal_prev = st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}")
-        if isinstance(sal_prev, dict):
+    # Full-width Employer Salary Tax Sheet preview panel
+    sal_prev = st.session_state.get(f"_sal_preview_{tax_owner}_{tax_fy}")
+    if isinstance(sal_prev, dict):
+        with st.container(border=True):
+            st.markdown("##### Preview: Employer Salary Tax Sheet Sanity Check")
             det_fy = sal_prev.get("detected_fy") or ""
             if det_fy and det_fy != tax_fy:
                 st.warning(f"Sheet appears to be for FY `{det_fy}`, while `{tax_fy}` is selected — verify before applying.")
@@ -397,6 +353,41 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                 if st.button("Dismiss Preview", icon=":material/close:", key=f"tax_sal_dismiss_{tax_owner}_{tax_fy}", width="stretch"):
                     st.session_state.pop(f"_sal_preview_{tax_owner}_{tax_fy}", None)
                     st.rerun()
+
+    # Optional: HDFC Bank Statement (for interim dividend/interest before AIS/Form 16A updates)
+    with st.expander("Optional: HDFC Bank Statement (if AIS / Form 16A isn't updated yet)", expanded=False):
+        st.caption("AIS / Form 26AS is the primary source for bank interest & dividends. Use this only for interim checks.")
+        bk_file = st.file_uploader(
+            "Upload HDFC Statement (.csv / .xls / .xlsx)",
+            type=["csv", "xls", "xlsx"],
+            key=f"tax_bk_up_{tax_owner}_{tax_fy}",
+        )
+        if bk_file is not None:
+            scan = parse_bank_statement_income(bk_file.getvalue(), bk_file.name, fy=tax_fy)
+            st.info(
+                f"Scanned **{scan['scanned_rows']}** rows → "
+                f"Div: **{format_inr(scan['dividend_total'])}** · Int: **{format_inr(scan['interest_total'])}**"
+            )
+            if scan["matched_rows"]:
+                with st.expander("Preview Matched Rows", expanded=False):
+                    st.dataframe(pd.DataFrame(scan["matched_rows"]), width="stretch", hide_index=True)
+            if st.button(
+                "Apply Bank Statement",
+                icon=":material/upload:",
+                help="Saves scanned Dividend & Bank Interest while preserving EPF taxable interest.",
+                key=f"tax_bk_btn_{tax_owner}_{tax_fy}",
+                width="stretch",
+            ):
+                if scan["dividend_total"] > 0.0:
+                    merge_dividend_income(profile, scan["dividend_total"], source="bank")
+                if scan["interest_total"] > 0.0:
+                    profile["bank_interest"] = scan["interest_total"]
+                profile["last_bank_file"] = bk_file.name
+                upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                st.success(f"Saved Bank Interest ({format_inr(scan['interest_total'])}) & Dividend to DB (EPF preserved).")
+                st.rerun()
+        elif profile.get("last_bank_file"):
+            st.caption(f"Last: `{profile['last_bank_file']}`")
 
     # Full-width AIS / Form 26AS preview panel (avoids squeezing inside 1/3 upload column)
     ais_prev = st.session_state.get(f"_ais_preview_{tax_owner}_{tax_fy}")
@@ -476,6 +467,54 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     st.info(m_status)
 
     invoices: list[dict[str, Any]] = list(profile.get("meru_invoices") or [])
+    mc_up1, mc_up2 = st.columns([2.4, 1.1], vertical_alignment="bottom")
+    with mc_up1:
+        meru_pdf = st.file_uploader(
+            "Upload Meru Capital Invoice PDF (additive — each invoice adds on top of prior periods)",
+            type=["pdf"],
+            key=f"meru_pdf_up_{tax_owner}_{tax_fy}",
+        )
+    with mc_up2:
+        if st.button(
+            "Scan & Add Invoice PDF",
+            type="primary",
+            icon=":material/receipt_long:",
+            key=f"meru_pdf_add_{tax_owner}_{tax_fy}",
+            disabled=meru_pdf is None,
+            width="stretch",
+        ) and meru_pdf is not None:
+            try:
+                mp = parse_meru_invoice_pdf(meru_pdf.getvalue())
+                inv_sig = (mp["date"], mp["period"], round(float(mp["fee_amount"])))
+                inv_no = str(mp.get("invoice_no") or "").strip().lower()
+                is_dup = any(
+                    (inv_no and inv_no in str(x.get("notes") or "").lower())
+                    or (str(x.get("date", "")), str(x.get("period", "")), round(float(x.get("fee_amount") or 0.0))) == inv_sig
+                    for x in invoices
+                )
+                if is_dup:
+                    st.warning(f"Invoice **{mp.get('invoice_no') or mp['period']}** ({format_inr(mp['fee_amount'])}) is already logged.")
+                else:
+                    invoices.append(
+                        {
+                            "date": mp["date"] or f"{fy_y0}-12-31",
+                            "period": mp["period"],
+                            "profit_covered": 0.0,
+                            "fee_amount": float(mp["fee_amount"]),
+                            "notes": mp["notes"],
+                        }
+                    )
+                    profile["meru_invoices"] = invoices
+                    upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
+                    st.success(
+                        f"Added Meru invoice **{mp.get('invoice_no') or mp['period']}** — "
+                        f"Total After GST: **{format_inr(mp['fee_amount'])}** "
+                        f"(covers {format_inr(mp['fee_amount'] / (max(0.01, float(profile.get('meru_fee_pct') or 30.0) / 100.0)))} profit)."
+                    )
+                    st.rerun()
+            except Exception as exc:
+                st.error(f"Could not parse Meru invoice PDF: {exc}")
+
     if invoices:
         inv_df = pd.DataFrame(invoices).copy()
         for _col in ("profit_covered", "fee_amount"):
