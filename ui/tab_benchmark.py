@@ -994,13 +994,17 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
         b_label = lab_res["benchmark_label"]
 
         if dd:
-            rec_sub = (
-                f"Recovered in {dd['recovery_days']}d"
-                if dd.get("recovery_days") is not None
-                else "Still underwater"
-            )
+            if dd["max_dd_pct"] >= -1e-6:
+                rec_sub = "No drawdown yet"
+            elif dd.get("recovery_days") is not None:
+                rec_sub = f"Recovered in {dd['recovery_days']}d (fall {dd.get('fall_days', 0)}d)"
+            else:
+                rec_sub = f"Now {dd.get('current_dd_pct', 0):.1f}% ({dd.get('days_underwater_now', 0)}d below peak)"
         else:
             rec_sub = "—"
+
+        hurdle_pct = float(roll.get("hurdle_pct", 12.0)) if roll else 12.0
+        hurdle_lbl = f">{hurdle_pct:g}% hit rate" + (" (~12% ann.)" if hurdle_pct < 12.0 else "")
 
         if roll:
             render_kpi_grid(
@@ -1008,19 +1012,19 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     {
                         "label": f"Median {win_lbl} Rolling",
                         "value": f"{roll['median_pct']:+.2f}%",
-                        "sub": f"{roll['obs_count']} daily windows",
+                        "sub": f"{roll['obs_count']} windows · P10 {roll.get('p10_pct', roll['min_pct']):+.1f}%",
                         "tone": "pos" if roll["median_pct"] > 0 else "neg",
                     },
                     {
                         "label": f"Min / Max {win_lbl}",
                         "value": f"{roll['min_pct']:+.1f}% / {roll['max_pct']:+.1f}%",
-                        "sub": f"Mean {roll['mean_pct']:+.1f}%",
+                        "sub": f"Mean {roll['mean_pct']:+.1f}% · Std {roll.get('std_pct', 0.0):.1f}%",
                         "tone": "neu",
                     },
                     {
                         "label": f"% Negative {win_lbl}",
                         "value": f"{roll['neg_pct']:.1f}%",
-                        "sub": f">12% hit rate: {roll['gt_12_pct']:.1f}%",
+                        "sub": f"{hurdle_lbl}: {roll['gt_12_pct']:.1f}%",
                         "tone": "warn" if roll["neg_pct"] >= 25 else "pos",
                     },
                     {
@@ -1113,7 +1117,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_dd.update_xaxes(tickformat="%b '%y", nticks=4)
                 fig_dd.update_yaxes(title_text="Drawdown %")
                 st.plotly_chart(fig_dd, width="stretch")
-                st.caption(f"Worst fall: **{dd['max_dd_pct']:.2f}%** (Peak {dd['peak_date']} → Trough {dd['trough_date']})")
+                st.caption(
+                    f"Worst fall: **{dd['max_dd_pct']:.2f}%** (Peak {dd['peak_date']} → Trough {dd['trough_date']}, "
+                    f"Ulcer {dd.get('ulcer_index', 0):.2f}) · Yahoo index benchmarks are **PRI (ex-dividends)**."
+                )
         return False
 
     _run_section_with_live_poll("_poll_rolling_lab", _sec4_rolling_lab)

@@ -672,4 +672,53 @@ def test_visual_layout_and_adversarial_regression_guards(tmp_path: Path, monkeyp
     assert any("GIFT_FOF" in w for w in res_u["warnings"])
 
 
+def test_rolling_and_drawdown_domain_auditor_edge_cases() -> None:
+    import numpy as np
+    import pandas as pd
+    from core.analytics import compute_rolling_and_drawdown
+
+    # 1. Filters out Inf and <= 0 values cleanly (no NaN cummax poisoning)
+    dates = pd.date_range("2025-01-01", periods=10, freq="D")
+    bad_ser = pd.Series([100.0, np.inf, 102.0, -5.0, 0.0, 105.0, np.nan, 103.0, 104.0, 106.0], index=dates)
+    r_bad = compute_rolling_and_drawdown(bad_ser, window_days=5, window_label="5D")
+    assert r_bad["has_data"] is True
+    assert all(np.isfinite(v) for v in r_bad["drawdown"]["values"])
+
+    # 2. Monotonic all-time-high series must NOT report fake "Recovered in 0d"
+    mono = pd.Series([100.0 + i for i in range(40)], index=pd.date_range("2026-01-01", periods=40, freq="D"))
+    r_mono = compute_rolling_and_drawdown(mono, window_days=10, window_label="10D")
+    assert r_mono["drawdown"]["max_dd_pct"] == 0.0
+    assert r_mono["drawdown"]["recovery_days"] is None
+    assert r_mono["drawdown"]["days_underwater_now"] == 0
+    assert r_mono["drawdown"]["ulcer_index"] == 0.0
+
+    # 3. 6M window uses annualized-equivalent 12% hurdle (~5.81%-5.83%), NOT 12.0%
+    idx_6m = pd.date_range("2025-01-01", periods=250, freq="D")
+    ser_6m = pd.Series([100.0 * (1.0004 ** i) for i in range(250)], index=idx_6m)
+    r_6m = compute_rolling_and_drawdown(ser_6m, window_days=182, window_label="6M")
+    assert 5.7 <= r_6m["hurdle_pct"] <= 5.9
+    assert r_6m["rolling"]["hurdle_pct"] == r_6m["hurdle_pct"]
+    assert "p10_pct" in r_6m["rolling"] and "std_pct" in r_6m["rolling"]
+    assert r_6m["rolling"]["gt_12_pct"] == 100.0  # ~7.55% 6M return beats ~5.81% annualized 12% hurdle
+
+    # 4. Drawdown peak -> trough -> still underwater reports fall_days, current_dd_pct, days_underwater_now, ulcer_index
+    dd_idx = pd.date_range("2026-01-01", periods=6, freq="D")
+    dd_ser = pd.Series([100.0, 120.0, 96.0, 90.0, 108.0, 102.0], index=dd_idx)
+    r_dd = compute_rolling_and_drawdown(dd_ser, window_days=365, window_label="1Y")
+    dd = r_dd["drawdown"]
+    assert dd["max_dd_pct"] == pytest.approx(-25.0, abs=0.01)
+    assert dd["fall_days"] == 2  # Jan 2 -> Jan 4
+    assert dd["recovery_days"] is None
+    assert dd["current_dd_pct"] == pytest.approx(-15.0, abs=0.01)
+    assert dd["days_underwater_now"] == 4  # Jan 2 -> Jan 6
+    assert dd["ulcer_index"] > 0
+
+    # 5. Stale >7-day gap must NOT match via merge_asof backward tolerance
+    gap_idx = pd.to_datetime(["2025-01-01", "2026-01-15"])
+    gap_ser = pd.Series([100.0, 110.0], index=gap_idx)
+    r_gap = compute_rolling_and_drawdown(gap_ser, window_days=365, window_label="1Y")
+    assert r_gap["rolling"] is None
+
+
+
 

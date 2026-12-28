@@ -2759,60 +2759,94 @@ def compute_rolling_and_drawdown(
     window_days: int | None = None,
     window_label: str | None = None,
 ) -> dict[str, Any]:
-    """Compute vectorized rolling returns (simple % for <=1Y, CAGR for >1Y) and underwater drawdown.
+    """Compute vectorized rolling returns (simple % for <=1Y, actual-day CAGR for >1Y) and drawdown stats.
 
-    Normalizes both merge keys to ``datetime64[ns]`` so mixed ``s``/``ms``/``us``/``ns`` resolutions
-    from AMFI / Yahoo never break ``pd.merge_asof``.
+    - Filters out non-finite (NaN/Inf) and non-positive values; normalizes timestamps to tz-naive midnight ``datetime64[ns]``.
+    - Uses ``pd.merge_asof(..., direction="backward", tolerance=7D)`` so holiday gaps resolve cleanly without stale matches.
+    - Uses actual elapsed calendar days (``/ 365.25``) for >1Y CAGR annualization and annualizes the 12% hurdle on <1Y windows.
+    - Reports full drawdown cycle (``peak_date``, ``trough_date``, ``recovery_date``, ``fall_days``, ``recovery_days``),
+      plus ``current_dd_pct``, ``days_underwater_now``, and ``ulcer_index``.
     """
+    import numpy as np
+
     if series is None or series.empty:
         return {"has_data": False, "rolling": None, "drawdown": None}
 
-    s = pd.to_numeric(series, errors="coerce").dropna()
-    s = s[s > 0]
+    s = pd.to_numeric(series, errors="coerce")
+    vals_raw = s.to_numpy(dtype=float)
+    s = s[np.isfinite(vals_raw) & (vals_raw > 0)]
     if s.empty:
         return {"has_data": False, "rolling": None, "drawdown": None}
 
     idx = pd.to_datetime(s.index)
     if getattr(idx, "tz", None) is not None:
         idx = idx.tz_localize(None)
-    # Normalize to exact nanosecond resolution to prevent Pandas 3.x [s] vs [us] merge_asof mismatch
-    idx = idx.astype("datetime64[ns]")
+    # Normalize to midnight + exact nanosecond resolution to prevent Pandas 3.x [s] vs [us] merge_asof mismatch
+    idx = idx.normalize().astype("datetime64[ns]")
     s = pd.Series(s.to_numpy(dtype=float), index=idx).sort_index()
     s = s[~s.index.duplicated(keep="last")]
 
     if window_days is not None:
         win_days = max(1, int(window_days))
-        eff_years = win_days / 365.0
+        eff_years = win_days / 365.25
     else:
         win_y = max(1, int(window_years))
-        win_days = 365 * win_y
+        win_days = int(round(365.25 * win_y))
         eff_years = float(win_y)
     is_cagr = win_days > 366
-    eff_label = window_label or (f"{int(round(eff_years))}Y" if win_days >= 365 else f"{int(round(win_days / 30.4))}M")
+    eff_label = window_label or (f"{int(round(eff_years))}Y" if win_days >= 360 else f"{int(round(win_days / 30.44))}M")
+    # Annualized-equivalent hurdle (~5.83% for 6M, 12.0% for 1Y / 3Y CAGR)
+    hurdle_pct = 12.0 if (is_cagr or win_days >= 360) else round(((1.12 ** eff_years) - 1.0) * 100.0, 2)
 
-    # 1. Underwater Drawdown (always available with >= 2 points)
+    # 1. Underwater Drawdown (needs >= 2 points; handles monotonic all-time-high without fake "0d recovery")
     cum_max = s.cummax()
     dd = (s / cum_max - 1.0) * 100.0
     max_dd = float(dd.min())
-    trough_dt = dd.idxmin()
-    peak_slice = s.loc[:trough_dt]
-    peak_dt = peak_slice.idxmax()
-    post_trough = s.loc[trough_dt:]
-    recovered = post_trough[post_trough >= float(peak_slice.loc[peak_dt])]
-    recovery_dt = recovered.index[0] if not recovered.empty else None
-    recovery_days = int((recovery_dt - peak_dt).days) if recovery_dt is not None else None
+    current_dd = float(dd.iloc[-1])
+    last_peak_val = float(cum_max.iloc[-1])
+    at_peak_dates = s[s >= last_peak_val].index
+    last_peak_dt = at_peak_dates[-1] if not at_peak_dates.empty else s.index[0]
+    days_underwater_now = int((s.index[-1] - last_peak_dt).days) if current_dd < -0.01 else 0
+    ulcer_index = float(np.sqrt(np.mean(np.square(dd.to_numpy(dtype=float)))))
 
-    dd_payload = {
-        "dates": [d.strftime("%Y-%m-%d") for d in dd.index],
-        "values": [round(float(v), 2) for v in dd.to_numpy()],
-        "max_dd_pct": round(max_dd, 2),
-        "peak_date": peak_dt.strftime("%Y-%m-%d"),
-        "trough_date": trough_dt.strftime("%Y-%m-%d"),
-        "recovery_date": recovery_dt.strftime("%Y-%m-%d") if recovery_dt is not None else None,
-        "recovery_days": recovery_days,
-    }
+    if len(s) < 2 or max_dd >= -1e-6:
+        dd_payload = {
+            "dates": [d.strftime("%Y-%m-%d") for d in dd.index],
+            "values": [round(float(v), 2) for v in dd.to_numpy()],
+            "max_dd_pct": round(max_dd, 2),
+            "peak_date": s.index[0].strftime("%Y-%m-%d"),
+            "trough_date": s.index[0].strftime("%Y-%m-%d"),
+            "fall_days": 0,
+            "recovery_date": None,
+            "recovery_days": None,
+            "current_dd_pct": round(current_dd, 2),
+            "days_underwater_now": days_underwater_now,
+            "ulcer_index": round(ulcer_index, 2),
+        }
+    else:
+        trough_dt = dd.idxmin()
+        peak_slice = s.loc[:trough_dt]
+        peak_dt = peak_slice.idxmax()
+        fall_days = int((trough_dt - peak_dt).days)
+        post_trough = s.loc[trough_dt:]
+        recovered = post_trough[post_trough >= float(peak_slice.loc[peak_dt])]
+        recovery_dt = recovered.index[0] if not recovered.empty else None
+        recovery_days = int((recovery_dt - peak_dt).days) if recovery_dt is not None else None
+        dd_payload = {
+            "dates": [d.strftime("%Y-%m-%d") for d in dd.index],
+            "values": [round(float(v), 2) for v in dd.to_numpy()],
+            "max_dd_pct": round(max_dd, 2),
+            "peak_date": peak_dt.strftime("%Y-%m-%d"),
+            "trough_date": trough_dt.strftime("%Y-%m-%d"),
+            "fall_days": fall_days,
+            "recovery_date": recovery_dt.strftime("%Y-%m-%d") if recovery_dt is not None else None,
+            "recovery_days": recovery_days,
+            "current_dd_pct": round(current_dd, 2),
+            "days_underwater_now": days_underwater_now,
+            "ulcer_index": round(ulcer_index, 2),
+        }
 
-    # 2. Vectorized Rolling Returns (explicit datetime64[ns] on BOTH keys)
+    # 2. Vectorized Rolling Returns (explicit datetime64[ns] on BOTH keys, 7-day holiday tolerance)
     target_ts = (s.index - pd.Timedelta(days=win_days)).astype("datetime64[ns]")
     df_cur = pd.DataFrame({"dt": s.index, "val": s.to_numpy(), "target_dt": target_ts})
     df_base = pd.DataFrame({"base_dt": s.index.astype("datetime64[ns]"), "base_val": s.to_numpy()})
@@ -2822,32 +2856,42 @@ def compute_rolling_and_drawdown(
         left_on="target_dt",
         right_on="base_dt",
         direction="backward",
-        tolerance=pd.Timedelta(days=10),
+        tolerance=pd.Timedelta(days=7),
     ).dropna(subset=["base_val"])
 
     if merged.empty:
         rolling_payload = None
     else:
         merged = merged.sort_values("dt")
-        ratio = merged["val"].to_numpy() / merged["base_val"].to_numpy()
+        ratio = merged["val"].to_numpy(dtype=float) / merged["base_val"].to_numpy(dtype=float)
         if is_cagr:
-            rets = (ratio ** (1.0 / eff_years) - 1.0) * 100.0
+            elapsed_days = (merged["dt"] - merged["base_dt"]).dt.days.to_numpy(dtype=float)
+            actual_years = np.maximum(elapsed_days / 365.25, 1e-6)
+            rets = (np.power(ratio, 1.0 / actual_years) - 1.0) * 100.0
         else:
             rets = (ratio - 1.0) * 100.0
-        ret_ser = pd.Series(rets, index=merged["dt"])
-        rolling_payload = {
-            "dates": [d.strftime("%Y-%m-%d") for d in ret_ser.index],
-            "values": [round(float(v), 2) for v in ret_ser.to_numpy()],
-            "obs_count": int(len(ret_ser)),
-            "min_pct": round(float(ret_ser.min()), 2),
-            "min_date": ret_ser.idxmin().strftime("%Y-%m-%d"),
-            "median_pct": round(float(ret_ser.median()), 2),
-            "mean_pct": round(float(ret_ser.mean()), 2),
-            "max_pct": round(float(ret_ser.max()), 2),
-            "max_date": ret_ser.idxmax().strftime("%Y-%m-%d"),
-            "neg_pct": round(float((ret_ser < 0.0).mean() * 100.0), 1),
-            "gt_12_pct": round(float((ret_ser > 12.0).mean() * 100.0), 1),
-        }
+        rets = rets[np.isfinite(rets)]
+        if len(rets) == 0:
+            rolling_payload = None
+        else:
+            ret_ser = pd.Series(rets, index=merged["dt"].iloc[: len(rets)])
+            rolling_payload = {
+                "dates": [d.strftime("%Y-%m-%d") for d in ret_ser.index],
+                "values": [round(float(v), 2) for v in ret_ser.to_numpy()],
+                "obs_count": int(len(ret_ser)),
+                "min_pct": round(float(ret_ser.min()), 2),
+                "min_date": ret_ser.idxmin().strftime("%Y-%m-%d"),
+                "p10_pct": round(float(np.percentile(rets, 10)), 2),
+                "median_pct": round(float(ret_ser.median()), 2),
+                "mean_pct": round(float(ret_ser.mean()), 2),
+                "p90_pct": round(float(np.percentile(rets, 90)), 2),
+                "max_pct": round(float(ret_ser.max()), 2),
+                "max_date": ret_ser.idxmax().strftime("%Y-%m-%d"),
+                "std_pct": round(float(np.std(rets, ddof=1)), 2) if len(rets) > 1 else 0.0,
+                "neg_pct": round(float((ret_ser < 0.0).mean() * 100.0), 1),
+                "hurdle_pct": hurdle_pct,
+                "gt_12_pct": round(float((ret_ser > hurdle_pct).mean() * 100.0), 1),
+            }
 
     return {
         "has_data": True,
@@ -2855,6 +2899,7 @@ def compute_rolling_and_drawdown(
         "window_days": win_days,
         "window_years": round(eff_years, 2),
         "is_cagr": is_cagr,
+        "hurdle_pct": hurdle_pct,
         "start_date": s.index[0].strftime("%Y-%m-%d"),
         "end_date": s.index[-1].strftime("%Y-%m-%d"),
         "span_years": round((s.index[-1] - s.index[0]).days / 365.25, 2),
@@ -2888,13 +2933,16 @@ def build_rolling_drawdown_lab(
         f_bm = pool.submit(fetch_benchmark_series, benchmark_key, "2013-01-01", end_iso)
         try:
             mf_ser = f_mf.result(timeout=20)
-        except Exception:
+        except TimeoutError:
             timed_out = True
             raise
         try:
             bm_ser = f_bm.result(timeout=20)
-        except Exception as exc:
+        except TimeoutError as exc:
             timed_out = True
+            logger.warning("Benchmark fetch timed out in Rolling Lab (%s): %s", benchmark_key, exc)
+            bm_ser = pd.Series(dtype=float)
+        except Exception as exc:
             logger.warning("Benchmark fetch failed in Rolling Lab (%s): %s", benchmark_key, exc)
             bm_ser = pd.Series(dtype=float)
     finally:

@@ -24,7 +24,7 @@ portfolio-dashboard/
 ├── core/
 │   ├── db.py                     # SQLite schema (13 app tables), migrations (`import_log_id`), CRUD, baselines, undo, RO SQL
 │   ├── market_data.py            # On-demand yfinance & mftool (AMFI) fetchers + in-memory TTL + temp disk warm cache
-│   ├── analytics.py              # XIRR, live snapshots, baseline-aware benchmark replay, TWR, MF peers, fee drag
+│   ├── analytics.py              # XIRR (w/ incomplete-ledger guard), snapshots, benchmark replay, Rolling/Drawdown Lab, peers, fee drag
 │   ├── tax.py                    # FY 2026-27 New Regime (115BAC), Meru 30%, FIFO CG, ₹1.25L harvesting, SGB flag, Tax Pack
 │   ├── overlap.py                # MF-vs-direct-stock & MF-vs-MF holdings overlap analyzer
 │   ├── health.py                 # Read-only Data Health diagnostic scanner (integrity, aliases, AMFI, baselines, SGB, backup)
@@ -34,16 +34,17 @@ portfolio-dashboard/
 ├── ingestion/
 │   ├── _utils.py                 # Number/date/side normalization, header detection, CSV/XLSX/HTML-XLS loaders
 │   ├── fivepaisa.py              # 5paisa & generic broker CSV/XLSX/PDF parser & SQLite importer
+│   ├── fivepaisa_suite.py        # Multi-sheet 5paisa suite parser (TaxReport, Booked P&L, Charges, Ledger, Dividend, MF/Eq tx)
 │   ├── cams_cas.py               # CAMS/KFintech CAS PDF/XLSX/CSV MF parser & importer (casparser + pdfplumber)
 │   ├── manual_delta.py           # Shorthand text/CSV monthly delta parser (`YYYY-MM-DD BUY SYMBOL QTY @ PRICE`)
-│   └── tax_statements.py         # Parsers for 5paisa Tax P&L (w/ FY check), AIS (Form 168), Form 26AS, and HDFC Bank
+│   └── tax_statements.py         # Parsers for 5paisa Tax P&L, AIS (Form 168), Form 26AS, Salary Tax Sheet PDF, Meru Invoice PDF & Bank
 ├── ui/
 │   ├── __init__.py               # Exports sidebar + tab renderers
 │   ├── data_service.py           # Streamlit `@st.cache_data` wrappers, single-flight warmup, `get_enriched_snapshot_progressive`
 │   ├── formatters.py             # Material WealthTech CSS, Privacy Mode blur CSS, Indian INR formatting, Plotly theme
 │   ├── sidebar.py                # Owner/account filters, Refresh/Restart, Sync Online, Pull Latest, Privacy Mode toggle
 │   ├── tab_overview.py           # KPIs, Net Worth strip, cap/allocation charts, advisory & geography breakdowns
-│   ├── tab_benchmark.py          # Overall + Segment + MF vs Nifty 50/500/Mid150/Small250 & 7-Peer Category Medians
+│   ├── tab_benchmark.py          # Overall + Segment + MF vs Nifty benchmarks, 7-Peer Medians, & Rolling Returns/Drawdown Lab (6M/1Y/3Y)
 │   ├── tab_holdings.py           # Equity/SIF/SGB tables + MF Grouped-by-Fund, Est. Annual Fee Drag & Movers
 │   ├── tab_stewardship.py        # MF Intelligence (AI stewardship runs, theses, source snapshots)
 │   ├── tab_alt_assets.py         # Dedicated Alternative & Fixed Assets (NPS/EPFO/PPF/Real Estate) + Net Worth mix
@@ -61,6 +62,7 @@ portfolio-dashboard/
     ├── test_tax.py               # New Regime tax, 15% CG/Div surcharge cap, Meru anti-double-count, bank scanner, FIFO CG
     ├── test_mf_stewardship.py    # MF stewardship persistence, private GitHub data repo sync
     └── test_chavanni_upgrades.py # Backup crypto, overwrite guard, preview diff/undo, health, harvesting/Tax Pack, fee drag
+    └── test_audit_v2_regressions.py # Permanent 7-tab AppTest smoke test, Pandas 3.x rolling tests, XIRR/CSS/ingestion regression guards
 ```
 
 ---
@@ -275,15 +277,24 @@ erDiagram
 - **Ticker Resolution (`resolve_yahoo_symbol`)**: Checks `SYMBOL_OVERRIDES` (`config.py`) → `symbol_aliases` (SQLite) → NSE `EQUITY_L.csv` (ISIN or company-name match) → Yahoo Finance search/probe (`.NS` then `.BO`), persisting verified mappings into `symbol_aliases`.
 
 ### Quantitative Analytics (`core/analytics.py`)
-1. **XIRR (`compute_xirr`)**: Uses multi-start Newton-Raphson with a 24-point grid bisection fallback (choosing the root closest to 10% CAGR if multiple roots exist).
-   - *Known caveat when partial trade history is imported:* If an account holds pre-tradebook positions without their original `BUY` cashflows in `transactions`, portfolio-level transaction XIRR reflects only recorded cashflows vs. total ending value.
-2. **Benchmark Comparison (`compare_portfolio_vs_benchmark`)**:
-   - Supports filtering by `owner`, `exclude_symbols`, `region` (`'India'` / `'Foreign'`), and `advisory_source`.
-   - Uses `ThreadPoolExecutor(max_workers=10)` for parallel `yfinance` split lookups.
-   - **Baseline-aware replay:** When `holding_baselines` exist for the filtered account, `_simulate_transactions_vs_benchmark()` unwinds transactions in `[first_day, baseline_date]` backward from `baseline_qty_map` to determine exact opening quantities on `first_day`, then replays `[first_day, end_date]` forward. This ensures imported/pre-history positions (like `MON100`) are accurately included across `Overall Combined`, `India`, `Foreign`, and `Advisory` curves.
+1. **XIRR (`compute_xirr` & `_compute_portfolio_xirr_from_transactions`)**: Uses multi-start Newton-Raphson with a 24-point grid bisection fallback (choosing the root closest to 10% CAGR if multiple roots exist).
+   - **Incomplete-ledger guard:** If transaction history starts after pre-window buys (e.g., `SELL` proceeds exceed prior `BUY`s so pre-terminal net cashflow is positive) or `|rate| > 300%`, XIRR is suppressed (`None` / `N/A`) with a clear warning pointing to TWR in Benchmarks — preventing bogus numbers like `+1,256%`.
+   - **`include_equity=False` & baselines:** `tx_net_qty_before` counts only transactions on/before each baseline's `as_of_date` (including `BONUS`/`SPLIT`), and USD baselines/transactions convert via `cost_currency or currency`.
+2. **Benchmark Comparison (`compare_portfolio_vs_benchmark`, `compare_mf_vs_benchmark`, `compare_combined_portfolio_vs_benchmark`)**:
+   - Supports filtering by `owner`, `exclude_symbols`, `region` (`'India'` / `'Foreign'` / `'All'`), and `advisory_source`.
+   - Uses `ThreadPoolExecutor` for parallel `yfinance` split lookups; only `TimeoutError` marks `timed_out = True` so a single bad ticker never cancels healthy futures.
+   - **Baseline-aware replay:** When `holding_baselines` exist for the filtered account, `_simulate_transactions_vs_benchmark()` unwinds transactions in `[first_day, baseline_date]` in **reverse chronological order** (so `SPLIT` division undoes multiplication cleanly) to get exact opening quantities on `first_day`, then replays forward.
+   - **`bench_units` scale invariant:** Initialize `bench_units = v0 / b0` whenever multiplying by raw index level `bx` (holdings fallback loops). Use `v0 / 100.0` **only** when multiplying by 100-based `b_idx` (`compare_combined_portfolio_vs_benchmark`).
    - Outputs both **Time-Weighted Return (TWR, Base 100)** and **Cashflow-Matched Benchmark (₹ Value)** alongside **Benchmark XIRR** and **Alpha**.
-3. **Market-Cap Distribution (`compute_cap_distribution`)**: Combines `cap_allocations` with live snapshot weights across equities and MFs.
-4. **MF Peer & Category Median Comparison (`build_mf_peer_comparison`)**: Fetches 3Y+ AMFI NAV history for held MFs, curated 7-fund Direct-Growth peer baskets (`CATEGORY_PEER_BASKETS` for `Flexi Cap`, `Mid Cap`, `Small Cap`), and 4 Nifty indices (`NIFTY_50`, `NIFTY_500`, `NIFTY_MIDCAP_150`, `NIFTY_SMALLCAP_250`) in parallel (`6M`/`1Y`/`3Y` Base 100 + Category Medians).
+3. **Rolling Returns & Drawdown Lab (`compute_rolling_and_drawdown`, `build_rolling_drawdown_lab`)**:
+   - Non-blocking parallel fetch of AMFI NAV (`mfapi.in`) + Yahoo index benchmark (`2013-01-01` → today, reusing TTL caches, `timeout=20`).
+   - **Vectorized `pd.merge_asof` contract:** Drops non-finite (`NaN`/`Inf`) and `<= 0` prices, normalizes index to tz-naive **midnight `datetime64[ns]`** on both keys (prevents Pandas 3.x `[s]` vs `[us]` merge errors), uses `direction="backward", tolerance=7D` for holiday weekends without stale matches.
+   - **Windows & annualization:** `6M` (`182d` simple %), `1Y` (`365d` simple %), `3Y` (`1095d` **actual-elapsed-day CAGR** using `(dt - base_dt).days / 365.25`).
+   - **Annualized-equivalent hurdle:** `>12% hit rate` compares against `12.0%` on `1Y`/`3Y` and `(1.12 ** eff_years - 1) * 100 ≈ 5.83%` on `6M` (returned in `hurdle_pct`).
+   - **Distribution & drawdown stats:** Returns `p10_pct`, `median_pct`, `mean_pct`, `p90_pct`, `std_pct`, `neg_pct`, `gt_12_pct`, full drawdown cycle (`peak_date`, `trough_date`, `fall_days`, `recovery_date`, `recovery_days` — `None` when flat/all-time-high), plus `current_dd_pct`, `days_underwater_now`, and `ulcer_index`.
+   - **PRI vs TRI caveat:** Yahoo Finance indices are **Price Return (ex-dividends)** while AMFI Growth NAVs include reinvested dividends (~1.2–1.5% p.a. dividend bias in apparent alpha). Disclosed inline in the UI caption.
+4. **Market-Cap Distribution (`compute_cap_distribution`)**: Combines `cap_allocations` with live snapshot weights across equities and MFs.
+5. **MF Peer & Category Median Comparison (`build_mf_peer_comparison`)**: Fetches 3Y+ AMFI NAV history for held MFs, curated 7-fund Direct-Growth peer baskets (`CATEGORY_PEER_BASKETS` for `Flexi Cap`, `Mid Cap`, `Small Cap`), and 4 Nifty indices (`NIFTY_50`, `NIFTY_500`, `NIFTY_MIDCAP_150`, `NIFTY_SMALLCAP_250`) in parallel (`6M`/`1Y`/`3Y` Base 100 + Category Medians).
 
 ---
 
@@ -366,7 +377,13 @@ All major SRE/correctness edge cases identified in the architecture review have 
 - **Fixed — Two-Mac sync lock, revision & SHA-256 (`core/server_control.py`):** Added non-blocking `fcntl.flock` advisory lock, monotonic `sync_revision` + `db_sha256` inside `.sync_meta.json`, and remote HEAD SHA check before force-pushing the private GitHub data repo.
 - **Fixed — Tax harvesting precision & baseline seeding (`core/tax.py`):** `compute_tax_harvesting_plan()` now seeds `holding_baselines`, handles `BONUS` + `SPLIT` ratios, and uses `Decimal` rounding.
 
-### Remaining Intentional Boundaries
-- **Offline multi-Mac editing:** The sync layer prevents silent overwrites, not CRDT merging — always click `Pull Latest` before switching MacBooks.
-- **Tax estimates:** Pre-31 Jan 2018 Sec 112A grandfathering and corporate demerger cost splits are not yet modeled; verify Tax Pack exports against AIS/26AS/broker Tax P&L.
+### Remaining Intentional Boundaries & UI/Runtime Standards
+- **Pandas 3.x datetime resolution:** Always call `.normalize().astype("datetime64[ns]")` on datetime indices before `pd.merge_asof()` (`pd.date_range` emits `us`, `mfapi.in`/`yfinance` can emit `s`/`ns`).
+- **Streamlit 1.67 DOM & Plotly layout standards (`ui/formatters.py`, `.streamlit/config.toml`):**
+  - `.streamlit/config.toml` sets `[theme] primaryColor = "#3B6FD8"` (without it, Streamlit 1.67 defaults active `st.segmented_control` pills to coral-red `#FF4B4B`).
+  - Use `[data-testid="stButtonGroup"]` / `button[data-variant="segmented_control"][data-selected]`, `[data-testid="stTabs"]` / `[data-testid="stTab"]`, and `[data-testid="stPopoverButton"]` — do **not** reintroduce dead `data-baseweb` or `stSegmentedControl` selectors.
+  - `style_plotly_fig()` puts legends **below** charts (`y=-0.26, b=82`) with horizontal ticks (`tickangle=0`, `automargin=True`) and `hovermode="closest"` on horizontal bars so titles, date ticks, and legends never overlap. Always shorten MF names via `short_scheme_name()`.
+- **Offline multi-Mac editing:** The sync layer prevents silent overwrites (and hashes logical table rows including `accounts`, `holdings`, `holding_baselines`, `mf_holdings`), not CRDT merging — always click `Pull Latest` before switching MacBooks.
+- **Tax estimates:** Pre-31 Jan 2018 Sec 112A grandfathering and corporate demerger cost splits are not yet modeled; verify Tax Pack exports against AIS/26AS/broker Tax P&L. All Tax tab uploaders are dropdown-agnostic and auto-route owner & FY from document content (`parse_salary_tax_sheet_pdf`, `parse_meru_invoice_pdf`, `parse_fivepaisa_tax_pnl`, `parse_ais_or_26as_pdf`).
 - **Undo scope:** `undo_import_log()` rolls back `import_log_id`-tagged `transactions` rows only (not legacy untagged imports or direct `holdings`/`mf_holdings` upserts).
+- **Testing & visual QA gate:** Always run `.venv/bin/pytest -q` (includes permanent 7-tab headless Streamlit `AppTest` smoke test in `tests/test_audit_v2_regressions.py`). For UI/chart changes, also restart Streamlit and inspect live screenshots — static tests cannot catch CSS/Plotly overlap.

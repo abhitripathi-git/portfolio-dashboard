@@ -27,8 +27,18 @@ Also read [ARCHITECTURE.md](ARCHITECTURE.md) for full module internals, Mermaid 
 6. **Secrets & Privacy:**
    - Never commit `data/portfolio.db`, `.env`, `GEMINI_API_KEY`, PANs, Aadhaar numbers, phone numbers, email addresses, home addresses, bank account numbers, or exact personal balances into Git-tracked files.
    - Keep personal numbers strictly in `data/portfolio.db` and secrets strictly in `.env`.
-7. **Always Run Tests After Code Changes:**
-   - `.venv/bin/pytest -q` (or `uv run pytest -q`).
+7. **Always Run Tests + Live Visual Check on UI Edits:**
+   - `.venv/bin/pytest -q` (includes `test_all_seven_tabs_render_cleanly_apptest` + Pandas 3.x rolling/drawdown + XIRR/ingestion regression guards).
+   - For any chart/CSS/layout edit, restart Streamlit and inspect the rendered UI visually — unit tests cannot catch title/legend/tick collisions or Streamlit DOM selector drift.
+8. **Dropdown-Agnostic Tax Uploaders (`ui/tab_tax.py`):**
+   - Every uploader on the Tax tab (5paisa Tax P&L, AIS/26AS, Employer Salary Tax Sheet PDF, Meru Capital Invoice PDF, HDFC Bank) auto-routes to the right owner & FY regardless of which owner is selected in the viewing dropdown.
+   - Uploads never clobber saved `mf_ltcg` with `0.0` (5paisa) or saved `employer_nps` with `0.0` (salary PDF missing 80CCD(2)). Cleared cells in Meru `st.data_editor` are `pd.isna()`-guarded so `NaN` never persists.
+9. **Thread-Safety, Timeouts & Pandas 3.x Standards:**
+   - Never pass a parent thread's `requests.Session` into `ThreadPoolExecutor` workers; call `_get_http_session()` inside each worker thread.
+   - Only set `timed_out = True` on `TimeoutError` (not broad `Exception`) so a single 404 doesn't cancel healthy futures.
+   - Always normalize datetime indices to tz-naive midnight `datetime64[ns]` before `pd.merge_asof()` (Pandas 3.x mixes `s`/`us`/`ns`).
+   - Keep `bench_units = v0 / b0` when multiplying by raw index level `bx`, and `v0 / 100.0` only when multiplying by 100-based `b_idx`. Invert baseline-window `SPLIT` transactions in reverse chronological order.
+   - Use `[data-testid="stButtonGroup"]` / `button[data-variant="segmented_control"][data-selected]` (Streamlit 1.67+), keep `[theme] primaryColor = "#3B6FD8"` in `.streamlit/config.toml`, keep Plotly legends below plots (`style_plotly_fig`), and use `short_scheme_name()` for MF labels.
 
 ---
 
@@ -50,7 +60,7 @@ flowchart LR
 
     subgraph Core["Python Engines (core/)"]
         Market["market_data.py\n(yfinance + AMFI mftool\nin-memory + temp disk cache)"]
-        Analytics["analytics.py\n(Snapshots, XIRR, Peers,\nBenchmark, Fee Drag)"]
+        Analytics["analytics.py\n(Snapshots, XIRR, Peers,\nBenchmark, Rolling/DD Lab, Fee Drag)"]
         Tax["tax.py\n(FY 26-27 New Regime, Meru,\nHarvesting, SGB, Tax Pack)"]
         Overlap["overlap.py\n(Stock & MF Overlap)"]
         Health["health.py\n(Data Health Diagnostics)"]
