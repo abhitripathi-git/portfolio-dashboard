@@ -413,3 +413,66 @@ def test_mf_monitor_rows_and_single_fund_prompt_and_ui_imports(tmp_path: Path) -
     assert "Capitalmind" in pkt["prompt_text"]
     assert pkt["used_cached_snapshots"] is True
 
+
+def test_all_seven_tabs_render_cleanly_apptest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Execute every tab in headless Streamlit AppTest so undefined names / runtime crashes fail CI immediately."""
+    import pandas as pd
+    from streamlit.testing.v1 import AppTest
+    import core.analytics as analytics
+    import ui.tab_benchmark as tb
+    from core.db import get_or_create_account, init_db, save_other_assets, upsert_holdings, upsert_mf_holdings, upsert_tax_profile
+    from core.tax import default_tax_profile
+
+    db = tmp_path / "smoke.db"
+    init_db(db, seed_default_owners=True)
+    acc = get_or_create_account("Abhishek", broker="5paisa", account_name="Abhishek - 5paisa", db_path=db)
+    upsert_holdings(
+        acc["id"],
+        [{"symbol": "RELIANCE", "quantity": 10, "avg_price": 1200, "invested_value": 12000, "region": "India", "advisory_source": "Self"}],
+        db_path=db,
+    )
+    upsert_mf_holdings(
+        acc["id"],
+        [{"folio_number": "F1", "scheme_name": "Capitalmind Flexi Cap Fund - Direct Plan - Growth", "amfi_code": "153738", "units": 1000, "avg_nav": 10.0, "invested_value": 10000, "region": "India", "advisory_source": "Self"}],
+        db_path=db,
+    )
+    save_other_assets([{"owner": "Abhishek", "name": "PPF", "category": "Retirement & PPF", "invested_value": 50000, "current_value": 60000}], owner="Abhishek", db_path=db)
+    prof = default_tax_profile("Abhishek", "2026-27")
+    prof["gross_salary"] = 1_500_000.0
+    prof["fno_pnl"] = 1_000_000.0
+    prof["meru_invoices"] = [{"date": "2026-10-01", "period": "Jan-Sep 2026", "profit_covered": 0.0, "fee_amount": 100_000.0, "notes": "Meru/2026-27/012"}]
+    prof["advance_tax_challans"] = [{"date": "2026-12-15", "ref": "C1", "type": "Advance Tax(100)", "amount": 50_000.0, "notes": ""}]
+    upsert_tax_profile("Abhishek", "2026-27", prof, db_path=db)
+
+    dates = pd.date_range("2024-01-01", "2026-12-24", freq="D")
+    ser = pd.Series([10.0 + i * 0.005 for i in range(len(dates))], index=dates)
+    eq_rows = [{"asset_class": "EQUITY", "asset_type": "EQUITY", "owner": "Abhishek", "account_id": acc["id"], "account_name": "Abhishek - 5paisa", "symbol": "RELIANCE", "company_name": "Reliance", "region": "India", "advisory_source": "Self", "quantity": 10, "avg_price": 1200, "current_price": 1300, "invested_value": 12000, "current_value": 13000, "unrealized_pnl": 1000, "unrealized_pnl_pct": 8.33, "day_change": 100, "day_change_pct": 0.77, "weight_pct": 54.2, "extra_data": {}}]
+    mf_rows = [{"asset_class": "MF", "owner": "Abhishek", "account_id": acc["id"], "account_name": "Abhishek - 5paisa", "scheme_name": "Capitalmind Flexi Cap Fund - Direct Plan - Growth", "amfi_code": "153738", "folio_number": "F1", "region": "India", "advisory_source": "Self", "units": 1000, "avg_nav": 10.0, "current_nav": 11.0, "invested_value": 10000, "current_value": 11000, "unrealized_pnl": 1000, "unrealized_pnl_pct": 10.0, "weight_pct": 45.8, "extra_data": {}}]
+    snap = {
+        "owner": "Combined",
+        "as_of_date": "2026-12-24",
+        "fetched_at": "12:00",
+        "totals": {"invested": 22000.0, "current_value": 24000.0, "pnl": 2000.0, "pnl_pct": 9.09, "day_change": 100.0, "day_change_pct": 0.42, "xirr": 12.0, "equity_invested": 12000.0, "equity_current_value": 13000.0, "mf_invested": 10000.0, "mf_current_value": 11000.0, "holdings_count": 1, "mf_count": 1},
+        "equity_holdings": eq_rows,
+        "mf_holdings": mf_rows,
+        "holdings": eq_rows + mf_rows,
+        "warnings": [],
+    }
+
+    monkeypatch.setattr("config.DB_PATH", db)
+    monkeypatch.setattr("core.db.DB_PATH", db)
+    monkeypatch.setattr("ui.sidebar.DB_PATH", db, raising=False)
+    monkeypatch.setattr("app.get_enriched_snapshot", lambda **_kw: snap)
+    monkeypatch.setattr("app.trigger_background_warmup", lambda *_a, **_kw: None)
+    monkeypatch.setattr("app.trigger_startup_smart_sync", lambda *_a, **_kw: None)
+    monkeypatch.setattr(analytics, "fetch_mf_historical_nav", lambda *_a, **_kw: ser)
+    monkeypatch.setattr(analytics, "fetch_benchmark_series", lambda *_a, **_kw: ser)
+    monkeypatch.setattr(tb, "request_or_peek_bg_task", lambda k, fn, **_kw: (fn(), None, False) if k[0] == "roll_lab" else (None, None, False))
+
+    app_file = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(app_file, default_timeout=25).run()
+    assert not at.exception
+    for tab in ("overview", "benchmarks", "holdings", "stewardship", "alt_assets", "tax", "upload"):
+        at.segmented_control[0].set_value(tab).run()
+        assert not at.exception, f"Tab '{tab}' raised: {at.exception[0].message}"
+
