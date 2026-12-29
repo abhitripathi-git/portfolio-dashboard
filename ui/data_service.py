@@ -13,6 +13,7 @@ from typing import Any
 import streamlit as st
 
 from core.analytics import (
+    build_mf_peer_bundle,
     build_mf_peer_comparison,
     compare_combined_portfolio_vs_benchmark,
     compare_mf_vs_benchmark,
@@ -29,7 +30,7 @@ from core.db import (
     query_other_assets,
     query_transactions,
 )
-from core.market_data import clear_market_cache
+from core.market_data import clear_market_cache, seconds_until_next_amfi_publish
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ _FG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bench-fg")
 _SNAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snap-live")
 _CAP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cap-split")
 _BG_BENCH_RESULTS: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_BG_BENCH_EXPIRES: dict[tuple[Any, ...], tuple[float, float]] = {}
 _BG_INFLIGHT_FUTURES: dict[tuple[Any, ...], Future[dict[str, Any]]] = {}
 _BG_TASK_ERRORS: dict[tuple[Any, ...], str] = {}
 _BG_TASK_ERR_TS: dict[tuple[Any, ...], float] = {}
@@ -50,15 +52,42 @@ _CAP_JOBS: dict[tuple[Any, ...], dict[str, Any]] = {}
 DEFAULT_WARMUP_BENCHMARK = "NIFTY_MIDCAP_150"
 
 
+def _bg_ttl_for_key(bg_key: tuple[Any, ...]) -> float:
+    """MF-only background results follow the AMFI IST market-clock TTL; equity/mixed stay at 15 min."""
+    if bg_key and bg_key[0] in ("mf", "mf_peer"):
+        return float(seconds_until_next_amfi_publish())
+    return _BG_TTL_SECONDS
+
+
+def _store_bg_entry_unlocked(bg_key: tuple[Any, ...], res: dict[str, Any]) -> None:
+    now = time.monotonic()
+    _BG_BENCH_RESULTS[bg_key] = (now, res)
+    _BG_BENCH_EXPIRES[bg_key] = (now, now + _bg_ttl_for_key(bg_key))
+
+
+def _bg_entry_is_fresh_unlocked(bg_key: tuple[Any, ...], now: float) -> bool:
+    cached = _BG_BENCH_RESULTS.get(bg_key)
+    if cached is None:
+        return False
+    exp_pair = _BG_BENCH_EXPIRES.get(bg_key)
+    if exp_pair is not None and exp_pair[0] == cached[0]:
+        exp = exp_pair[1]
+    else:
+        exp = cached[0] + _bg_ttl_for_key(bg_key)
+    return now < exp
+
+
 def _prune_bg_caches_unlocked() -> None:
     """Drop expired or excess background cache entries to keep RAM bounded."""
     now = time.monotonic()
-    stale_res = [k for k, (ts, _) in _BG_BENCH_RESULTS.items() if (now - ts) >= _BG_TTL_SECONDS]
+    stale_res = [k for k in list(_BG_BENCH_RESULTS.keys()) if not _bg_entry_is_fresh_unlocked(k, now)]
     for k in stale_res:
         _BG_BENCH_RESULTS.pop(k, None)
+        _BG_BENCH_EXPIRES.pop(k, None)
     while len(_BG_BENCH_RESULTS) > _BG_MAX_ENTRIES:
         oldest_k = min(_BG_BENCH_RESULTS.keys(), key=lambda k: _BG_BENCH_RESULTS[k][0])
         _BG_BENCH_RESULTS.pop(oldest_k, None)
+        _BG_BENCH_EXPIRES.pop(oldest_k, None)
     stale_err = [k for k, ts in _BG_TASK_ERR_TS.items() if (now - ts) >= _BG_ERR_BACKOFF_SECONDS * 4]
     for k in stale_err:
         _BG_TASK_ERR_TS.pop(k, None)
@@ -99,6 +128,7 @@ def invalidate_all_caches(clear_live_market: bool = False) -> None:
     with _BG_LOCK:
         _CACHE_EPOCH += 1
         _BG_BENCH_RESULTS.clear()
+        _BG_BENCH_EXPIRES.clear()
         _BG_INFLIGHT_FUTURES.clear()
         _BG_TASK_ERRORS.clear()
         _BG_TASK_ERR_TS.clear()
@@ -117,10 +147,10 @@ def _ensure_bg_future(
     with _BG_LOCK:
         cached = _BG_BENCH_RESULTS.get(bg_key)
         if cached is not None:
-            ts, payload = cached
-            if (now - ts) < _BG_TTL_SECONDS:
-                return payload, None
+            if _bg_entry_is_fresh_unlocked(bg_key, now):
+                return cached[1], None
             _BG_BENCH_RESULTS.pop(bg_key, None)
+            _BG_BENCH_EXPIRES.pop(bg_key, None)
 
         fut = _BG_INFLIGHT_FUTURES.get(bg_key)
         if fut is None:
@@ -136,7 +166,7 @@ def _ensure_bg_future(
                     with _BG_LOCK:
                         # Guard against stale pre-invalidation writes finishing after cache clear
                         if _CACHE_EPOCH == captured_epoch:
-                            _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+                            _store_bg_entry_unlocked(bg_key, res)
                             _prune_bg_caches_unlocked()
                     return res
                 except Exception as exc:
@@ -185,7 +215,7 @@ def request_or_peek_bg_task(
     now = time.monotonic()
     with _BG_LOCK:
         cached = _BG_BENCH_RESULTS.get(bg_key)
-        if cached is not None and (now - cached[0]) < _BG_TTL_SECONDS:
+        if cached is not None and _bg_entry_is_fresh_unlocked(bg_key, now):
             return cached[1], None, False
         last_err = _BG_TASK_ERRORS.get(bg_key)
         err_ts = _BG_TASK_ERR_TS.get(bg_key, 0.0)
@@ -209,8 +239,7 @@ def is_bg_task_finished(bg_key: tuple[Any, ...]) -> bool:
     """Return True once `bg_key` has either completed with a result/error or is not running."""
     now = time.monotonic()
     with _BG_LOCK:
-        cached = _BG_BENCH_RESULTS.get(bg_key)
-        if cached is not None and (now - cached[0]) < _BG_TTL_SECONDS:
+        if _bg_entry_is_fresh_unlocked(bg_key, now):
             return True
         if bg_key in _BG_TASK_ERRORS:
             return True
@@ -259,7 +288,7 @@ def _store_bg_if_fresh(bg_key: tuple[Any, ...], res: dict[str, Any], expected_ep
     with _BG_LOCK:
         if expected_epoch is not None and _CACHE_EPOCH != expected_epoch:
             return
-        _BG_BENCH_RESULTS[bg_key] = (time.monotonic(), res)
+        _store_bg_entry_unlocked(bg_key, res)
         _prune_bg_caches_unlocked()
 
 
@@ -303,17 +332,16 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
         return primary
 
     def _run_peer_and_followups() -> dict[str, Any]:
-        primary = build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path)
+        # Single pass builds 1M, 6M, 1Y, and 3Y simultaneously (4x -> 1x work)
+        bundle = build_mf_peer_bundle(owner=owner, db_path=db_path)
         for win in ("3Y", "6M", "1M"):
-            try:
+            if win in bundle:
                 _store_bg_if_fresh(
                     ("mf_peer", owner, win, db_str, version),
-                    build_mf_peer_comparison(owner=owner, window=win, db_path=db_path),
+                    bundle[win],
                     expected_epoch=epoch_snap,
                 )
-            except Exception:
-                pass
-        return primary
+        return bundle.get("1Y") or build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path)
 
     _run_or_join_single_flight(
         ("comb", owner, DEFAULT_WARMUP_BENCHMARK, "NIFTY_50", start_1y, end_iso, (), True, db_str, version, None, None, True),
@@ -356,8 +384,7 @@ def is_snapshot_live_ready(owner: str | None, db_path: Path, version: int) -> bo
     """Return True when the background live snapshot has finished (or is not running)."""
     bg_key = ("snap", owner, True, str(db_path), version)
     with _BG_LOCK:
-        cached = _BG_BENCH_RESULTS.get(bg_key)
-        if cached is not None and (time.monotonic() - cached[0]) < _BG_TTL_SECONDS:
+        if _bg_entry_is_fresh_unlocked(bg_key, time.monotonic()):
             return True
         fut = _BG_INFLIGHT_FUTURES.get(bg_key)
         return fut is None or fut.done()
@@ -551,8 +578,7 @@ def get_enriched_snapshot_progressive(
     now = time.monotonic()
     with _BG_LOCK:
         _prune_bg_caches_unlocked()
-        cached = _BG_BENCH_RESULTS.get(snap_key)
-        is_ready = cached is not None and (now - cached[0]) < _BG_TTL_SECONDS
+        is_ready = _bg_entry_is_fresh_unlocked(snap_key, now)
         last_err = _BG_TASK_ERRORS.get(snap_key)
         err_ts = _BG_TASK_ERR_TS.get(snap_key, 0.0)
         # If a live snapshot recently failed, back off instead of triggering an infinite 0.9s rerun loop!

@@ -814,13 +814,14 @@ def test_rolling_and_drawdown_lab_vectorized(monkeypatch: pytest.MonkeyPatch):
         analytics.build_rolling_drawdown_lab("INVALID")
 
 
-def test_mf_hist_nav_vectorized_parse_and_singleflight(monkeypatch):
+def test_mf_hist_nav_vectorized_parse_and_singleflight(tmp_path: Path, monkeypatch):
     """Verify vectorized AMFI parsing, cache slicing, and singleflight deduplication across threads."""
     from concurrent.futures import ThreadPoolExecutor
     import time
     from core import market_data
 
     market_data._CACHE.clear()
+    monkeypatch.setattr(market_data, "_MF_HIST_DISK_DIR", tmp_path / "mf_cache")
     calls = {"n": 0}
 
     class _FakeResp:
@@ -922,5 +923,177 @@ def test_mf_peer_comparison_1m_and_tri_fallback(tmp_path: Path, monkeypatch):
     assert tri_src == "PRI (Yahoo fallback)"
     assert yahoo_calls["n"] == 1
     assert pd.Timestamp(tri_ser.index.min()) < pd.Timestamp("2019-09-11")
+
+
+def test_amfi_market_clock_ttl_edge_cases():
+    """Verify dynamic IST AMFI publish TTL across weekday, 11 PM window, Friday night, weekend, and stale data."""
+    from datetime import date, datetime
+    from core.market_data import _IST, _is_amfi_nav_fresh, seconds_until_next_amfi_publish
+
+    # Tuesday 10:00 AM IST with Monday's NAV -> sleep ~13h until Tue 23:00 IST
+    tue_10am = datetime(2026, 12, 29, 10, 0, tzinfo=_IST)
+    assert _is_amfi_nav_fresh(date(2026, 12, 28), now_ist=tue_10am) is True
+    assert seconds_until_next_amfi_publish(date(2026, 12, 28), now_ist=tue_10am) == 13 * 3600
+
+    # Tuesday 23:15 IST before Tuesday's NAV lands -> retry in 15 min (900s)
+    tue_2315 = datetime(2026, 12, 29, 23, 15, tzinfo=_IST)
+    assert _is_amfi_nav_fresh(date(2026, 12, 28), now_ist=tue_2315) is False
+    assert seconds_until_next_amfi_publish(date(2026, 12, 28), now_ist=tue_2315) == 900
+
+    # Tuesday 23:15 IST after Tuesday's NAV lands -> sleep 23h45m until Wed 23:00 IST
+    assert _is_amfi_nav_fresh(date(2026, 12, 29), now_ist=tue_2315) is True
+    assert seconds_until_next_amfi_publish(date(2026, 12, 29), now_ist=tue_2315) == (23 * 3600 + 45 * 60)
+
+    # Friday 23:15 IST with Friday's NAV -> sleep ~71h45m until Monday 23:00 IST
+    fri_2315 = datetime(2026, 12, 25, 23, 15, tzinfo=_IST)
+    assert _is_amfi_nav_fresh(date(2026, 12, 25), now_ist=fri_2315) is True
+    assert seconds_until_next_amfi_publish(date(2026, 12, 25), now_ist=fri_2315) == (71 * 3600 + 45 * 60)
+
+    # Saturday 14:00 IST with Friday's NAV -> sleep 57h until Monday 23:00 IST
+    sat_1400 = datetime(2026, 12, 26, 14, 0, tzinfo=_IST)
+    assert _is_amfi_nav_fresh(date(2026, 12, 25), now_ist=sat_1400) is True
+    assert seconds_until_next_amfi_publish(date(2026, 12, 25), now_ist=sat_1400) == 57 * 3600
+
+    # Genuinely stale (>4d gap on weekday morning) -> retry in 1h (3600s)
+    assert seconds_until_next_amfi_publish(date(2026, 12, 20), now_ist=tue_10am) == 3600
+
+
+def test_mf_hist_disk_cache_swr_and_cross_warm(tmp_path: Path, monkeypatch):
+    """Verify atomic JSON.gz disk cache, cross-warming fetch_mf_nav, corrupt recovery, SWR, and 429 guard."""
+    from datetime import date, timedelta
+    import time
+    from core import market_data
+
+    cache_dir = tmp_path / "mf_disk"
+    monkeypatch.setattr(market_data, "_MF_HIST_DISK_DIR", cache_dir)
+    market_data._CACHE.clear()
+
+    today_str = date.today().strftime("%d-%m-%Y")
+    prev_str = (date.today() - timedelta(days=1)).strftime("%d-%m-%Y")
+    http_calls = {"hist": 0, "latest": 0}
+    mftool_calls = {"n": 0}
+    mode = {"status": 200, "stale": False}
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeSession:
+        def get(self, url, timeout=12):
+            if url.endswith("/latest"):
+                http_calls["latest"] += 1
+                return _FakeResp(mode["status"], {})
+            http_calls["hist"] += 1
+            if mode["status"] != 200:
+                return _FakeResp(mode["status"], {})
+            d_latest = (date.today() - timedelta(days=10)).strftime("%d-%m-%Y") if mode["stale"] else today_str
+            return _FakeResp(
+                200,
+                {
+                    "meta": {"scheme_code": 999002, "scheme_name": "Test Direct Plan Growth"},
+                    "data": [
+                        {"date": d_latest, "nav": "125.50"},
+                        {"date": prev_str if not mode["stale"] else (date.today() - timedelta(days=11)).strftime("%d-%m-%Y"), "nav": "120.00"},
+                    ],
+                },
+            )
+
+    class _FakeMftool:
+        def get_scheme_historical_nav(self, code, as_json=False):
+            mftool_calls["n"] += 1
+            return {}
+
+    monkeypatch.setattr(market_data, "_get_http_session", lambda: _FakeSession())
+    monkeypatch.setattr(market_data, "_get_mftool", lambda: _FakeMftool())
+
+    # 1. Cold fetch writes disk cache AND cross-warms fetch_mf_nav (0 /latest calls!)
+    s1 = market_data.fetch_mf_historical_nav("999002", scheme_name="Test Direct Plan Growth")
+    assert len(s1) == 2
+    assert http_calls["hist"] == 1
+    assert (cache_dir / "999002.json.gz").exists()
+    spot = market_data.fetch_mf_nav("999002", scheme_name="Test Direct Plan Growth")
+    assert spot is not None and spot["nav"] == pytest.approx(125.5)
+    assert http_calls["latest"] == 0
+
+    # 2. Simulate full app restart (_CACHE cleared) -> loads from disk with 0 HTTP calls!
+    market_data._CACHE.clear()
+    s2 = market_data.fetch_mf_historical_nav("999002")
+    assert len(s2) == 2
+    assert http_calls["hist"] == 1
+    spot2 = market_data.fetch_mf_nav("999002")
+    assert spot2 is not None and spot2["nav"] == pytest.approx(125.5)
+    assert http_calls["latest"] == 0
+
+    # 3. Corrupt disk file is silently removed and recovered cleanly from HTTP
+    market_data._CACHE.clear()
+    (cache_dir / "999002.json.gz").write_bytes(b"not-valid-gzip")
+    s3 = market_data.fetch_mf_historical_nav("999002")
+    assert len(s3) == 2
+    assert http_calls["hist"] == 2
+
+    # 4. Stale disk cache serves immediately and refreshes asynchronously (SWR)
+    market_data._CACHE.clear()
+    stale_ser = pd.Series([110.0], index=pd.to_datetime([date.today() - timedelta(days=10)]).astype("datetime64[ns]"))
+    market_data._save_mf_hist_to_disk("999002", stale_ser, {"scheme_name": "Test Direct Plan Growth"})
+    swr_res = market_data.fetch_mf_historical_nav("999002")
+    assert float(swr_res.iloc[-1]) == pytest.approx(110.0)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and http_calls["hist"] < 3:
+        time.sleep(0.02)
+    assert http_calls["hist"] >= 3
+
+    # 5. Upstream 429 must NOT cascade into mftool fallback
+    market_data._CACHE.clear()
+    mode["status"] = 429
+    empty = market_data.fetch_mf_historical_nav("999003")
+    assert empty.empty
+    assert mftool_calls["n"] == 0
+    market_data._CACHE.clear()
+
+
+def test_mf_peer_bundle_single_pass(tmp_path: Path, monkeypatch):
+    """Verify build_mf_peer_bundle builds all 4 windows in one DB query + one fetch pass."""
+    from core import analytics
+
+    db_path = tmp_path / "mf_bundle.db"
+    init_db(db_path=db_path, seed_default_owners=False)
+    acc = get_or_create_account("Abhishek", broker="CDSL", db_path=db_path)
+    upsert_mf_holdings(
+        account_id=acc["id"],
+        mf_holdings=[
+            {
+                "folio_number": "F1",
+                "scheme_name": "Parag Parikh Flexi Cap Fund - Direct Plan - Growth",
+                "amfi_code": "122639",
+                "units": 100.0,
+                "avg_nav": 80.0,
+                "invested_value": 8000.0,
+                "as_of_date": "2026-12-29",
+            }
+        ],
+        db_path=db_path,
+    )
+    dates = pd.bdate_range("2023-12-01", "2026-12-29")
+    ser = pd.Series((100.0 * (1.0004 ** pd.Series(range(len(dates))))).to_numpy(dtype=float), index=dates)
+    db_calls = {"n": 0}
+    orig_q = analytics.query_mf_holdings
+
+    def _counting_q(*args, **kwargs):
+        db_calls["n"] += 1
+        return orig_q(*args, **kwargs)
+
+    monkeypatch.setattr(analytics, "query_mf_holdings", _counting_q)
+    monkeypatch.setattr(analytics, "fetch_mf_historical_nav", lambda *_a, **_kw: ser)
+
+    bundle = analytics.build_mf_peer_bundle(owner="Abhishek", db_path=db_path, end_date="2026-12-29")
+    assert set(bundle.keys()) == {"1M", "6M", "1Y", "3Y"}
+    assert db_calls["n"] == 1
+    for wk in ("1M", "6M", "1Y", "3Y"):
+        assert bundle[wk]["window"] == wk
+        assert bundle[wk]["traces"]
 
 

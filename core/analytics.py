@@ -2511,21 +2511,18 @@ def _infer_mf_category(scheme_name: str) -> str:
     return "Other"
 
 
-def build_mf_peer_comparison(
+def build_mf_peer_bundle(
     owner: str | None = None,
-    window: str = "1Y",
     db_path: Path | str | None = None,
     end_date: str | None = None,
-) -> dict[str, Any]:
-    """Fetch 3Y+ NAV history for held MFs, curated category peers, and 4 Nifty indices (50/500/Mid150/Small250)."""
+) -> dict[str, dict[str, Any]]:
+    """Fetch 3Y+ NAV history ONCE and return pre-built comparison payloads for 1M, 6M, 1Y, and 3Y."""
     from datetime import timedelta
     from statistics import median
 
     end_dt = _to_date(end_date) if end_date else date.today()
     start_3y = end_dt - timedelta(days=365 * 3 + 5)
     days_map = {"1M": 30, "6M": 182, "1Y": 365, "3Y": 365 * 3}
-    win_key = window if window in days_map else "1Y"
-    win_start = end_dt - timedelta(days=days_map[win_key])
 
     mf_rows = query_mf_holdings(owner=owner, db_path=db_path)
     unique_mfs: list[dict[str, str]] = []
@@ -2581,7 +2578,8 @@ def build_mf_peer_comparison(
         return label, s, True, label, "Index", src
 
     extra_peers = [c for c in sorted(peer_codes) if c not in seen_codes]
-    pool = ThreadPoolExecutor(max_workers=12)
+    # Cap mfapi.in concurrency at 8 to avoid origin tail stalls while keeping cold fetches fast
+    pool = ThreadPoolExecutor(max_workers=8)
     timed_out = False
     try:
         mf_futs = [pool.submit(_fetch_mf, m) for m in unique_mfs]
@@ -2676,7 +2674,7 @@ def build_mf_peer_comparison(
     n50_1y = _period_return(n50_entry[0], end_dt - timedelta(days=365))[0] if n50_entry else None
 
     scoreboard: list[dict[str, Any]] = []
-    traces: list[dict[str, Any]] = []
+    traces_by_win: dict[str, list[dict[str, Any]]] = {wk: [] for wk in days_map}
 
     for full_name, (ser, is_bench, short, cat) in raw_series.items():
         ret_1m, full_1m = _period_return(ser, end_dt - timedelta(days=30), cagr=False)
@@ -2687,24 +2685,26 @@ def build_mf_peer_comparison(
         med_1m, med_6m, med_1y, med_3y = cat_medians.get(cat, (None, None, None, None))
         alpha_cat_1y = round(ret_1y - med_1y, 2) if (ret_1y is not None and full_1y and med_1y is not None and not is_bench) else None
 
-        sub_win = ser[ser.index >= pd.Timestamp(win_start)]
-        win_tol = 7 if win_key == "1M" else 20
-        has_win = not sub_win.empty and (sub_win.index[0].date() <= win_start + timedelta(days=win_tol))
-        if not sub_win.empty and (win_key != "3Y" or has_win):
-            base = float(sub_win.iloc[0])
-            if base > 0:
-                norm = (sub_win / base) * 100.0
-                ret_series = ((sub_win / base) - 1.0) * 100.0
-                label = short if has_win else f"{short} (since {sub_win.index[0].date().isoformat()})"
-                traces.append(
-                    {
-                        "name": label,
-                        "is_benchmark": is_bench,
-                        "dates": [d.date().isoformat() for d in norm.index],
-                        "values": [round(float(v), 2) for v in norm.values],
-                        "returns": [round(float(r), 2) for r in ret_series.values],
-                    }
-                )
+        for wk, wdays in days_map.items():
+            wstart = end_dt - timedelta(days=wdays)
+            sub_win = ser[ser.index >= pd.Timestamp(wstart)]
+            win_tol = 7 if wk == "1M" else 20
+            has_win = not sub_win.empty and (sub_win.index[0].date() <= wstart + timedelta(days=win_tol))
+            if not sub_win.empty and (wk != "3Y" or has_win):
+                base = float(sub_win.iloc[0])
+                if base > 0:
+                    norm = (sub_win / base) * 100.0
+                    ret_series = ((sub_win / base) - 1.0) * 100.0
+                    label = short if has_win else f"{short} (since {sub_win.index[0].date().isoformat()})"
+                    traces_by_win[wk].append(
+                        {
+                            "name": label,
+                            "is_benchmark": is_bench,
+                            "dates": [d.date().isoformat() for d in norm.index],
+                            "values": [round(float(v), 2) for v in norm.values],
+                            "returns": [round(float(r), 2) for r in ret_series.values],
+                        }
+                    )
 
         scoreboard.append(
             {
@@ -2728,13 +2728,28 @@ def build_mf_peer_comparison(
         key=lambda r: (1 if r["type"] == "Index" else 0, -(r["ret_1y_pct"] if r["ret_1y_pct"] is not None else -999.0))
     )
     return {
-        "window": win_key,
-        "start_date": win_start.isoformat(),
-        "end_date": end_dt.isoformat(),
-        "benchmark_sources": bench_sources,
-        "traces": traces,
-        "scoreboard": scoreboard,
+        wk: {
+            "window": wk,
+            "start_date": (end_dt - timedelta(days=wdays)).isoformat(),
+            "end_date": end_dt.isoformat(),
+            "benchmark_sources": bench_sources,
+            "traces": traces_by_win[wk],
+            "scoreboard": scoreboard,
+        }
+        for wk, wdays in days_map.items()
     }
+
+
+def build_mf_peer_comparison(
+    owner: str | None = None,
+    window: str = "1Y",
+    db_path: Path | str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Return MF peer comparison for a single window (`1M`, `6M`, `1Y`, or `3Y`)."""
+    bundle = build_mf_peer_bundle(owner=owner, db_path=db_path, end_date=end_date)
+    win_key = window if window in bundle else "1Y"
+    return bundle[win_key]
 
 
 def compute_fee_drag(

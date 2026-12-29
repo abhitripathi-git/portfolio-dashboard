@@ -5,6 +5,7 @@ Public market histories and live prices are NEVER persisted to SQLite.
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import os
@@ -12,10 +13,11 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -76,12 +78,20 @@ class _TTLCache:
 _CACHE = _TTLCache(ttl_seconds=DEFAULT_CACHE_TTL_SECONDS)
 _MFTOOL_LOCK = threading.RLock()
 _MFTOOL_INSTANCE: Any = None
-_HTTP_THREAD_LOCAL = threading.local()
+_HTTP_LOCK = threading.Lock()
+_SHARED_HTTP_SESSION: Any = None
 _YF_LOCK = threading.RLock()  # Guards yf.download() global state only
 _YF_STRIPE_LOCKS = tuple(threading.RLock() for _ in range(64))
 _FX_CACHE_KEY = ("fx", "USDINR=X")
 _DISK_PRICE_LOCK = threading.Lock()
 _DISK_PRICE_CACHE_MEM: dict[str, Any] | None = None
+_MF_HIST_REFRESH_LOCK = threading.Lock()
+_MF_HIST_REFRESHING: set[str] = set()
+_MF_HIST_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mf-hist-swr")
+try:
+    _IST: Any = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _latest_price_key(symbol: str, db_path: Path | str | None = None) -> tuple[str, str, str]:
@@ -103,12 +113,166 @@ def _get_yf_key_lock(key: str) -> threading.RLock:
 try:
     import tempfile as _tempfile
     _DISK_PRICE_CACHE_FILE = Path(_tempfile.gettempdir()) / "portfolio_dashboard_price_cache.json"
+    _MF_HIST_DISK_DIR = Path(_tempfile.gettempdir()) / "portfolio_mf_hist_cache"
     if hasattr(yf, "set_tz_cache_location"):
         _yf_cache_dir = Path(_tempfile.gettempdir()) / "portfolio_yf_tz_cache"
         _yf_cache_dir.mkdir(parents=True, exist_ok=True)
         yf.set_tz_cache_location(str(_yf_cache_dir))
 except Exception:
     _DISK_PRICE_CACHE_FILE = Path("/tmp/portfolio_dashboard_price_cache.json")
+    _MF_HIST_DISK_DIR = Path("/tmp/portfolio_mf_hist_cache")
+
+
+def _prev_business_day(d: date) -> date:
+    """Return the most recent weekday (Mon–Fri) strictly before `d`."""
+    cur = d - timedelta(days=1)
+    while cur.weekday() >= 5:
+        cur -= timedelta(days=1)
+    return cur
+
+
+def _next_weekday(d: date) -> date:
+    """Return the next weekday (Mon–Fri) strictly after `d`."""
+    cur = d + timedelta(days=1)
+    while cur.weekday() >= 5:
+        cur += timedelta(days=1)
+    return cur
+
+
+def _is_amfi_nav_fresh(latest_nav_date: date | None, now_ist: datetime | None = None) -> bool:
+    """True when `latest_nav_date` reflects the latest expected AMFI daily publish."""
+    if latest_nav_date is None:
+        return False
+    now = (now_ist.astimezone(_IST) if (now_ist and now_ist.tzinfo) else (now_ist.replace(tzinfo=_IST) if now_ist else datetime.now(_IST)))
+    today = now.date()
+    if today.weekday() >= 5:
+        # Weekend: Friday's NAV (or latest within 4 days for Fri holiday) is fresh
+        expected = _prev_business_day(today)
+        return (expected - latest_nav_date).days <= 3 and latest_nav_date <= today
+    # Weekday after 23:00 IST expects today's NAV
+    if now.hour >= 23:
+        return latest_nav_date >= today
+    # Weekday before 23:00 IST: previous business day (up to 4d gap for market holidays) is fresh
+    expected = _prev_business_day(today)
+    return latest_nav_date >= expected or (today - latest_nav_date).days <= 4
+
+
+def seconds_until_next_amfi_publish(
+    latest_nav_date: date | None = None,
+    now_ist: datetime | None = None,
+) -> int:
+    """Compute smart TTL (seconds) until next AMFI weekday ~23:00–23:30 IST NAV publish.
+
+    - Fresh data on Fri night / weekend: sleeps until Monday 23:00 IST (up to 72h).
+    - Fresh data on weekday before 23:00 IST: sleeps until 23:00 IST tonight.
+    - Weekday 23:00–23:59 IST while today's NAV hasn't landed yet: retries in 15 min (900s).
+    - Genuinely stale (>4d gap on weekday): retries in 1h (3600s).
+    """
+    now = (now_ist.astimezone(_IST) if (now_ist and now_ist.tzinfo) else (now_ist.replace(tzinfo=_IST) if now_ist else datetime.now(_IST)))
+    today = now.date()
+
+    # Weekend: sleep until Monday 23:00 IST
+    if today.weekday() >= 5:
+        target = datetime.combine(_next_weekday(today), datetime.min.time(), tzinfo=_IST).replace(hour=23, minute=0)
+        return max(300, min(72 * 3600, int((target - now).total_seconds())))
+
+    # Weekday during 23:00–23:59 IST publish window
+    if now.hour >= 23:
+        if latest_nav_date is not None and latest_nav_date >= today:
+            target = datetime.combine(_next_weekday(today), datetime.min.time(), tzinfo=_IST).replace(hour=23, minute=0)
+            return max(300, min(72 * 3600, int((target - now).total_seconds())))
+        # Today's NAV hasn't landed yet — poll every 15 min until it does
+        return 900
+
+    # Weekday before 23:00 IST
+    if latest_nav_date is not None and (today - latest_nav_date).days > 4:
+        return 3600
+    target = datetime.combine(today, datetime.min.time(), tzinfo=_IST).replace(hour=23, minute=0)
+    return max(300, min(72 * 3600, int((target - now).total_seconds())))
+
+
+def _parse_amfi_date_str(dt_str: str) -> date | None:
+    txt = str(dt_str or "").strip()
+    if not txt:
+        return None
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(txt, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _mf_hist_disk_path(code: str) -> Path | None:
+    c = str(code or "").strip()
+    if not c.isdigit():
+        return None
+    return _MF_HIST_DISK_DIR / f"{c}.json.gz"
+
+
+def _save_mf_hist_to_disk(code: str, series: pd.Series, meta: dict[str, Any] | None = None) -> None:
+    """Atomically write compressed JSON.gz AMFI NAV history to tempdir (never SQLite/pickle)."""
+    path = _mf_hist_disk_path(code)
+    if path is None or series.empty:
+        return
+    try:
+        _MF_HIST_DISK_DIR.mkdir(parents=True, exist_ok=True)
+        epoch = date(1970, 1, 1)
+        dates_int = [int((ts.date() - epoch).days) for ts in series.index]
+        navs_flt = [round(float(v), 6) for v in series.to_numpy(dtype=float)]
+        payload = {"v": 1, "code": str(code), "meta": meta or {}, "d": dates_int, "n": navs_flt}
+        tmp_path = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=5) as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.debug("MF history disk write failed for %s: %s", code, exc)
+
+
+def _load_mf_hist_from_disk(code: str) -> tuple[pd.Series, dict[str, Any]] | None:
+    """Load compressed JSON.gz AMFI NAV history from tempdir; remove corrupt files cleanly."""
+    path = _mf_hist_disk_path(code)
+    if path is None or not path.exists():
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise ValueError("Invalid cache version")
+        dates_int = payload.get("d") or []
+        navs_flt = payload.get("n") or []
+        if not dates_int or len(dates_int) != len(navs_flt):
+            raise ValueError("Mismatched arrays")
+        idx = pd.to_datetime(dates_int, unit="D", origin="unix").astype("datetime64[ns]")
+        vals = pd.to_numeric(navs_flt, errors="coerce")
+        s = pd.Series(vals.astype(float), index=idx, dtype=float)
+        s = s[s.notna() & (s > 0)]
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        if s.empty:
+            return None
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        return s, meta
+    except Exception as exc:
+        logger.debug("Removing corrupt MF history disk cache for %s: %s", code, exc)
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
+
+
+def _build_mf_nav_dict(code: str, name: str, nav_val: float, dt_obj: date, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    m = meta or {}
+    scheme_name = str(m.get("scheme_name") or name or code)
+    low = scheme_name.lower()
+    return {
+        "scheme_code": str(m.get("scheme_code") or code),
+        "scheme_name": scheme_name,
+        "nav": float(nav_val),
+        "last_updated": dt_obj.strftime("%d-%m-%Y"),
+        "plan": "Direct" if "direct" in low else "",
+        "option": "Growth" if "growth" in low else "",
+    }
 
 
 def load_disk_price_cache() -> dict[str, Any]:
@@ -232,23 +396,41 @@ def get_cached_prices_only(
 
 
 def _get_http_session() -> Any:
-    """Return a thread-local requests.Session with connection pooling for parallel HTTP calls."""
-    sess = getattr(_HTTP_THREAD_LOCAL, "session", None)
-    if sess is None:
-        import requests
-        from requests.adapters import HTTPAdapter
+    """Return a single shared requests.Session with keep-alive pooling and 1 retry on transient 502/503/504."""
+    global _SHARED_HTTP_SESSION
+    if _SHARED_HTTP_SESSION is not None:
+        return _SHARED_HTTP_SESSION
+    with _HTTP_LOCK:
+        if _SHARED_HTTP_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            from urllib3.util.retry import Retry
 
-        sess = requests.Session()
-        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
-        sess.mount("https://", adapter)
-        sess.mount("http://", adapter)
-        _HTTP_THREAD_LOCAL.session = sess
-    return sess
+            sess = requests.Session()
+            retry = Retry(
+                total=1,
+                backoff_factor=0.35,
+                status_forcelist=(502, 503, 504),
+                allowed_methods=("GET",),
+                raise_on_status=False,
+            )
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=retry)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _SHARED_HTTP_SESSION = sess
+    return _SHARED_HTTP_SESSION
 
 
-def clear_market_cache() -> None:
-    """Clear all in-memory market data caches."""
+def clear_market_cache(clear_disk: bool = False) -> None:
+    """Clear all in-memory market data caches (and optionally compressed AMFI tempdir files)."""
     _CACHE.clear()
+    if clear_disk:
+        try:
+            if _MF_HIST_DISK_DIR.exists():
+                for f in _MF_HIST_DISK_DIR.glob("*.json.gz"):
+                    f.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.debug("Failed clearing MF disk cache: %s", exc)
 
 
 def _get_mftool() -> Any:
@@ -987,7 +1169,7 @@ def _best_scheme_match(scheme_name: str, all_schemes: dict[str, str]) -> str | N
 
 
 def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] | None:
-    """Look up latest mutual fund NAV via mftool (AMFI) by AMFI code or scheme name."""
+    """Look up latest mutual fund NAV via AMFI (cross-warmed from history cache, IST market-clock TTL)."""
     code = str(amfi_code or "").strip()
     name = str(scheme_name or "").strip()
     if not code and not name:
@@ -1002,10 +1184,21 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
     if hit:
         return dict(cached) if cached is not None else None
 
+    # Cross-warm fast path: reuse latest point from in-memory historical NAV series (0 ms, 0 HTTP calls)
+    if code:
+        hist_hit, hist_ser = _CACHE.get(("mf_hist_nav", code))
+        if hist_hit and isinstance(hist_ser, pd.Series) and not hist_ser.empty:
+            _, hist_meta = _CACHE.get(("mf_hist_meta", code))
+            last_dt = pd.Timestamp(hist_ser.index[-1]).date()
+            last_nav = float(hist_ser.iloc[-1])
+            res = _build_mf_nav_dict(code, name, last_nav, last_dt, hist_meta if isinstance(hist_meta, dict) else None)
+            _CACHE.set(cache_key, res, ttl_seconds=seconds_until_next_amfi_publish(last_dt))
+            return dict(res)
+
     # Fast path: 200-byte JSON from mfapi.in/latest directly (no eager Mftool() init!)
     if code:
         try:
-            resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}/latest", timeout=8)
+            resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}/latest", timeout=(3.0, 5.0))
             if resp.status_code == 200:
                 payload = resp.json() or {}
                 meta = payload.get("meta") or {}
@@ -1013,16 +1206,14 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
                 if data_rows:
                     nav_val = float(str(data_rows[0].get("nav", "0")).replace(",", ""))
                     if nav_val > 0:
-                        res = {
-                            "scheme_code": str(meta.get("scheme_code") or code),
-                            "scheme_name": str(meta.get("scheme_name") or name or code),
-                            "nav": nav_val,
-                            "last_updated": str(data_rows[0].get("date") or ""),
-                            "plan": "Direct" if "direct" in str(meta.get("scheme_name") or name).lower() else "",
-                            "option": "Growth" if "growth" in str(meta.get("scheme_name") or name).lower() else "",
-                        }
-                        _CACHE.set(cache_key, res)
+                        nav_dt = _parse_amfi_date_str(str(data_rows[0].get("date") or "")) or date.today()
+                        res = _build_mf_nav_dict(code, name, nav_val, nav_dt, meta)
+                        _CACHE.set(cache_key, res, ttl_seconds=seconds_until_next_amfi_publish(nav_dt))
                         return dict(res)
+            elif resp.status_code == 429 or resp.status_code >= 500:
+                # Avoid cascading into mftool fallback during upstream rate-limit/outage
+                _CACHE.set(cache_key, None, ttl_seconds=60)
+                return None
         except Exception as exc:
             logger.debug("mfapi.in latest failed for %s: %s", code, exc)
 
@@ -1051,6 +1242,7 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
             return None
 
         nav_val = float(str(quote["nav"]).replace(",", "").strip())
+        nav_dt = _parse_amfi_date_str(str(quote.get("last_updated", ""))) or date.today()
         result = {
             "scheme_code": str(quote.get("scheme_code", code)).strip(),
             "scheme_name": str(quote.get("scheme_name", name)).strip(),
@@ -1059,12 +1251,92 @@ def fetch_mf_nav(amfi_code: str = "", scheme_name: str = "") -> dict[str, Any] |
             "plan": str(quote.get("plan", "")).strip(),
             "option": str(quote.get("option", "")).strip(),
         }
-        _CACHE.set(cache_key, result)
+        _CACHE.set(cache_key, result, ttl_seconds=seconds_until_next_amfi_publish(nav_dt))
         return dict(result)
     except Exception as exc:
         logger.warning("MF NAV lookup failed (code=%s, name=%s): %s", code, name, exc)
         _CACHE.set(cache_key, None, ttl_seconds=60)
         return None
+
+
+def _parse_amfi_nav_items(items: list[Any]) -> pd.Series:
+    if not items:
+        return pd.Series(dtype=float)
+    dt_strs = [str(item.get("date", "")).strip() for item in items]
+    nav_strs = [str(item.get("nav", "")).strip().replace(",", "") for item in items]
+    dts = pd.to_datetime(dt_strs, format="%d-%m-%Y", errors="coerce")
+    vals = pd.to_numeric(nav_strs, errors="coerce")
+    mask = dts.notna() & pd.notna(vals) & (vals > 0)
+    if not mask.any():
+        return pd.Series(dtype=float)
+    idx = pd.DatetimeIndex(dts[mask]).normalize().astype("datetime64[ns]")
+    s = pd.Series(vals[mask].astype(float), index=idx, dtype=float)
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def _store_mf_hist_in_mem(code: str, name: str, series: pd.Series, meta: dict[str, Any] | None, ttl_seconds: int) -> None:
+    _CACHE.set(("mf_hist_nav", code), series, ttl_seconds=ttl_seconds)
+    if meta:
+        _CACHE.set(("mf_hist_meta", code), meta, ttl_seconds=ttl_seconds)
+    if not series.empty:
+        last_dt = pd.Timestamp(series.index[-1]).date()
+        last_nav = float(series.iloc[-1])
+        spot = _build_mf_nav_dict(code, name, last_nav, last_dt, meta)
+        _CACHE.set(("mf_nav", code), spot, ttl_seconds=ttl_seconds)
+
+
+def _fetch_mf_hist_from_network(code: str) -> tuple[pd.Series, dict[str, Any], bool]:
+    """Fetch full AMFI history from mfapi.in (with safe mftool fallback). Returns `(series, meta, rate_limited)`."""
+    parsed = pd.Series(dtype=float)
+    meta: dict[str, Any] = {}
+    skip_mftool = False
+    try:
+        resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}", timeout=(3.5, 7.0))
+        if resp.status_code == 200:
+            payload = resp.json() or {}
+            raw_meta = payload.get("meta")
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+            parsed = _parse_amfi_nav_items(payload.get("data", []) or [])
+        elif resp.status_code == 429 or resp.status_code >= 500:
+            skip_mftool = True
+            return parsed, meta, True
+    except Exception as exc:
+        logger.debug("mfapi.in history failed for %s: %s", code, exc)
+
+    if parsed.empty and not skip_mftool:
+        mf = _get_mftool()
+        if mf is not None:
+            try:
+                raw = mf.get_scheme_historical_nav(code, as_json=False) or {}
+                parsed = _parse_amfi_nav_items(raw.get("data", []) or [])
+            except Exception as exc:
+                logger.debug("mftool history fallback failed for %s: %s", code, exc)
+    return parsed, meta, False
+
+
+def _schedule_mf_hist_refresh(code: str, name: str) -> None:
+    """Refresh a stale disk-cached AMFI history non-blockingly in the background (deduplicated per code)."""
+    with _MF_HIST_REFRESH_LOCK:
+        if code in _MF_HIST_REFRESHING:
+            return
+        _MF_HIST_REFRESHING.add(code)
+
+    def _bg() -> None:
+        try:
+            parsed, meta, rate_limited = _fetch_mf_hist_from_network(code)
+            if not parsed.empty:
+                latest_dt = pd.Timestamp(parsed.index[-1]).date()
+                ttl = seconds_until_next_amfi_publish(latest_dt)
+                _store_mf_hist_in_mem(code, name, parsed, meta, ttl_seconds=ttl)
+                _save_mf_hist_to_disk(code, parsed, meta)
+            elif rate_limited:
+                logger.debug("Skipping background AMFI refresh for %s due to rate-limit/5xx", code)
+        finally:
+            with _MF_HIST_REFRESH_LOCK:
+                _MF_HIST_REFRESHING.discard(code)
+
+    _MF_HIST_EXECUTOR.submit(_bg)
 
 
 def fetch_mf_historical_nav(
@@ -1073,7 +1345,7 @@ def fetch_mf_historical_nav(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> pd.Series:
-    """Fetch historical daily NAV series for an Indian mutual fund via mfapi.in (with mftool fallback)."""
+    """Fetch historical daily NAV series for an Indian mutual fund via mfapi.in (disk cache + SWR + market-clock TTL)."""
     code = str(amfi_code or "").strip()
     name = str(scheme_name or "").strip()
     if code and not code.isdigit():
@@ -1102,21 +1374,6 @@ def fetch_mf_historical_nav(
             out = out.loc[: pd.Timestamp(end_iso)]
         return out.copy()
 
-    def _parse_nav_items(items: list[Any]) -> pd.Series:
-        if not items:
-            return pd.Series(dtype=float)
-        dt_strs = [str(item.get("date", "")).strip() for item in items]
-        nav_strs = [str(item.get("nav", "")).strip().replace(",", "") for item in items]
-        dts = pd.to_datetime(dt_strs, format="%d-%m-%Y", errors="coerce")
-        vals = pd.to_numeric(nav_strs, errors="coerce")
-        mask = dts.notna() & pd.notna(vals) & (vals > 0)
-        if not mask.any():
-            return pd.Series(dtype=float)
-        idx = pd.DatetimeIndex(dts[mask]).normalize().astype("datetime64[ns]")
-        s = pd.Series(vals[mask].astype(float), index=idx, dtype=float)
-        s = s[~s.index.duplicated(keep="last")].sort_index()
-        return s
-
     hit, cached = _CACHE.get(cache_key)
     if hit and isinstance(cached, pd.Series):
         return _slice_series(cached)
@@ -1128,30 +1385,29 @@ def fetch_mf_historical_nav(
         if hit and isinstance(cached, pd.Series):
             return _slice_series(cached)
 
-        parsed = pd.Series(dtype=float)
-        try:
-            resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}", timeout=12)
-            if resp.status_code == 200:
-                payload = resp.json()
-                parsed = _parse_nav_items(payload.get("data", []) or [])
-        except Exception as exc:
-            logger.debug("mfapi.in history failed for %s: %s", code, exc)
+        # Disk cache fast path: instant cold restarts with stale-while-revalidate refresh
+        disk_loaded = _load_mf_hist_from_disk(code)
+        if disk_loaded is not None:
+            disk_ser, disk_meta = disk_loaded
+            latest_dt = pd.Timestamp(disk_ser.index[-1]).date()
+            if _is_amfi_nav_fresh(latest_dt):
+                ttl = seconds_until_next_amfi_publish(latest_dt)
+                _store_mf_hist_in_mem(code, name, disk_ser, disk_meta, ttl_seconds=ttl)
+                return _slice_series(disk_ser)
+            # Serve slightly stale disk series immediately while refreshing asynchronously
+            _store_mf_hist_in_mem(code, name, disk_ser, disk_meta, ttl_seconds=900)
+            _schedule_mf_hist_refresh(code, name)
+            return _slice_series(disk_ser)
 
+        parsed, meta, rate_limited = _fetch_mf_hist_from_network(code)
         if parsed.empty:
-            mf = _get_mftool()
-            if mf is not None:
-                try:
-                    raw = mf.get_scheme_historical_nav(code, as_json=False) or {}
-                    parsed = _parse_nav_items(raw.get("data", []) or [])
-                except Exception as exc:
-                    logger.debug("mftool history fallback failed for %s: %s", code, exc)
-
-        if parsed.empty:
-            _CACHE.set(cache_key, parsed, ttl_seconds=120)
+            _CACHE.set(cache_key, parsed, ttl_seconds=60 if rate_limited else 120)
             return parsed
 
-        # AMFI NAVs publish once daily (~11 PM IST); cache full history for 1 hour
-        _CACHE.set(cache_key, parsed, ttl_seconds=3600)
+        latest_dt = pd.Timestamp(parsed.index[-1]).date()
+        ttl = seconds_until_next_amfi_publish(latest_dt)
+        _store_mf_hist_in_mem(code, name, parsed, meta, ttl_seconds=ttl)
+        _save_mf_hist_to_disk(code, parsed, meta)
         return _slice_series(parsed)
 
 
