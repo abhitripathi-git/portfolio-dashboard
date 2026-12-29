@@ -522,7 +522,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     mf_options.append((key, label))
             mf_options.append(("NONE", "Hide Mutual Fund Comparison"))
 
-            c_sel, c_mode = st.columns([2.2, 1.8], vertical_alignment="bottom")
+            c_sel, c_win, c_mode = st.columns([2.0, 1.15, 1.45], vertical_alignment="bottom")
             with c_sel:
                 mf_choice = st.selectbox(
                     "Select Mutual Fund",
@@ -531,6 +531,13 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     format_func=lambda item: item[1],
                     key="bench_mf_select",
                 )
+            with c_win:
+                mf_win = st.segmented_control(
+                    "Window",
+                    options=["1M", "6M", "1Y", "3Y"],
+                    default="1Y",
+                    key="bench_mf_win",
+                ) or "1Y"
             with c_mode:
                 mf_mode_label = st.segmented_control(
                     "Replay Mode",
@@ -548,14 +555,20 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 return False
             mf_short = short_scheme_name(mf_label, max_len=30) if mf_key != "ALL" else mf_label
 
-            mf_bg_key = ("mf", selection.owner, bench_key, start_iso, end_iso, mf_key, mf_mode, str(db_path), version)
+            mf_days_map = {"1M": 30, "6M": 182, "1Y": 365, "3Y": 365 * 3}
+            today_dt = date.today()
+            s_end_iso = today_dt.isoformat()
+            s_start_iso = (today_dt - timedelta(days=mf_days_map.get(mf_win, 365))).isoformat()
+            is_short_win = mf_days_map.get(mf_win, 365) < 90
+
+            mf_bg_key = ("mf", selection.owner, bench_key, s_start_iso, s_end_iso, mf_key, mf_mode, str(db_path), version)
             mf_res, mf_err, mf_running = request_or_peek_bg_task(
                 mf_bg_key,
                 lambda: compare_mf_vs_benchmark(
                     owner=selection.owner,
                     benchmark_key=bench_key,
-                    start_date=start_iso,
-                    end_date=end_iso,
+                    start_date=s_start_iso,
+                    end_date=s_end_iso,
                     scheme_filter=mf_key,
                     db_path=db_path,
                     mode=mf_mode,
@@ -573,9 +586,14 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             mf_ts = mf_res.get("timeseries", [])
             mf_warns = mf_res.get("warnings", [])
 
-            mf_sub_xirr = f"XIRR: {format_xirr(mf_sum.get('portfolio_xirr'))}"
-            if mf_sum.get("xirr_caution"):
-                mf_sub_xirr = f"Simple: {format_pct(mf_sum.get('portfolio_simple_return_pct'))} (switched)"
+            if is_short_win:
+                mf_sub_xirr = f"Simple: {format_pct(mf_sum.get('portfolio_simple_return_pct'))} ({mf_win})"
+                bm_sub_xirr = f"Simple: {format_pct(mf_sum.get('benchmark_simple_return_pct'))} ({mf_win})"
+            else:
+                mf_sub_xirr = f"XIRR: {format_xirr(mf_sum.get('portfolio_xirr'))}"
+                if mf_sum.get("xirr_caution"):
+                    mf_sub_xirr = f"Simple: {format_pct(mf_sum.get('portfolio_simple_return_pct'))} (switched)"
+                bm_sub_xirr = f"XIRR: {format_xirr(mf_sum.get('benchmark_xirr'))}"
             mf_end_sub = f"Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
             if mf_sum.get("total_gain_inr") is not None:
                 mf_end_sub = f"Gain: {format_inr(mf_sum.get('total_gain_inr'), signed=True)} · Bench: {format_inr(mf_sum.get('benchmark_matched_value'))}"
@@ -583,7 +601,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
             render_kpi_grid(
                 [
                     {
-                        "label": "MF Return (TWR)",
+                        "label": f"MF Return ({mf_win} TWR)",
                         "value": format_pct(mf_sum.get("portfolio_twr_pct")),
                         "sub": mf_sub_xirr,
                         "tone": "pos" if (mf_sum.get("portfolio_twr_pct") or 0) > 0 else ("neg" if (mf_sum.get("portfolio_twr_pct") or 0) < 0 else "neu"),
@@ -591,7 +609,7 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     {
                         "label": f"{mf_sum.get('benchmark_label', bench_key)}",
                         "value": format_pct(mf_sum.get("benchmark_twr_pct")),
-                        "sub": f"XIRR: {format_xirr(mf_sum.get('benchmark_xirr'))}",
+                        "sub": bm_sub_xirr,
                         "tone": "neu",
                     },
                     {
@@ -690,11 +708,11 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
 
         def _sec3_body() -> bool:
             st.subheader("All Mutual Funds vs. Category Median & Nifty Indices")
-            c_win, c_mode, _ = st.columns([0.9, 1.65, 1.45], vertical_alignment="center")
+            c_win, c_mode, _ = st.columns([1.25, 1.55, 1.2], vertical_alignment="center")
             with c_win:
                 peer_win = st.segmented_control(
                     "MF Comparison Window",
-                    options=["6M", "1Y", "3Y"],
+                    options=["1M", "6M", "1Y", "3Y"],
                     default="1Y",
                     key="mf_peer_win",
                     label_visibility="collapsed",
@@ -758,7 +776,14 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                     else:
                         base_name = tname.split(" (since ")[0]
                         b_row = board_lookup.get(base_name, {})
-                        cat_med = b_row.get("cat_median_1y_pct") if peer_win == "1Y" else (b_row.get("cat_median_3y_pct") if (peer_win == "3Y" and not is_partial) else None)
+                        if peer_win == "1M":
+                            cat_med = b_row.get("cat_median_1m_pct") if not is_partial else None
+                        elif peer_win == "6M":
+                            cat_med = b_row.get("cat_median_6m_pct") if not is_partial else None
+                        elif peer_win == "1Y":
+                            cat_med = b_row.get("cat_median_1y_pct")
+                        else:
+                            cat_med = b_row.get("cat_median_3y_pct") if not is_partial else None
                         bar_rows.append({"name": tname, "ret": end_ret, "cat_med": cat_med})
 
                 bar_rows.sort(key=lambda r: r["ret"])
@@ -883,10 +908,24 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                 fig_peer.update_yaxes(title_text="Normalized Value (Base = 100)")
                 st.plotly_chart(fig_peer, width="stretch")
 
+            b_srcs = peer_res.get("benchmark_sources") or {}
+            if b_srcs:
+                fallback_names = [k for k, v in b_srcs.items() if "PRI" in str(v)]
+                if fallback_names:
+                    st.caption(f"• Note: AMFI Direct-Growth Index Funds (TRI) used where available; Yahoo PRI fallback for {', '.join(fallback_names)}.")
+                else:
+                    st.caption("• Note: Benchmarks use real AMFI Direct-Growth Index Funds (TRI proxy including reinvested dividends).")
+
             if peer_board:
                 board_df = pd.DataFrame(peer_board)
+                extra_win_cols = []
+                if peer_win == "1M":
+                    extra_win_cols = ["ret_1m_pct", "cat_median_1m_pct"]
+                elif peer_win == "6M":
+                    extra_win_cols = ["ret_6m_pct", "cat_median_6m_pct"]
                 show_cols = [
                     "name", "type", "since_date",
+                    *extra_win_cols,
                     "ret_1y_pct", "cat_median_1y_pct", "alpha_vs_cat_1y",
                     "cagr_3y_pct", "cat_median_3y_pct", "alpha_vs_nifty50_1y",
                 ]
@@ -898,6 +937,10 @@ def render_benchmark_tab(selection: SidebarSelection) -> None:
                         "name": "Fund / Index",
                         "type": "Category",
                         "since_date": "Data Since",
+                        "ret_1m_pct": st.column_config.NumberColumn("1M Return %", format="%.2f%%"),
+                        "cat_median_1m_pct": st.column_config.NumberColumn("Cat. Med 1M", format="%.2f%%"),
+                        "ret_6m_pct": st.column_config.NumberColumn("6M Return %", format="%.2f%%"),
+                        "cat_median_6m_pct": st.column_config.NumberColumn("Cat. Med 6M", format="%.2f%%"),
                         "ret_1y_pct": st.column_config.NumberColumn("1Y Return %", format="%.2f%%"),
                         "cat_median_1y_pct": st.column_config.NumberColumn("Cat. Med 1Y", format="%.2f%%"),
                         "alpha_vs_cat_1y": st.column_config.NumberColumn("Alpha vs Cat 1Y", format="%+.2f%%"),

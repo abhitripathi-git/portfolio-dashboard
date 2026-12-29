@@ -1619,9 +1619,12 @@ def compare_mf_vs_benchmark(
 
             all_keys = sorted({ak[1] for ak in set(held_by_ak.keys()) | set(tx_net_by_ak.keys())})
             nav_series_map: dict[str, pd.Series] = {}
-            pool = ThreadPoolExecutor(max_workers=min(8, max(1, len(all_keys))))
+            bench_series = pd.Series(dtype=float)
+            bench_source = "PRI (Yahoo fallback)"
+            pool = ThreadPoolExecutor(max_workers=min(9, max(2, len(all_keys) + 1)))
             timed_out = False
             try:
+                bench_fut = pool.submit(_fetch_rolling_benchmark_tri, benchmark_key, start_iso, end_iso)
                 futs = {
                     k: pool.submit(fetch_mf_historical_nav, meta_map.get(k, (k, k))[0], meta_map.get(k, (k, k))[1], start_iso, end_iso)
                     for k in all_keys
@@ -1636,6 +1639,12 @@ def compare_mf_vs_benchmark(
                     except Exception:
                         timed_out = True
                         warnings.append(f"Historical NAV unavailable for '{meta_map.get(k, (k, k))[1]}'.")
+                try:
+                    bench_series, bench_source = bench_fut.result(timeout=20)
+                except Exception:
+                    timed_out = True
+                    bench_series = pd.Series(dtype=float)
+                    bench_source = "PRI (Yahoo fallback)"
             finally:
                 pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
@@ -1646,7 +1655,6 @@ def compare_mf_vs_benchmark(
                     key=lambda x: x["date"],
                 )
                 nav_df = pd.DataFrame(nav_series_map)
-                bench_series = fetch_benchmark_series(benchmark_key=benchmark_key, start_date=start_iso, end_date=end_iso)
                 calendar = _build_trading_calendar(nav_df, bench_series, start_iso, end_iso)
                 if not calendar.empty:
                     aligned_navs = nav_df.reindex(calendar).ffill()
@@ -1827,7 +1835,10 @@ def compare_mf_vs_benchmark(
                             f"Actual deployment replay includes {len(exited_labels)} exited/redeemed fund(s): "
                             f"{', '.join(exited_labels[:5])}{'...' if len(exited_labels) > 5 else ''}."
                         )
-                    warnings.append("Note: Benchmark uses Price Return Index (PRI) while Growth MF NAVs include reinvested dividends.")
+                    if "TRI" in bench_source:
+                        warnings.append(f"Note: Benchmark uses real AMFI Direct-Growth Index Fund NAV ({bench_source}) including reinvested dividends.")
+                    else:
+                        warnings.append("Note: Benchmark uses Price Return Index (PRI) while Growth MF NAVs include reinvested dividends.")
 
                     return {
                         "summary": {
@@ -1835,6 +1846,7 @@ def compare_mf_vs_benchmark(
                             "mode": "mf_transactions",
                             "benchmark_key": benchmark_key,
                             "benchmark_label": benchmark_label,
+                            "benchmark_source": bench_source,
                             "start_date": first_day.isoformat(),
                             "end_date": dn.isoformat(),
                             "portfolio_start_value": round(opening_val, 2),
@@ -1898,9 +1910,12 @@ def compare_mf_vs_benchmark(
             [], [], warnings,
         )
     nav_series_map: dict[str, pd.Series] = {}
-    pool = ThreadPoolExecutor(max_workers=min(6, len(keys)))
+    bench_series = pd.Series(dtype=float)
+    bench_source = "PRI (Yahoo fallback)"
+    pool = ThreadPoolExecutor(max_workers=min(7, max(2, len(keys) + 1)))
     timed_out = False
     try:
+        bench_fut = pool.submit(_fetch_rolling_benchmark_tri, benchmark_key, start_iso, end_iso)
         futs = {
             k: pool.submit(fetch_mf_historical_nav, meta_map[k][0], meta_map[k][1], start_iso, end_iso)
             for k in keys
@@ -1915,6 +1930,12 @@ def compare_mf_vs_benchmark(
             except Exception:
                 timed_out = True
                 warnings.append(f"Historical NAV unavailable for '{meta_map[k][1]}'.")
+        try:
+            bench_series, bench_source = bench_fut.result(timeout=20)
+        except Exception:
+            timed_out = True
+            bench_series = pd.Series(dtype=float)
+            bench_source = "PRI (Yahoo fallback)"
     finally:
         pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
@@ -1940,7 +1961,6 @@ def compare_mf_vs_benchmark(
             start_iso = earliest_major
 
     nav_df = pd.DataFrame(nav_series_map)
-    bench_series = fetch_benchmark_series(benchmark_key=benchmark_key, start_date=start_iso, end_date=end_iso)
 
     included_labels = [meta_map[k][1] or k for k in keys if k in nav_series_map]
     # Value each fund at its available NAV (or earliest NAV if a smaller fund launched mid-window)
@@ -2039,6 +2059,10 @@ def compare_mf_vs_benchmark(
         else None
     )
     warnings.append("Static backcast uses current holdings only — exited/switched funds are excluded.")
+    if "TRI" in bench_source:
+        warnings.append(f"Note: Benchmark uses real AMFI Direct-Growth Index Fund NAV ({bench_source}) including reinvested dividends.")
+    else:
+        warnings.append("Note: Benchmark uses Price Return Index (PRI) while Growth MF NAVs include reinvested dividends.")
 
     return {
         "summary": {
@@ -2046,6 +2070,7 @@ def compare_mf_vs_benchmark(
             "mode": "mf_holdings",
             "benchmark_key": benchmark_key,
             "benchmark_label": benchmark_label,
+            "benchmark_source": bench_source,
             "start_date": start_iso,
             "end_date": end_iso,
             "portfolio_start_value": round(v0, 2),
@@ -2498,7 +2523,7 @@ def build_mf_peer_comparison(
 
     end_dt = _to_date(end_date) if end_date else date.today()
     start_3y = end_dt - timedelta(days=365 * 3 + 5)
-    days_map = {"6M": 182, "1Y": 365, "3Y": 365 * 3}
+    days_map = {"1M": 30, "6M": 182, "1Y": 365, "3Y": 365 * 3}
     win_key = window if window in days_map else "1Y"
     win_start = end_dt - timedelta(days=days_map[win_key])
 
@@ -2548,10 +2573,12 @@ def build_mf_peer_comparison(
         )
         return pcode, s
 
-    def _fetch_bench(bkey: str) -> tuple[str, pd.Series, bool, str, str]:
-        s = fetch_benchmark_series(bkey, start_date=start_3y.isoformat(), end_date=end_dt.isoformat())
+    bench_sources: dict[str, str] = {}
+
+    def _fetch_bench(bkey: str) -> tuple[str, pd.Series, bool, str, str, str]:
+        s, src = _fetch_rolling_benchmark_tri(bkey, start_3y.isoformat(), end_dt.isoformat())
         label = BENCHMARKS.get(bkey, {}).get("label", bkey)
-        return label, s, True, label, "Index"
+        return label, s, True, label, "Index", src
 
     extra_peers = [c for c in sorted(peer_codes) if c not in seen_codes]
     pool = ThreadPoolExecutor(max_workers=12)
@@ -2562,7 +2589,7 @@ def build_mf_peer_comparison(
         peer_futs = [pool.submit(_fetch_peer, pc) for pc in extra_peers]
 
         code_to_name = {m["code"]: m["name"] for m in unique_mfs}
-        for fut in mf_futs + bench_futs:
+        for fut in mf_futs:
             try:
                 full_name, ser, is_bench, short, cat = fut.result(timeout=20)
                 if ser is not None and not ser.empty:
@@ -2571,6 +2598,16 @@ def build_mf_peer_comparison(
             except Exception as exc:
                 timed_out = True
                 logger.debug("MF peer fetch failed: %s", exc)
+        for fut in bench_futs:
+            try:
+                full_name, ser, is_bench, short, cat, src = fut.result(timeout=20)
+                if ser is not None and not ser.empty:
+                    ser = ser.sort_index()
+                    raw_series[full_name] = (ser, is_bench, short, cat)
+                    bench_sources[full_name] = src
+            except Exception as exc:
+                timed_out = True
+                logger.debug("MF peer benchmark fetch failed: %s", exc)
         for m_code, m_name in code_to_name.items():
             if m_name in raw_series:
                 peer_series[m_code] = raw_series[m_name][0]
@@ -2605,22 +2642,32 @@ def build_mf_peer_comparison(
             return round(((end_val / start_val) ** (1.0 / yrs) - 1.0) * 100.0, 2), has_full
         return round(total_ret * 100.0, 2), has_full
 
-    # Compute 1Y and 3Y Category Medians from curated peer baskets
-    cat_medians: dict[str, tuple[float | None, float | None]] = {}
+    # Compute 1M, 6M, 1Y, and 3Y Category Medians from curated peer baskets (all from already-cached NAVs)
+    cat_medians: dict[str, tuple[float | None, float | None, float | None, float | None]] = {}
     for cat in needed_cats:
+        r1ms: list[float] = []
+        r6ms: list[float] = []
         r1s: list[float] = []
         r3s: list[float] = []
         for pc in CATEGORY_PEER_BASKETS[cat]:
             ps = peer_series.get(pc)
             if ps is None or ps.empty:
                 continue
+            r1m, f1m = _period_return(ps, end_dt - timedelta(days=30), cagr=False)
+            r6m, f6m = _period_return(ps, end_dt - timedelta(days=182), cagr=False)
             r1, f1 = _period_return(ps, end_dt - timedelta(days=365), cagr=False)
             r3, f3 = _period_return(ps, end_dt - timedelta(days=365 * 3), cagr=True)
+            if r1m is not None and f1m:
+                r1ms.append(r1m)
+            if r6m is not None and f6m:
+                r6ms.append(r6m)
             if r1 is not None and f1:
                 r1s.append(r1)
             if r3 is not None and f3:
                 r3s.append(r3)
         cat_medians[cat] = (
+            round(float(median(r1ms)), 2) if r1ms else None,
+            round(float(median(r6ms)), 2) if r6ms else None,
             round(float(median(r1s)), 2) if r1s else None,
             round(float(median(r3s)), 2) if r3s else None,
         )
@@ -2632,14 +2679,17 @@ def build_mf_peer_comparison(
     traces: list[dict[str, Any]] = []
 
     for full_name, (ser, is_bench, short, cat) in raw_series.items():
+        ret_1m, full_1m = _period_return(ser, end_dt - timedelta(days=30), cagr=False)
+        ret_6m, full_6m = _period_return(ser, end_dt - timedelta(days=182), cagr=False)
         ret_1y, full_1y = _period_return(ser, end_dt - timedelta(days=365), cagr=False)
         cagr_3y, full_3y = _period_return(ser, end_dt - timedelta(days=365 * 3), cagr=True)
         alpha_1y = round(ret_1y - n50_1y, 2) if (ret_1y is not None and n50_1y is not None and not is_bench) else None
-        med_1y, med_3y = cat_medians.get(cat, (None, None))
+        med_1m, med_6m, med_1y, med_3y = cat_medians.get(cat, (None, None, None, None))
         alpha_cat_1y = round(ret_1y - med_1y, 2) if (ret_1y is not None and full_1y and med_1y is not None and not is_bench) else None
 
         sub_win = ser[ser.index >= pd.Timestamp(win_start)]
-        has_win = not sub_win.empty and (sub_win.index[0].date() <= win_start + timedelta(days=20))
+        win_tol = 7 if win_key == "1M" else 20
+        has_win = not sub_win.empty and (sub_win.index[0].date() <= win_start + timedelta(days=win_tol))
         if not sub_win.empty and (win_key != "3Y" or has_win):
             base = float(sub_win.iloc[0])
             if base > 0:
@@ -2661,6 +2711,10 @@ def build_mf_peer_comparison(
                 "name": short,
                 "type": "Index" if is_bench else cat,
                 "since_date": ser.index[0].date().isoformat(),
+                "ret_1m_pct": ret_1m if full_1m else None,
+                "cat_median_1m_pct": med_1m if not is_bench else None,
+                "ret_6m_pct": ret_6m if full_6m else None,
+                "cat_median_6m_pct": med_6m if not is_bench else None,
                 "ret_1y_pct": ret_1y if full_1y else None,
                 "cat_median_1y_pct": med_1y if not is_bench else None,
                 "alpha_vs_cat_1y": alpha_cat_1y,
@@ -2677,6 +2731,7 @@ def build_mf_peer_comparison(
         "window": win_key,
         "start_date": win_start.isoformat(),
         "end_date": end_dt.isoformat(),
+        "benchmark_sources": bench_sources,
         "traces": traces,
         "scoreboard": scoreboard,
     }
@@ -2952,13 +3007,22 @@ def _fetch_rolling_benchmark_tri(
     start_iso: str,
     end_iso: str,
 ) -> tuple[pd.Series, str]:
-    """Fetch AMFI Direct-Growth Index Fund NAV as true TRI proxy; fall back to Yahoo PRI if unavailable."""
+    """Fetch AMFI Direct-Growth Index Fund NAV as true TRI proxy; fall back to Yahoo PRI if unavailable or lacking coverage."""
     cfg = _ROLLING_TRI_INDEX_AMFI.get(benchmark_key)
     if cfg is not None:
         idx_code, idx_name = cfg
         try:
             tri_ser = fetch_mf_historical_nav(idx_code, idx_name, start_iso, end_iso)
             if tri_ser is not None and not tri_ser.empty:
+                req_start = pd.Timestamp(start_iso) if start_iso else None
+                tri_start = pd.Timestamp(tri_ser.index.min())
+                # For recent windows (1M/6M/1Y/3Y) or Nifty 50 post-2013, return AMFI TRI immediately (zero Yahoo call)
+                if req_start is None or tri_start <= req_start + pd.Timedelta(days=30):
+                    return tri_ser, "TRI (AMFI Index Fund)"
+                # Only hit Yahoo PRI when the TRI index fund genuinely launched after the requested start date
+                pri_ser = fetch_benchmark_series(benchmark_key, start_iso, end_iso)
+                if pri_ser is not None and not pri_ser.empty and pd.Timestamp(pri_ser.index.min()) < tri_start - pd.Timedelta(days=30):
+                    return pri_ser, "PRI (Yahoo fallback)"
                 return tri_ser, "TRI (AMFI Index Fund)"
         except Exception as exc:
             logger.warning("AMFI TRI benchmark fetch failed for %s (%s): %s", benchmark_key, idx_code, exc)

@@ -246,10 +246,10 @@ def default_warmup_specs(
             ),
         ),
         (
-            ("mf", owner, DEFAULT_WARMUP_BENCHMARK, start_1y, end_iso, "ALL", db_str, version),
+            ("mf", owner, DEFAULT_WARMUP_BENCHMARK, start_1y, end_iso, "ALL", "transactions", db_str, version),
             lambda: compare_mf_vs_benchmark(
                 owner=owner, benchmark_key=DEFAULT_WARMUP_BENCHMARK,
-                start_date=start_1y, end_date=end_iso, scheme_filter="ALL", db_path=db_path,
+                start_date=start_1y, end_date=end_iso, scheme_filter="ALL", db_path=db_path, mode="transactions",
             ),
         ),
     ]
@@ -304,7 +304,7 @@ def trigger_background_warmup(owner: str | None, db_path: Path, version: int) ->
 
     def _run_peer_and_followups() -> dict[str, Any]:
         primary = build_mf_peer_comparison(owner=owner, window="1Y", db_path=db_path)
-        for win in ("3Y", "6M"):
+        for win in ("3Y", "6M", "1M"):
             try:
                 _store_bg_if_fresh(
                     ("mf_peer", owner, win, db_str, version),

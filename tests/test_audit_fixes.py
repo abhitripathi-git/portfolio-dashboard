@@ -89,7 +89,7 @@ def test_mf_benchmark_transaction_replay_includes_sold_and_switched_funds(tmp_pa
         return whiteoak_nav if str(code) == "150346" else invesco_nav
 
     monkeypatch.setattr("core.analytics.fetch_mf_historical_nav", _fake_nav)
-    monkeypatch.setattr("core.analytics.fetch_benchmark_series", lambda *a, **k: bench)
+    monkeypatch.setattr("core.analytics._fetch_rolling_benchmark_tri", lambda *a, **k: (bench, "TRI (AMFI Index Fund)"))
 
     res_tx = compare_mf_vs_benchmark(
         owner="Tanu",

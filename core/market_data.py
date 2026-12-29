@@ -1093,63 +1093,66 @@ def fetch_mf_historical_nav(
     start_iso = pd.Timestamp(start_date).date().isoformat() if start_date else ""
     end_iso = pd.Timestamp(end_date).date().isoformat() if end_date else ""
     cache_key = ("mf_hist_nav", code)
-    hit, cached = _CACHE.get(cache_key)
-    full_series: pd.Series | None = cached.copy() if (hit and isinstance(cached, pd.Series)) else None
 
-    if full_series is None:
-        rows_list: list[tuple[pd.Timestamp, float]] = []
+    def _slice_series(ser: pd.Series) -> pd.Series:
+        out = ser
+        if start_iso:
+            out = out.loc[pd.Timestamp(start_iso) :]
+        if end_iso:
+            out = out.loc[: pd.Timestamp(end_iso)]
+        return out.copy()
+
+    def _parse_nav_items(items: list[Any]) -> pd.Series:
+        if not items:
+            return pd.Series(dtype=float)
+        dt_strs = [str(item.get("date", "")).strip() for item in items]
+        nav_strs = [str(item.get("nav", "")).strip().replace(",", "") for item in items]
+        dts = pd.to_datetime(dt_strs, format="%d-%m-%Y", errors="coerce")
+        vals = pd.to_numeric(nav_strs, errors="coerce")
+        mask = dts.notna() & pd.notna(vals) & (vals > 0)
+        if not mask.any():
+            return pd.Series(dtype=float)
+        idx = pd.DatetimeIndex(dts[mask]).normalize().astype("datetime64[ns]")
+        s = pd.Series(vals[mask].astype(float), index=idx, dtype=float)
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        return s
+
+    hit, cached = _CACHE.get(cache_key)
+    if hit and isinstance(cached, pd.Series):
+        return _slice_series(cached)
+
+    # Singleflight per AMFI code: prevents duplicate concurrent HTTP calls across tabs/warmup
+    code_lock = _get_yf_key_lock(f"mf_hist_{code}")
+    with code_lock:
+        hit, cached = _CACHE.get(cache_key)
+        if hit and isinstance(cached, pd.Series):
+            return _slice_series(cached)
+
+        parsed = pd.Series(dtype=float)
         try:
             resp = _get_http_session().get(f"https://api.mfapi.in/mf/{code}", timeout=12)
             if resp.status_code == 200:
                 payload = resp.json()
-                for item in payload.get("data", []) or []:
-                    dt_str = str(item.get("date", "")).strip()
-                    nav_str = str(item.get("nav", "")).strip()
-                    if not dt_str or not nav_str:
-                        continue
-                    try:
-                        dt = pd.to_datetime(dt_str, format="%d-%m-%Y", errors="coerce")
-                        nav_val = float(nav_str.replace(",", ""))
-                        if pd.notna(dt) and nav_val > 0:
-                            rows_list.append((dt.normalize(), nav_val))
-                    except Exception:
-                        continue
+                parsed = _parse_nav_items(payload.get("data", []) or [])
         except Exception as exc:
             logger.debug("mfapi.in history failed for %s: %s", code, exc)
 
-        if not rows_list:
+        if parsed.empty:
             mf = _get_mftool()
             if mf is not None:
                 try:
                     raw = mf.get_scheme_historical_nav(code, as_json=False) or {}
-                    for item in raw.get("data", []) or []:
-                        dt_str = str(item.get("date", "")).strip()
-                        nav_str = str(item.get("nav", "")).strip()
-                        try:
-                            dt = pd.to_datetime(dt_str, format="%d-%m-%Y", errors="coerce")
-                            nav_val = float(nav_str.replace(",", ""))
-                            if pd.notna(dt) and nav_val > 0:
-                                rows_list.append((dt.normalize(), nav_val))
-                        except Exception:
-                            continue
+                    parsed = _parse_nav_items(raw.get("data", []) or [])
                 except Exception as exc:
                     logger.debug("mftool history fallback failed for %s: %s", code, exc)
 
-        if not rows_list:
-            empty = pd.Series(dtype=float)
-            _CACHE.set(cache_key, empty, ttl_seconds=120)
-            return empty
+        if parsed.empty:
+            _CACHE.set(cache_key, parsed, ttl_seconds=120)
+            return parsed
 
-        idx = pd.DatetimeIndex([r[0] for r in rows_list])
-        full_series = _normalize_dt_index(pd.Series([r[1] for r in rows_list], index=idx, dtype=float))
-        _CACHE.set(cache_key, full_series.copy())
-
-    out = full_series
-    if start_iso:
-        out = out.loc[pd.Timestamp(start_iso) :]
-    if end_iso:
-        out = out.loc[: pd.Timestamp(end_iso)]
-    return out
+        # AMFI NAVs publish once daily (~11 PM IST); cache full history for 1 hour
+        _CACHE.set(cache_key, parsed, ttl_seconds=3600)
+        return _slice_series(parsed)
 
 
 def fetch_stock_splits(

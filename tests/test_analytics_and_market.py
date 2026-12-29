@@ -478,7 +478,7 @@ def test_compare_mf_vs_benchmark(tmp_path: Path):
 
     with (
         patch("core.analytics.fetch_mf_historical_nav", side_effect=_fake_mf_hist),
-        patch("core.analytics.fetch_benchmark_series", return_value=bench_s),
+        patch("core.analytics._fetch_rolling_benchmark_tri", return_value=(bench_s, "TRI (AMFI Index Fund)")),
     ):
         all_res = compare_mf_vs_benchmark(
             owner="Abhishek",
@@ -502,6 +502,9 @@ def test_compare_mf_vs_benchmark(tmp_path: Path):
     assert all_res["summary"]["portfolio_twr_pct"] == pytest.approx(10.0)
     assert all_res["summary"]["benchmark_twr_pct"] == pytest.approx(5.0)
     assert all_res["summary"]["alpha_twr_pct"] == pytest.approx(5.0)
+    assert all_res["summary"]["benchmark_source"] == "TRI (AMFI Index Fund)"
+    assert any("AMFI Direct-Growth Index Fund NAV" in w for w in all_res["warnings"])
+    assert not any("Price Return Index (PRI)" in w for w in all_res["warnings"])
     assert single_res["summary"]["portfolio_end_value"] == pytest.approx(11000.0)
     assert len(single_res["included_symbols"]) == 1
 
@@ -809,4 +812,115 @@ def test_rolling_and_drawdown_lab_vectorized(monkeypatch: pytest.MonkeyPatch):
 
     with pytest.raises(ValueError, match="numeric AMFI"):
         analytics.build_rolling_drawdown_lab("INVALID")
+
+
+def test_mf_hist_nav_vectorized_parse_and_singleflight(monkeypatch):
+    """Verify vectorized AMFI parsing, cache slicing, and singleflight deduplication across threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from core import market_data
+
+    market_data._CACHE.clear()
+    calls = {"n": 0}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "data": [
+                    {"date": "29-12-2026", "nav": "1,234.50"},
+                    {"date": "28-12-2026", "nav": "1200.00"},
+                    {"date": "bad-date", "nav": "999"},
+                    {"date": "27-12-2026", "nav": "0"},
+                    {"date": "01-12-2026", "nav": "1100.00"},
+                ]
+            }
+
+    class _FakeSession:
+        def get(self, url, timeout=12):
+            calls["n"] += 1
+            time.sleep(0.05)
+            return _FakeResp()
+
+    monkeypatch.setattr(market_data, "_get_http_session", lambda: _FakeSession())
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda _: market_data.fetch_mf_historical_nav("999001", start_date="2026-12-20", end_date="2026-12-29"),
+                range(6),
+            )
+        )
+
+    assert calls["n"] == 1
+    for s in results:
+        assert len(s) == 2
+        assert float(s.iloc[0]) == pytest.approx(1200.0)
+        assert float(s.iloc[-1]) == pytest.approx(1234.5)
+    # Full cached history still available for wider window slice with zero extra HTTP call
+    full = market_data.fetch_mf_historical_nav("999001")
+    assert calls["n"] == 1
+    assert len(full) == 3
+    # Mutating returned slice must not mutate cached Series
+    full.iloc[0] = 1.0
+    assert float(market_data.fetch_mf_historical_nav("999001").iloc[0]) == pytest.approx(1100.0)
+    market_data._CACHE.clear()
+
+
+def test_mf_peer_comparison_1m_and_tri_fallback(tmp_path: Path, monkeypatch):
+    """Verify Section 3 1M window, 1M/6M category medians, and AMFI TRI coverage fallback."""
+    from core import analytics
+
+    db_path = tmp_path / "mf_peer_1m.db"
+    init_db(db_path=db_path, seed_default_owners=False)
+    acc = get_or_create_account("Abhishek", broker="CDSL", db_path=db_path)
+    upsert_mf_holdings(
+        account_id=acc["id"],
+        mf_holdings=[
+            {
+                "folio_number": "F1",
+                "scheme_name": "Parag Parikh Flexi Cap Fund - Direct Plan - Growth",
+                "amfi_code": "122639",
+                "units": 100.0,
+                "avg_nav": 80.0,
+                "invested_value": 8000.0,
+                "as_of_date": "2026-12-29",
+            }
+        ],
+        db_path=db_path,
+    )
+
+    dates = pd.bdate_range("2023-12-01", "2026-12-29")
+    vals = 100.0 * (1.0005 ** pd.Series(range(len(dates))))
+    ser = pd.Series(vals.to_numpy(dtype=float), index=dates)
+
+    yahoo_calls = {"n": 0}
+
+    def _fake_yahoo(bkey, start_date=None, end_date=None):
+        yahoo_calls["n"] += 1
+        old_dates = pd.bdate_range("2016-01-01", "2026-12-29")
+        return pd.Series(100.0, index=old_dates)
+
+    monkeypatch.setattr(analytics, "fetch_mf_historical_nav", lambda *_a, **_kw: ser)
+    monkeypatch.setattr(analytics, "fetch_benchmark_series", _fake_yahoo)
+
+    # Recent 1M window uses AMFI TRI directly without touching Yahoo
+    res = analytics.build_mf_peer_comparison(owner="Abhishek", window="1M", db_path=db_path, end_date="2026-12-29")
+    assert res["window"] == "1M"
+    assert yahoo_calls["n"] == 0
+    assert all(v == "TRI (AMFI Index Fund)" for v in res["benchmark_sources"].values())
+    mf_rows = [r for r in res["scoreboard"] if r["type"] != "Index"]
+    assert mf_rows
+    assert mf_rows[0]["ret_1m_pct"] is not None
+    assert mf_rows[0]["ret_6m_pct"] is not None
+    assert mf_rows[0]["cat_median_1m_pct"] is not None
+    assert mf_rows[0]["cat_median_6m_pct"] is not None
+
+    # Pre-launch start falls back to Yahoo PRI when Yahoo has earlier history
+    tri_ser, tri_src = analytics._fetch_rolling_benchmark_tri("NIFTY_MIDCAP_150", "2016-01-01", "2026-12-29")
+    assert tri_src == "PRI (Yahoo fallback)"
+    assert yahoo_calls["n"] == 1
+    assert pd.Timestamp(tri_ser.index.min()) < pd.Timestamp("2019-09-11")
+
 
