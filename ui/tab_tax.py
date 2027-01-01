@@ -130,17 +130,6 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     # 2. Smart Next-Action Banner + Quarterly Advance Tax Schedule (FY-aware)
     st.markdown("#### Quarterly Advance Tax Schedule (Non-Salary Liability)")
-    buf_col, _ = st.columns([1.4, 2.6], vertical_alignment="center")
-    with buf_col:
-        buf_label = st.segmented_control(
-            "Late-Quarter Buffer",
-            options=["0%", "+5%", "+10%"],
-            default="0%",
-            key=f"tax_adv_buf_{tax_owner}_{tax_fy}",
-            help="Optional cushion for active F&O/commodity trading surges between the 15th and month-end.",
-        ) or "0%"
-    buf_mult = 1.0 + (float(buf_label.replace("%", "").replace("+", "")) / 100.0)
-
     today = date.today()
     fy_y0 = int(str(tax_fy).split("-")[0])
     fy_cutoffs = [
@@ -164,10 +153,6 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     else:
         next_q = calc["quarters"][3]
 
-    buffered_due = round(next_q["net_due_now"] * buf_mult)
-    buffered_full = round(calc["net_tax_payable"] * buf_mult)
-    buf_note = f" (incl. {buf_label} buffer)" if buf_mult > 1.0 else ""
-
     if calc["refund_due"] > 0:
         st.success(f"All taxes covered for FY {tax_fy} — excess credit / refund: **{format_inr(calc['refund_due'])}**.")
     elif is_past_fy and calc["net_tax_payable"] > 0:
@@ -177,12 +162,12 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     elif next_q["net_due_now"] > 0:
         st.info(
             f"**Next Due: {next_q['quarter']} ({next_q['due_date']}, {next_q['cumulative_pct']}% cumulative)** → "
-            f"Pay **{format_inr(buffered_due)}**{buf_note} *(or **{format_inr(buffered_full)}** to settle 100% of current YTD tax)*."
+            f"Pay **{format_inr(next_q['net_due_now'])}** now *(or **{format_inr(calc['net_tax_payable'])}** to settle 100% of current YTD tax)*."
         )
     elif calc["net_tax_payable"] > 0:
         st.success(
             f"**{next_q['quarter']} ({next_q['due_date']}) is already covered** (Paid {format_inr(calc['advance_tax_paid'])}). "
-            f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(buffered_full)}**{buf_note}."
+            f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(calc['net_tax_payable'])}**."
         )
     if not calc.get("sec208_exempt") and calc.get("sec_234b_threshold_90", 0) > 0:
         gap_90 = float(calc.get("sec_234b_gap_to_90") or 0.0)
