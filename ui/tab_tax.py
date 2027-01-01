@@ -17,7 +17,9 @@ from core.tax import (
     compute_tax_harvesting_plan,
     compute_tax_summary,
     default_tax_profile,
+    infer_billed_through_date,
     merge_dividend_income,
+    sync_meru_settlement_baseline,
 )
 from ingestion.tax_statements import (
     parse_ais_or_26as_pdf,
@@ -128,6 +130,17 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     # 2. Smart Next-Action Banner + Quarterly Advance Tax Schedule (FY-aware)
     st.markdown("#### Quarterly Advance Tax Schedule (Non-Salary Liability)")
+    buf_col, _ = st.columns([1.4, 2.6], vertical_alignment="center")
+    with buf_col:
+        buf_label = st.segmented_control(
+            "Late-Quarter Buffer",
+            options=["0%", "+5%", "+10%"],
+            default="0%",
+            key=f"tax_adv_buf_{tax_owner}_{tax_fy}",
+            help="Optional cushion for active F&O/commodity trading surges between the 15th and month-end.",
+        ) or "0%"
+    buf_mult = 1.0 + (float(buf_label.replace("%", "").replace("+", "")) / 100.0)
+
     today = date.today()
     fy_y0 = int(str(tax_fy).split("-")[0])
     fy_cutoffs = [
@@ -151,6 +164,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     else:
         next_q = calc["quarters"][3]
 
+    buffered_due = round(next_q["net_due_now"] * buf_mult)
+    buffered_full = round(calc["net_tax_payable"] * buf_mult)
+    buf_note = f" (incl. {buf_label} buffer)" if buf_mult > 1.0 else ""
+
     if calc["refund_due"] > 0:
         st.success(f"All taxes covered for FY {tax_fy} — excess credit / refund: **{format_inr(calc['refund_due'])}**.")
     elif is_past_fy and calc["net_tax_payable"] > 0:
@@ -160,19 +177,29 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     elif next_q["net_due_now"] > 0:
         st.info(
             f"**Next Due: {next_q['quarter']} ({next_q['due_date']}, {next_q['cumulative_pct']}% cumulative)** → "
-            f"Pay **{format_inr(next_q['net_due_now'])}** now *(or **{format_inr(calc['net_tax_payable'])}** to settle 100% of current YTD tax)*."
+            f"Pay **{format_inr(buffered_due)}**{buf_note} *(or **{format_inr(buffered_full)}** to settle 100% of current YTD tax)*."
         )
     elif calc["net_tax_payable"] > 0:
         st.success(
             f"**{next_q['quarter']} ({next_q['due_date']}) is already covered** (Paid {format_inr(calc['advance_tax_paid'])}). "
-            f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(calc['net_tax_payable'])}**."
+            f"Remaining full-year YTD balance due by 15 Mar: **{format_inr(buffered_full)}**{buf_note}."
         )
-    if calc.get("sec_234c_est", 0) > 0 or calc.get("sec_234b_monthly_est", 0) > 0:
-        st.caption(
-            f"Estimated interest (ex-CG/dividend timing proviso): "
-            f"**Sec 234C** ≈ {format_inr(calc['sec_234c_est'])} · "
-            f"**Sec 234B** ≈ {format_inr(calc['sec_234b_monthly_est'])}/mo."
+    if not calc.get("sec208_exempt") and calc.get("sec_234b_threshold_90", 0) > 0:
+        gap_90 = float(calc.get("sec_234b_gap_to_90") or 0.0)
+        line_90 = (
+            f"Sec 234B 90% safety line by 15 Mar: **{format_inr(calc['sec_234b_threshold_90'])}** "
+            + (f"(need **{format_inr(gap_90)}** more to avoid 1%/mo 234B)" if gap_90 > 0 else "(already met ✅)")
         )
+        c234_biz = float(calc.get("sec_234c_business_est") or 0.0)
+        c234_all = float(calc.get("sec_234c_est") or 0.0)
+        if c234_biz > 0 or c234_all > 0 or calc.get("sec_234b_monthly_est", 0) > 0:
+            st.caption(
+                f"{line_90} · Est. **Sec 234C** (Rule 119A): **{format_inr(c234_biz)}** (ex-CG/div business-only) "
+                f"to {format_inr(c234_all)} (upper bound incl. CG/div) · "
+                f"**Sec 234B**: {format_inr(calc['sec_234b_monthly_est'])}/mo."
+            )
+        else:
+            st.caption(line_90)
 
     q_df = pd.DataFrame(calc["quarters"]).copy()
     for _col in ("cumulative_required", "already_paid", "paid_on_time", "net_due_now"):
@@ -233,6 +260,9 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     tgt_prof["fno_comm_charges"] = parsed["fno_comm_charges"]
                     if parsed["dividend_found"] > 0:
                         merge_dividend_income(tgt_prof, parsed["dividend_found"], source="5paisa")
+                    if parsed.get("report_as_of"):
+                        tgt_prof["fno_report_as_of"] = parsed["report_as_of"]
+                    sync_meru_settlement_baseline(tgt_prof)
                     tgt_prof["last_5paisa_file"] = fp_file.name
                     upsert_tax_profile(tgt_owner, tgt_fy, tgt_prof, db_path=db_path)
                     st.toast(f"Applied 5paisa Tax P&L → {tgt_owner} (FY {tgt_fy})")
@@ -478,34 +508,48 @@ def render_tax_tab(selection: SidebarSelection) -> None:
 
     # 4. Meru Capital Invoices (Clean KPI strip + full-width dropzone card + collapsed history)
     st.markdown("#### Meru Capital 30% Fee Tracker")
+    meru_invoiced_sub = (
+        f"Settled through {meru['settled_through']} ({meru.get('actual_effective_pct', 0.0):.2f}% actual)"
+        if meru.get("is_settled") and meru.get("settled_through")
+        else f"{meru.get('actual_effective_pct', 0.0):.2f}% of YTD profit"
+    )
+    meru_tent_sub = (
+        f"On {format_inr(meru['uninvoiced_profit'])} post-invoice"
+        if meru["has_tentative"] and meru.get("settlement_mode") == "baseline_delta"
+        else (
+            f"On {format_inr(meru['uninvoiced_profit'])} uninvoiced"
+            if meru["has_tentative"]
+            else (
+                f"Actual invoices only (thru {meru['settled_through']})"
+                if meru.get("is_settled") and meru.get("settled_through")
+                else "Fully covered"
+            )
+        )
+    )
     render_kpi_grid(
         [
             {
                 "label": "Pre-Fee F&O + Comm",
                 "value": format_inr(meru["net_trading_profit_pre_meru"]),
-                "sub": "Net of STT & charges",
+                "sub": f"5paisa as of {meru['fno_report_as_of']}" if meru.get("fno_report_as_of") else "Net of STT & charges",
                 "tone": "neu",
             },
             {
                 "label": f"Actual Invoiced ({meru['invoice_count']})",
                 "value": format_inr(meru["actual_invoiced_fee"]),
-                "sub": f"{meru.get('coverage_pct', 0.0):.1f}% of YTD profit",
+                "sub": meru_invoiced_sub,
                 "tone": "pos" if meru["actual_invoiced_fee"] > 0 else "neu",
             },
             {
                 "label": f"Tentative {meru['effective_meru_rate_pct']:.0f}% Est.",
                 "value": format_inr(meru["tentative_meru_fee"]),
-                "sub": (
-                    f"On {format_inr(meru['uninvoiced_profit'])} uninvoiced"
-                    if meru["has_tentative"]
-                    else "Fully covered"
-                ),
+                "sub": meru_tent_sub,
                 "tone": "warn" if meru["has_tentative"] else "pos",
             },
             {
                 "label": "Net Taxable F&O + Comm",
                 "value": format_inr(meru["taxable_fno_comm"]),
-                "sub": "Post actual + tentative fee",
+                "sub": "5paisa − Actual invoices" if not meru["has_tentative"] else "Post actual + tentative fee",
                 "tone": "neu",
             },
         ],
@@ -561,10 +605,10 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                         "Invoice No.": meru_prev.get("invoice_no") or "—",
                         "Date": meru_prev.get("date") or "—",
                         "Period": meru_prev.get("period") or "—",
+                        "Billed Through": meru_prev.get("billed_through") or "—",
                         "Base": format_inr(float(meru_prev.get("base_amount") or 0.0)),
                         "GST": format_inr(float(meru_prev.get("gst_amount") or 0.0)),
                         "Total After GST": format_inr(float(meru_prev["fee_amount"])),
-                        "Implied Profit Covered": format_inr(implied_cov),
                     }
                 ],
                 width="stretch",
@@ -586,12 +630,14 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                         {
                             "date": meru_prev["date"] or f"{m_tgt_fy.split('-')[0]}-12-31",
                             "period": meru_prev["period"],
+                            "billed_through": meru_prev.get("billed_through") or infer_billed_through_date(meru_prev["period"], meru_prev.get("date") or ""),
                             "profit_covered": 0.0,
                             "fee_amount": float(meru_prev["fee_amount"]),
                             "notes": meru_prev["notes"],
                         }
                     )
                     m_tgt_prof["meru_invoices"] = m_tgt_invoices
+                    sync_meru_settlement_baseline(m_tgt_prof)
                     upsert_tax_profile(m_tgt_owner, m_tgt_fy, m_tgt_prof, db_path=db_path)
                     st.session_state.pop("_meru_preview_global", None)
                     st.toast(f"Added {meru_prev.get('invoice_no') or meru_prev['period']} → {m_tgt_owner} (FY {m_tgt_fy})")
@@ -608,14 +654,23 @@ def render_tax_tab(selection: SidebarSelection) -> None:
     )
     with st.expander(inv_exp_title, expanded=False):
         if invoices:
+            inv_rows_ed = [
+                {
+                    **x,
+                    "billed_through": str(x.get("billed_through") or "").strip()
+                    or infer_billed_through_date(str(x.get("period") or ""), str(x.get("date") or "")),
+                }
+                for x in invoices
+            ]
             inv_ed = st.data_editor(
-                pd.DataFrame(invoices),
+                pd.DataFrame(inv_rows_ed),
                 width="stretch",
                 hide_index=True,
                 key=f"meru_inv_editor_{tax_owner}_{tax_fy}",
                 column_config={
                     "date": st.column_config.TextColumn("Invoice Date"),
                     "period": st.column_config.TextColumn("Quarter / Period"),
+                    "billed_through": st.column_config.TextColumn("Billed Through"),
                     "profit_covered": st.column_config.NumberColumn("Profit Covered (₹)", format="₹%,.0f", min_value=0.0),
                     "fee_amount": st.column_config.NumberColumn("Fee After GST (₹)", format="₹%,.0f", min_value=0.0),
                     "notes": st.column_config.TextColumn("Notes / Ref"),
@@ -626,12 +681,18 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     {
                         "date": "" if pd.isna(r.get("date")) else str(r.get("date")).strip(),
                         "period": "" if pd.isna(r.get("period")) else str(r.get("period")).strip(),
+                        "billed_through": ("" if pd.isna(r.get("billed_through")) else str(r.get("billed_through")).strip())
+                        or infer_billed_through_date(
+                            "" if pd.isna(r.get("period")) else str(r.get("period")).strip(),
+                            "" if pd.isna(r.get("date")) else str(r.get("date")).strip(),
+                        ),
                         "profit_covered": 0.0 if pd.isna(r.get("profit_covered")) else float(r.get("profit_covered")),
                         "fee_amount": 0.0 if pd.isna(r.get("fee_amount")) else float(r.get("fee_amount")),
                         "notes": "" if pd.isna(r.get("notes")) else str(r.get("notes")).strip(),
                     }
                     for r in inv_ed.to_dict(orient="records")
                 ]
+                sync_meru_settlement_baseline(profile)
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                 st.toast("Saved Meru invoice overrides.")
                 st.rerun()
@@ -656,12 +717,14 @@ def render_tax_tab(selection: SidebarSelection) -> None:
                     {
                         "date": inv_date.strip(),
                         "period": inv_period.strip(),
+                        "billed_through": infer_billed_through_date(inv_period.strip(), inv_date.strip()),
                         "profit_covered": float(inv_profit),
                         "fee_amount": float(inv_fee),
                         "notes": inv_notes.strip(),
                     }
                 )
                 profile["meru_invoices"] = invoices
+                sync_meru_settlement_baseline(profile)
                 upsert_tax_profile(tax_owner, tax_fy, profile, db_path=db_path)
                 st.success(f"Added Meru invoice for {inv_period}: {format_inr(inv_fee)}")
                 st.rerun()

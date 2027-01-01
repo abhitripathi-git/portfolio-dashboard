@@ -63,6 +63,11 @@ def _detect_owner_from_text(text: str, known_owners: list[str] | None = None) ->
     return ""
 
 
+def _infer_report_as_of(filename: str) -> str:
+    from core.tax import infer_report_as_of_date
+    return infer_report_as_of_date(filename)
+
+
 def _infer_service_fy_from_period(period: str, fallback_date_iso: str = "") -> str:
     """Infer Indian Financial Year ('YYYY-YY') from a service period first, then fallback date."""
     p = str(period or "").strip()
@@ -180,6 +185,7 @@ def _try_parse_fivepaisa_tax_report_xlsx(
         "detected_fy": fy,
         "detected_owner": detected_owner,
         "client_code": cc,
+        "report_as_of": _infer_report_as_of(filename),
         "notes": notes,
     }
 
@@ -348,6 +354,7 @@ def parse_fivepaisa_tax_pnl(
         "detected_fy": detected_fy,
         "detected_owner": detected_owner,
         "client_code": "",
+        "report_as_of": _infer_report_as_of(filename),
         "notes": notes or ["No standard P&L headers auto-matched; verify or enter numbers manually."],
     }
 
@@ -876,6 +883,8 @@ def parse_meru_invoice_pdf(
             break
 
     service_fy = _infer_service_fy_from_period(period, inv_date_iso)
+    from core.tax import infer_billed_through_date as _infer_bt
+    billed_through = _infer_bt(period, inv_date_iso)
 
     def _amt_after(pattern: str) -> float | None:
         for line in full_text.splitlines():
@@ -911,6 +920,7 @@ def parse_meru_invoice_pdf(
         "invoice_no": inv_no,
         "date": inv_date_iso,
         "period": period or (inv_date_iso[:7] if inv_date_iso else "Invoice"),
+        "billed_through": billed_through,
         "service_fy": service_fy,
         "detected_owner": detected_owner,
         "base_amount": base_amt,

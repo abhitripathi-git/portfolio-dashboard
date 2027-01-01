@@ -87,11 +87,14 @@ def default_tax_profile(owner: str = "Abhishek", fy: str = "2026-27") -> dict[st
         "fno_pnl": 0.0,
         "commodity_pnl": 0.0,
         "fno_comm_charges": 0.0,
+        "fno_report_as_of": "",
         "intraday_pnl": 0.0,
         "meru_enabled": True,
         "meru_fee_pct": 30.0,
         "meru_include_gst": False,
-        # List of {"date": str, "period": str, "profit_covered": float, "fee_amount": float, "notes": str}
+        "meru_settled_through": "",
+        "meru_settled_profit_baseline": None,
+        # List of {"date": str, "period": str, "billed_through": str, "profit_covered": float, "fee_amount": float, "notes": str}
         "meru_invoices": [],
         # 4. Carry-forward losses from prior years
         "cf_stcl": 0.0,
@@ -346,13 +349,124 @@ def _compute_surcharge_with_caps(
     return raw_surcharge, uncapped_rate, capped_rate
 
 
-def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
-    """Compute Meru Capital 30% fee without double-counting actual uploaded invoices.
+def _floor_100(amount: float) -> float:
+    """Round down to nearest multiple of ₹100 per Rule 119A of the Income-tax Rules."""
+    if amount <= 0.0:
+        return 0.0
+    return float(int(amount // 100.0) * 100)
 
-    - Net trading profit = (fno_pnl + commodity_pnl) - fno_comm_charges.
-    - Actual invoices cover a portion of profit (`profit_covered`, or inferred from fee_amount / effective_rate).
-    - Tentative 30% fee is estimated ONLY on the remaining uninvoiced positive profit.
+
+def infer_billed_through_date(period: str, invoice_date: str = "") -> str:
+    """Infer month-end ISO date ('YYYY-MM-DD') covered by a Meru invoice period label.
+
+    Examples:
+      - 'Oct-Dec 2026' -> '2026-12-31'
+      - 'Jan-Sep 2026' -> '2026-09-30'
+      - 'Jan-Mar 2027' -> '2027-03-31'
+      - 'Q3 2026-27'   -> '2026-12-31'
+      - 'Dec 2026'     -> '2026-12-31'
     """
+    import calendar
+    from datetime import date as _date
+    import re as _re
+
+    p = str(period or "").strip()
+    if not p:
+        return ""
+
+    # 1. Explicit Q1-Q4 with FY like "Q3 2026-27" or "Q4 FY2026-27"
+    mq_fy = _re.search(r"\bQ([1-4])\s*(?:FY\s*)?(20\d{2})\s*[-/]\s*(\d{2,4})\b", p, flags=_re.IGNORECASE)
+    if mq_fy:
+        q = int(mq_fy.group(1))
+        y1 = int(mq_fy.group(2))
+        q_end = {1: (y1, 6, 30), 2: (y1, 9, 30), 3: (y1, 12, 31), 4: (y1 + 1, 3, 31)}
+        yr, mo, dy = q_end[q]
+        return _date(yr, mo, dy).isoformat()
+
+    # 2. Month + Year (uses the LAST match in ranges like "Jan-Sep 2026", "Oct 2026 - Dec 2026")
+    month_map = {
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+        "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+        "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+    }
+    m_hits = _re.findall(r"\b([A-Za-z]{3,9})\s+(20\d{2})\b", p)
+    for mon_raw, yr_raw in reversed(m_hits):
+        mo = month_map.get(mon_raw.lower())
+        if mo is not None:
+            yr = int(yr_raw)
+            last_day = calendar.monthrange(yr, mo)[1]
+            return _date(yr, mo, last_day).isoformat()
+
+    # 3. ISO YYYY-MM
+    m_ym = _re.search(r"\b(20\d{2})-(0[1-9]|1[0-2])\b", p)
+    if m_ym:
+        yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        return _date(yr, mo, calendar.monthrange(yr, mo)[1]).isoformat()
+
+    # 4. Bare Q1-Q4 using invoice_date as reference FY (only when period explicitly looks like a quarter)
+    mq_bare = _re.fullmatch(r"Q([1-4])", p, flags=_re.IGNORECASE)
+    if mq_bare and invoice_date:
+        try:
+            inv_d = _date.fromisoformat(str(invoice_date)[:10])
+            fy0 = inv_d.year if inv_d.month >= 4 else inv_d.year - 1
+            # Invoice dated Jan 1 for Q3 refers to Dec 31 of the same FY
+            q = int(mq_bare.group(1))
+            q_end = {1: (fy0, 6, 30), 2: (fy0, 9, 30), 3: (fy0, 12, 31), 4: (fy0 + 1, 3, 31)}
+            yr, mo, dy = q_end[q]
+            return _date(yr, mo, dy).isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def infer_report_as_of_date(filename: str) -> str:
+    """Extract end date ('YYYY-MM-DD') from filenames like 'TaxReport_58403453_2026-04-01_to_2027-01-01.xlsx'."""
+    import re as _re
+    from datetime import date as _date
+
+    txt = str(filename or "")
+    m_to = _re.search(r"(?:to|_|-)(\d{4}-\d{2}-\d{2})(?!\d)", txt, flags=_re.IGNORECASE)
+    # Prefer the LAST YYYY-MM-DD token in filename (always the end date in 'start_to_end' patterns)
+    all_iso = _re.findall(r"(\d{4}-\d{2}-\d{2})", txt)
+    cand = all_iso[-1] if all_iso else (m_to.group(1) if m_to else "")
+    if cand:
+        try:
+            return _date.fromisoformat(cand).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def _parse_iso_date_safe(val: Any) -> "date | None":
+    from datetime import date as _date
+
+    s = str(val or "").strip()[:10]
+    if not s:
+        return None
+    try:
+        return _date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
+    """Compute Meru Capital fee with strict 5paisa-income / actual-invoice-expense discipline.
+
+    - Pre-fee trading profit (source of truth = 5paisa) = (fno_pnl + commodity_pnl) - fno_comm_charges.
+    - Actual Meru invoices (source of truth for deduction u/s 37(1)) are NEVER replaced by estimates.
+    - Settlement rule:
+      1. If an uploaded invoice's `billed_through` date covers `fno_report_as_of` (allowing +1 day
+         rollover so a `2027-01-01` EOD report counts as settled by an `Oct-Dec 2026` invoice ending
+         `2026-12-31`), tentative fee drops to ₹0 (eliminates phantom deductions from HWM / expense gaps).
+      2. If `fno_report_as_of` advances past `meru_settled_through + 1 day` AND a profit baseline is
+         recorded (`meru_settled_profit_baseline`), tentative 30% applies ONLY to NEW profit earned
+         after that baseline — never resurrecting prior quarters' ~2-3% billing gap.
+      3. Legacy fallback (no `billed_through` / baseline): sums per-invoice `profit_covered` (or
+         infers `fee_amount / effective_rate`), keeping existing additive behavior.
+    """
+    from datetime import timedelta
+
     fno = float(profile.get("fno_pnl") or 0.0)
     comm = float(profile.get("commodity_pnl") or 0.0)
     charges = max(0.0, float(profile.get("fno_comm_charges") or 0.0))
@@ -366,35 +480,79 @@ def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
 
     invoices = list(profile.get("meru_invoices") or [])
     actual_invoiced_fee = 0.0
-    covered_profit = 0.0
+    additive_covered_profit = 0.0
+    latest_billed_dt = None
     for inv in invoices:
         fee = max(0.0, float(inv.get("fee_amount") or 0.0))
         actual_invoiced_fee += fee
         pc = float(inv.get("profit_covered") or 0.0)
         if pc > 0:
-            covered_profit += pc
+            additive_covered_profit += pc
         elif eff_rate > 0 and fee > 0:
-            covered_profit += fee / eff_rate
+            additive_covered_profit += fee / eff_rate
+        bt_str = str(inv.get("billed_through") or "").strip() or infer_billed_through_date(
+            str(inv.get("period") or ""),
+            str(inv.get("date") or ""),
+        )
+        bt_dt = _parse_iso_date_safe(bt_str)
+        if bt_dt is not None and (latest_billed_dt is None or bt_dt > latest_billed_dt):
+            latest_billed_dt = bt_dt
+
+    prof_settled_dt = _parse_iso_date_safe(profile.get("meru_settled_through"))
+    if prof_settled_dt is not None and (latest_billed_dt is None or prof_settled_dt > latest_billed_dt):
+        latest_billed_dt = prof_settled_dt
+
+    report_dt = _parse_iso_date_safe(profile.get("fno_report_as_of"))
+    raw_baseline = profile.get("meru_settled_profit_baseline")
+    has_baseline = raw_baseline is not None and str(raw_baseline).strip() != ""
+    baseline_val = float(raw_baseline) if has_baseline else 0.0
+
+    is_settled = False
+    settlement_mode = "inferred"
+    covered_profit = additive_covered_profit
 
     if not enabled or net_trading_profit <= 0.0:
         tentative_fee = 0.0
         uninvoiced_profit = 0.0
+        if latest_billed_dt is not None and report_dt is not None and report_dt <= latest_billed_dt + timedelta(days=1):
+            is_settled = True
+            settlement_mode = "settled_period"
+    elif latest_billed_dt is not None and report_dt is not None and report_dt <= latest_billed_dt + timedelta(days=1):
+        # Period is completely billed through the latest uploaded 5paisa Tax P&L!
+        is_settled = True
+        settlement_mode = "settled_period"
+        covered_profit = net_trading_profit
+        uninvoiced_profit = 0.0
+        tentative_fee = 0.0
+    elif has_baseline and latest_billed_dt is not None:
+        # Post-invoice period: estimate tentative fee ONLY on incremental profit beyond settled baseline
+        settlement_mode = "baseline_delta"
+        covered_profit = min(net_trading_profit, max(0.0, baseline_val))
+        uninvoiced_profit = max(0.0, net_trading_profit - baseline_val)
+        tentative_fee = uninvoiced_profit * eff_rate
     else:
-        uninvoiced_profit = max(0.0, net_trading_profit - covered_profit)
+        # Legacy additive fallback (no billed_through / baseline)
+        uninvoiced_profit = max(0.0, net_trading_profit - additive_covered_profit)
         tentative_fee = uninvoiced_profit * eff_rate
 
     total_meru_fee = actual_invoiced_fee + tentative_fee
     taxable_fno_comm = net_trading_profit - total_meru_fee
+    actual_effective_pct = (actual_invoiced_fee / net_trading_profit * 100.0) if net_trading_profit > 0.0 else 0.0
     coverage_pct = (
-        min(100.0, (covered_profit / net_trading_profit * 100.0))
-        if net_trading_profit > 0.0 and covered_profit > 0.0
-        else 0.0
+        100.0
+        if is_settled and actual_invoiced_fee > 0.0
+        else (
+            min(100.0, (covered_profit / net_trading_profit * 100.0))
+            if net_trading_profit > 0.0 and covered_profit > 0.0
+            else 0.0
+        )
     )
     return {
         "gross_fno_comm": round(fno + comm, 2),
         "fno_comm_charges": round(charges, 2),
         "net_trading_profit_pre_meru": round(net_trading_profit, 2),
         "effective_meru_rate_pct": round(eff_rate * 100.0, 2),
+        "actual_effective_pct": round(actual_effective_pct, 2),
         "actual_invoiced_fee": round(actual_invoiced_fee, 2),
         "covered_profit": round(covered_profit, 2),
         "coverage_pct": round(coverage_pct, 1),
@@ -404,7 +562,35 @@ def compute_meru_deduction(profile: dict[str, Any]) -> dict[str, Any]:
         "taxable_fno_comm": round(taxable_fno_comm, 2),
         "invoice_count": len(invoices),
         "has_tentative": tentative_fee > 0.01,
+        "is_settled": is_settled,
+        "settled_through": latest_billed_dt.isoformat() if latest_billed_dt is not None else "",
+        "settlement_mode": settlement_mode,
+        "fno_report_as_of": report_dt.isoformat() if report_dt is not None else "",
     }
+
+
+def sync_meru_settlement_baseline(profile: dict[str, Any]) -> None:
+    """Lock `meru_settled_through` & `meru_settled_profit_baseline` when report date is within latest invoice period."""
+    from datetime import timedelta
+
+    invoices = list(profile.get("meru_invoices") or [])
+    latest_billed_dt = _parse_iso_date_safe(profile.get("meru_settled_through"))
+    for inv in invoices:
+        bt_str = str(inv.get("billed_through") or "").strip() or infer_billed_through_date(
+            str(inv.get("period") or ""),
+            str(inv.get("date") or ""),
+        )
+        bt_dt = _parse_iso_date_safe(bt_str)
+        if bt_dt is not None and (latest_billed_dt is None or bt_dt > latest_billed_dt):
+            latest_billed_dt = bt_dt
+    report_dt = _parse_iso_date_safe(profile.get("fno_report_as_of"))
+    if latest_billed_dt is not None:
+        profile["meru_settled_through"] = latest_billed_dt.isoformat()
+    if latest_billed_dt is not None and report_dt is not None and report_dt <= latest_billed_dt + timedelta(days=1):
+        net_profit = float(profile.get("fno_pnl") or 0.0) + float(profile.get("commodity_pnl") or 0.0) - max(
+            0.0, float(profile.get("fno_comm_charges") or 0.0)
+        )
+        profile["meru_settled_profit_baseline"] = round(net_profit, 2)
 
 
 def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
@@ -623,6 +809,15 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
 
     # 10. Quarterly Advance Tax Schedule (Sec 208: exempt if net tax < ₹10,000)
     advance_tax_base = max(0.0, total_tax_liability - total_tds_tcs)
+    # Exact ex-CG / ex-Dividend business+salary+interest tax base for true Sec 234C proviso calculation
+    biz_basic_nd, _ = _compute_slab_tax_with_87a(non_div_slab_income, non_div_slab_income)
+    biz_sr, _, _ = _compute_surcharge_with_caps(
+        non_div_slab_income, biz_basic_nd, 0.0, 0.0, 0.0, non_div_slab_income=non_div_slab_income
+    )
+    biz_only_tax = (biz_basic_nd + biz_sr) * 1.04
+    business_adv_base = max(0.0, biz_only_tax - total_tds_tcs)
+    cg_div_adv_base = max(0.0, advance_tax_base - business_adv_base)
+
     sec208_exempt = advance_tax_base < 10_000.0
     fy_start_yr = int(str(profile.get("fy") or "2026-27").split("-")[0])
     q_cutoffs = {
@@ -633,6 +828,7 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
     }
     quarters = []
     sec_234c_est = 0.0
+    sec_234c_business_est = 0.0
     for q_name, due, cum_pct in ADVANCE_TAX_QUARTERS:
         cum_req = 0.0 if sec208_exempt else advance_tax_base * cum_pct
         if challans:
@@ -645,16 +841,26 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         else:
             paid_by_due = advance_paid
         due_now = max(0.0, cum_req - advance_paid)
-        # Sec 234C estimate (ex-CG/dividend timing proviso): Q1 safe harbor 12%, Q2 36%, Q3 75%, Q4 100%
+        # Sec 234C with Rule 119A floor-to-₹100 rounding (Q1 12%/15%, Q2 36%/45%, Q3 75%, Q4 100%)
         if not sec208_exempt:
+            # Upper bound (full tax base incl. CG/dividends if earned early)
             if q_name == "Q1" and paid_by_due < advance_tax_base * 0.12:
-                sec_234c_est += (advance_tax_base * 0.15 - paid_by_due) * 0.03
+                sec_234c_est += _floor_100(advance_tax_base * 0.15 - paid_by_due) * 0.03
             elif q_name == "Q2" and paid_by_due < advance_tax_base * 0.36:
-                sec_234c_est += (advance_tax_base * 0.45 - paid_by_due) * 0.03
+                sec_234c_est += _floor_100(advance_tax_base * 0.45 - paid_by_due) * 0.03
             elif q_name == "Q3" and paid_by_due < advance_tax_base * 0.75:
-                sec_234c_est += (advance_tax_base * 0.75 - paid_by_due) * 0.03
+                sec_234c_est += _floor_100(advance_tax_base * 0.75 - paid_by_due) * 0.03
             elif q_name == "Q4" and paid_by_due < advance_tax_base:
-                sec_234c_est += (advance_tax_base - paid_by_due) * 0.01
+                sec_234c_est += _floor_100(advance_tax_base - paid_by_due) * 0.01
+            # True ex-CG / ex-dividend business-only minimum (Sec 234C(1) first proviso)
+            if q_name == "Q1" and paid_by_due < business_adv_base * 0.12:
+                sec_234c_business_est += _floor_100(business_adv_base * 0.15 - paid_by_due) * 0.03
+            elif q_name == "Q2" and paid_by_due < business_adv_base * 0.36:
+                sec_234c_business_est += _floor_100(business_adv_base * 0.45 - paid_by_due) * 0.03
+            elif q_name == "Q3" and paid_by_due < business_adv_base * 0.75:
+                sec_234c_business_est += _floor_100(business_adv_base * 0.75 - paid_by_due) * 0.03
+            elif q_name == "Q4" and paid_by_due < business_adv_base:
+                sec_234c_business_est += _floor_100(business_adv_base - paid_by_due) * 0.01
         quarters.append(
             {
                 "quarter": q_name,
@@ -666,7 +872,7 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
                 "net_due_now": round(due_now, 0),
             }
         )
-    # Sec 234B monthly interest estimate (1%/mo if paid by 31 Mar < 90% of assessed tax)
+    # Sec 234B monthly interest estimate (1%/mo if paid by 31 Mar < 90% of assessed tax; Rule 119A floor-100)
     paid_by_mar31 = (
         sum(
             max(0.0, float(c.get("amount") or 0.0))
@@ -676,8 +882,10 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         if challans
         else advance_paid
     )
+    sec_234b_threshold_90 = 0.0 if sec208_exempt else round(advance_tax_base * 0.90, 0)
+    sec_234b_gap_to_90 = 0.0 if sec208_exempt else max(0.0, sec_234b_threshold_90 - paid_by_mar31)
     sec_234b_monthly_est = (
-        max(0.0, advance_tax_base - paid_by_mar31) * 0.01
+        _floor_100(max(0.0, advance_tax_base - paid_by_mar31)) * 0.01
         if (not sec208_exempt and paid_by_mar31 < advance_tax_base * 0.90)
         else 0.0
     )
@@ -715,8 +923,13 @@ def compute_tax_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "total_tds_tcs": round(total_tds_tcs, 2),
         "advance_tax_paid": round(advance_paid, 2),
         "advance_tax_base": round(advance_tax_base, 2),
+        "business_adv_base": round(business_adv_base, 2),
+        "cg_div_adv_base": round(cg_div_adv_base, 2),
         "sec208_exempt": sec208_exempt,
         "sec_234c_est": round(sec_234c_est, 0),
+        "sec_234c_business_est": round(sec_234c_business_est, 0),
+        "sec_234b_threshold_90": round(sec_234b_threshold_90, 0),
+        "sec_234b_gap_to_90": round(sec_234b_gap_to_90, 0),
         "sec_234b_monthly_est": round(sec_234b_monthly_est, 0),
         "net_tax_payable": round(net_tax_payable, 2),
         "refund_due": round(refund_due, 2),

@@ -392,3 +392,80 @@ def test_dropdown_agnostic_owner_and_period_fy_routing(monkeypatch) -> None:
     prof["meru_invoices"] = [{"date": "2026-10-01", "period": "Jan-Sep 2026", "profit_covered": 0.0, "fee_amount": 150_000.0, "notes": ""}]
     m = compute_meru_deduction(prof)
     assert m["coverage_pct"] == 50.0
+
+
+def test_meru_billed_through_settlement_and_baseline_delta() -> None:
+    """Verify period-settled Meru invoices drop tentative fee to ₹0 and future Q4 uses baseline delta only."""
+    from core.tax import infer_billed_through_date, infer_report_as_of_date, sync_meru_settlement_baseline
+
+    assert infer_billed_through_date("Oct-Dec 2026") == "2026-12-31"
+    assert infer_billed_through_date("Jan-Sep 2026") == "2026-09-30"
+    assert infer_billed_through_date("Jan-Mar 2027") == "2027-03-31"
+    assert infer_billed_through_date("Q3 2026-27") == "2026-12-31"
+    assert infer_billed_through_date("Q3", invoice_date="2027-01-01") == "2026-12-31"
+    assert infer_billed_through_date("Dec 2026") == "2026-12-31"
+    assert infer_billed_through_date("2026-12") == "2026-12-31"
+    assert infer_billed_through_date("Unparsed") == ""
+    assert infer_report_as_of_date("TaxReport_58403453_2026-04-01_to_2027-01-01.xlsx") == "2027-01-01"
+
+    # 1. Invoice covers Oct-Dec 2026 (26.97% actual) & Excel is 2027-01-01 (+1d rollover) -> ₹0 tentative!
+    p = default_tax_profile("Tanu", "2026-27")
+    p["fno_pnl"] = 4_315_546.65
+    p["commodity_pnl"] = 1_447_275.60
+    p["fno_comm_charges"] = 765_112.80
+    p["fno_report_as_of"] = "2027-01-01"
+    p["meru_invoices"] = [
+        {"date": "2026-10-01", "period": "Jan-Sep 2026", "profit_covered": 0.0, "fee_amount": 214_655.0, "notes": "013"},
+        {"date": "2027-01-01", "period": "Oct-Dec 2026", "profit_covered": 0.0, "fee_amount": 1_132_991.0, "notes": "095"},
+    ]
+    sync_meru_settlement_baseline(p)
+    m_settled = compute_meru_deduction(p)
+    assert m_settled["is_settled"] is True
+    assert m_settled["settled_through"] == "2026-12-31"
+    assert m_settled["tentative_meru_fee"] == 0.0
+    assert m_settled["uninvoiced_profit"] == 0.0
+    assert m_settled["total_meru_fee"] == 1_347_646.0
+    assert m_settled["actual_effective_pct"] == 26.97
+    assert m_settled["taxable_fno_comm"] == round(4_997_709.45 - 1_347_646.0, 2)
+
+    # 2. Feb 15, 2027 Excel adds ₹8L new Q4 profit -> tentative 30% applies ONLY to ₹8L (old ~3% gap never returns!)
+    p["fno_pnl"] += 800_000.0
+    p["fno_report_as_of"] = "2027-02-15"
+    sync_meru_settlement_baseline(p)  # Must NOT overwrite Dec 31 baseline!
+    m_q4 = compute_meru_deduction(p)
+    assert m_q4["is_settled"] is False
+    assert m_q4["settlement_mode"] == "baseline_delta"
+    assert m_q4["uninvoiced_profit"] == 800_000.0
+    assert m_q4["tentative_meru_fee"] == 240_000.0
+
+    # 3. Q4 drawdown below Dec 31 baseline -> ₹0 tentative, actual invoices stay deducted
+    p["fno_pnl"] -= 1_100_000.0
+    m_dd = compute_meru_deduction(p)
+    assert m_dd["tentative_meru_fee"] == 0.0
+    assert m_dd["total_meru_fee"] == 1_347_646.0
+
+
+def test_sec_234c_business_only_split_and_rule_119a() -> None:
+    """Verify Sec 234C(1) ex-CG/div business-only split, Rule 119A floor-to-₹100 rounding, and 90% 234B line."""
+    # Pure salary (100% TDS) + late-year LTCG -> ZERO business-only Sec 234C interest!
+    p_cg = default_tax_profile("Tanu", "2026-27")
+    p_cg["gross_salary"] = 1_500_000.0
+    p_cg["ltcg_equity"] = 2_000_000.0
+    r_cg = compute_tax_summary(p_cg)
+    assert r_cg["business_adv_base"] == 0.0
+    assert r_cg["sec_234c_business_est"] == 0.0
+    assert r_cg["sec_234c_est"] > 0.0
+
+    # F&O + LTCG -> business-only 234C strictly less than upper bound, and 90% 234B line exact
+    p_mix = default_tax_profile("Tanu", "2026-27")
+    p_mix["fno_pnl"] = 4_000_000.0
+    p_mix["ltcg_equity"] = 2_000_000.0
+    p_mix["meru_enabled"] = False
+    p_mix["advance_tax_challans"] = [
+        {"date": "2026-12-15", "ref": "C1", "type": "Advance Tax(100)", "amount": 500_000.0, "notes": ""}
+    ]
+    r_mix = compute_tax_summary(p_mix)
+    assert 0.0 < r_mix["sec_234c_business_est"] < r_mix["sec_234c_est"]
+    assert r_mix["sec_234b_threshold_90"] == round(r_mix["advance_tax_base"] * 0.90, 0)
+    assert r_mix["sec_234b_gap_to_90"] == max(0.0, r_mix["sec_234b_threshold_90"] - 500_000.0)
+

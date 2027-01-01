@@ -1872,6 +1872,16 @@ def apply_smart_upload_batch(
         div_note = ""
         if "dividend_income" in patch:
             div_note = " · " + merge_dividend_income(merged, patch["dividend_income"], source="5paisa")
+        from core.tax import infer_report_as_of_date, sync_meru_settlement_baseline
+        rep_as_of = ""
+        for _rep in result.get("reports") or []:
+            if _rep.get("kind") == "tax_report":
+                cand = infer_report_as_of_date(str(_rep.get("filename") or ""))
+                if cand and cand > rep_as_of:
+                    rep_as_of = cand
+        if rep_as_of:
+            merged["fno_report_as_of"] = rep_as_of
+        sync_meru_settlement_baseline(merged)
         merged["last_5paisa_file"] = f"smart_upload ({detected_code or broker}, {today_iso})"
         upsert_tax_profile(owner=owner, fy=fy, data=merged, db_path=db_path)
         tax_updated_fys.append(fy)
